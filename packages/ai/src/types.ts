@@ -205,7 +205,8 @@ function isOpenAIServiceTierModel(model: ServiceTierModel): boolean {
  * Custom OpenAI-compatible relays that serve OpenAI model ids are OpenAI family
  * too unless the provider owns a separate tier control (Fireworks) or rejects
  * OpenAI's service-tier field (GitHub Copilot). Devin models with a fast lane
- * share one `devin` knob whatever lineage they serve.
+ * share one `devin` knob whatever lineage they serve. A lane without a wire
+ * map still counts: the gateway kept the map and routes `serviceTier: "priority"`.
  */
 export function serviceTierFamily(model: ServiceTierModel): ServiceTierFamily | undefined {
 	if (model.api === "devin-agent") return model.priorityLane ? "devin" : undefined;

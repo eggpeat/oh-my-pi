@@ -1584,8 +1584,13 @@ export interface ModelCost extends TokenCost {
 export interface PriorityLane {
 	/** Logical id the lane was listed under; `buildModel` prices it under this id's catalog rules. */
 	id: string;
-	/** Standard wire id → the same model's fast-lane wire id. Wire ids without an entry run at standard speed. */
-	routes: Readonly<Record<string, string>>;
+	/**
+	 * Standard wire id → the same model's fast-lane wire id. Wire ids without an
+	 * entry run at standard speed. Absent when this process learned the lane from
+	 * a gateway that kept the map (`GET /v1/pi/models`); that client sends
+	 * `serviceTier: "priority"` and the gateway routes.
+	 */
+	routes?: Readonly<Record<string, string>>;
 	/** Lane rate card. */
 	cost: ModelCost;
 }
@@ -1698,7 +1703,8 @@ export interface Model<TApi extends Api = Api> {
 	 * Fast lane served under its own wire ids rather than a request field
 	 * (Devin's `-fast` / `-priority` / `-lightning` uids). Discovery folds the
 	 * lane's row into this one; the `priority` service tier (`/fast`) sends the
-	 * routed wire id and bills the lane's card.
+	 * routed wire id and bills the lane's card. A gateway-served copy omits
+	 * `routes`; the client still offers `/fast` and the gateway routes.
 	 */
 	priorityLane?: PriorityLane;
 	/**
