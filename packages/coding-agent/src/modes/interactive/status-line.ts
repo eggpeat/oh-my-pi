@@ -271,6 +271,7 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#live = signal(!options?.deferStartupReads);
 		this.#saved = signal(statusLineHost.getSettings());
 		this.#attach(session);
+		this.#syncClock();
 	}
 
 	/** Start reading context, checkout and account usage once startup can spare the event loop. */
@@ -430,6 +431,7 @@ export class SessionStatusLine implements StatusLineModel {
 			this.#session = session;
 			this.#attach(session);
 		}
+		this.#syncClock();
 		this.refresh();
 	}
 
@@ -448,6 +450,7 @@ export class SessionStatusLine implements StatusLineModel {
 	/** Merge mode and badge facts the app owns. */
 	setModes(update: Partial<StatusModes>): void {
 		this.#modes.set({ ...this.#modes.peek(), ...update });
+		this.#syncClock();
 	}
 
 	setAutoCompactEnabled(enabled: boolean): void {
