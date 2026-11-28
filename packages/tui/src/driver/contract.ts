@@ -75,6 +75,8 @@ export interface FramePlan {
 		readonly id: number;
 		readonly rows: readonly string[];
 		readonly kind?: "append" | "replay";
+		/** Original strings at indexes where a cut image was replaced; lets the writer recognize rows a resize already pushed. */
+		readonly originalRows?: readonly (string | undefined)[];
 		/** Marks for new rows only; omitted from the portion that replays old history. */
 		readonly marks?: readonly HistoryRowMark[];
 	};
@@ -94,6 +96,9 @@ export interface FrameImageSettler {
 	 */
 	settle(): boolean;
 }
+
+/** A rebuilt normal screen may retain the dock position; an ordinary display reset starts fresh. */
+export type ReplayListener = (cause?: "resize-rebuild") => void;
 
 /** The terminal a backend renders to. */
 export interface TerminalDriver {
@@ -119,7 +124,7 @@ export interface TerminalDriver {
 	 * replaying policy): the next frame must carry a `replay` history batch
 	 * with the whole ledger at the current width, under a fresh id.
 	 */
-	onReplay(listener: () => void): () => void;
+	onReplay(listener: ReplayListener): () => void;
 	/** Inline images, when the driver draws them (painters reach the store through the driver's own type). */
 	readonly images?: FrameImageSettler;
 	/** Clear terminal history and the screen (explicit display resets only). */
