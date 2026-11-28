@@ -299,8 +299,10 @@ known-correct fix for a failed task), `--concurrency` (default 8).
   but **not** uncommitted Rust natives — rebuild `packages/natives` per target
   first (the version sentinel must match).
 - **Agent-started services outlive omp.** The verifier runs after omp exits,
-  in the same container or VM, so both runners set
-  `OMP_DAEMON_IDLE_GRACE_MS` to 24 h for the omp process: services the agent
-  started with the bash tool's `name` stay up until teardown instead of
-  stopping 3 s after omp exits. An explicit `--env OMP_DAEMON_IDLE_GRACE_MS=<ms>`
+  in the same container or VM. Non-interactive omp keeps the services the agent
+  started with the bash tool's `name` alive on its own: `launch.persist` makes
+  them hold the daemon broker open, so they stay up even with a grace of `0`.
+  `OMP_DAEMON_IDLE_GRACE_MS` only decides how long the broker waits before it
+  exits once nothing holds it open; both runners set it to 24 h so the broker
+  lingers until teardown. An explicit `--env OMP_DAEMON_IDLE_GRACE_MS=<ms>`
   wins.

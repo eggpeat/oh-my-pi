@@ -6,7 +6,15 @@
  */
 import * as fs from "node:fs/promises";
 import { execReplace, FileLock, type IpcConnection, IpcServer } from "@oh-my-pi/pi-natives";
-import { errorMessage, isEnoent, isRecord, logger, postmortem, setProcessName } from "@oh-my-pi/pi-utils";
+import {
+	errorMessage,
+	isEnoent,
+	isRecord,
+	logger,
+	MAX_TIMER_DELAY_MS,
+	postmortem,
+	setProcessName,
+} from "@oh-my-pi/pi-utils";
 import { daemonBuildId } from "./build";
 import { isSameProcess, processStartTime } from "./children";
 import type { ModuleClient, ModuleTunnel } from "./module";
@@ -22,8 +30,8 @@ import {
 } from "./paths";
 import {
 	compareDaemonBuilds,
-	DAEMON_IDLE_EXIT_GRACE_ENV,
 	DAEMON_IDLE_EXIT_GRACE_MS,
+	DAEMON_IDLE_GRACE_ENV,
 	DAEMON_PROTOCOL_VERSION,
 	DAEMON_RESUME_ENV,
 	DAEMON_RESUME_LEASE_GRACE_ENV,
@@ -176,6 +184,8 @@ class Daemon {
 	readonly #finished = Promise.withResolvers<void>();
 	#server: IpcServer | undefined;
 	#idleTimer: NodeJS.Timeout | undefined;
+	/** Whether a client already completed the hello handshake; before that the daemon waits for its first client with the default grace. */
+	#sawClient = false;
 	/** `upgrade` or `shutdown` began: new requests are rejected. */
 	#closing = false;
 	#shutdown: Promise<void> | undefined;
@@ -274,6 +284,7 @@ class Daemon {
 				if (hello.token !== this.#token) throw new Error("Daemon authentication failed");
 				if (this.#closing) throw new Error("Daemon is shutting down");
 				state.hello = hello;
+				this.#sawClient = true;
 				state.client = {
 					connectionId: state.client.connectionId,
 					pid: hello.client.pid,
@@ -474,11 +485,14 @@ class Daemon {
 			return;
 		}
 		if (this.#idleTimer) return;
+		// The configured grace counts from the last client's disconnect; a daemon nobody has
+		// talked to yet waits the default grace for its first client.
+		const graceMs = this.#sawClient ? this.#idleExitGraceMs : DAEMON_IDLE_EXIT_GRACE_MS;
 		this.#idleTimer = setTimeout(() => {
 			this.#idleTimer = undefined;
 			if (this.#closing || this.#connections.size > 0 || this.#units.keepsDaemonAlive()) return;
 			void this.shutdown();
-		}, this.#idleExitGraceMs);
+		}, graceMs);
 	}
 }
 
@@ -532,8 +546,22 @@ async function acquireDaemonLock(retryMs: number): Promise<FileLock | undefined>
 	}
 }
 
-/** Milliseconds from env var `name` when positive, else `fallback`. */
-function graceMsFromEnv(name: string, fallback: number): number {
+/**
+ * Milliseconds from env var `name`: the base-10 `parseInt` prefix (`5s` reads as `5`, `2.5` as `2`),
+ * `0` honoured, negative values and values without leading digits fall back to `fallback`. A wait
+ * longer than {@link MAX_TIMER_DELAY_MS}, the largest delay a timer can hold, is capped there so a
+ * big value never collapses into a 1 ms wait.
+ */
+function idleGraceMsFromEnv(name: string, fallback: number): number {
+	const raw = process.env[name];
+	if (raw === undefined) return fallback;
+	const graceMs = Number.parseInt(raw, 10);
+	if (Number.isNaN(graceMs) || graceMs < 0) return fallback;
+	return Math.min(graceMs, MAX_TIMER_DELAY_MS);
+}
+
+/** Milliseconds from env var `name` when positive, else `fallback` (the reconnect lease grace). */
+function leaseGraceMsFromEnv(name: string, fallback: number): number {
 	const graceMs = Number(process.env[name]);
 	return graceMs > 0 ? graceMs : fallback;
 }
@@ -560,8 +588,8 @@ export async function startDaemonFromEnvironment(): Promise<void> {
 			lock,
 			store,
 			resumed,
-			graceMsFromEnv(DAEMON_RESUME_LEASE_GRACE_ENV, DAEMON_RESUME_LEASE_GRACE_MS),
-			graceMsFromEnv(DAEMON_IDLE_EXIT_GRACE_ENV, DAEMON_IDLE_EXIT_GRACE_MS),
+			leaseGraceMsFromEnv(DAEMON_RESUME_LEASE_GRACE_ENV, DAEMON_RESUME_LEASE_GRACE_MS),
+			idleGraceMsFromEnv(DAEMON_IDLE_GRACE_ENV, DAEMON_IDLE_EXIT_GRACE_MS),
 		);
 		const cancelCleanup = postmortem.register("omp-daemon", () => daemon?.shutdown());
 		try {

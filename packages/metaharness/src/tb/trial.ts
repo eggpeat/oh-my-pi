@@ -18,10 +18,12 @@ const EMPTY_USAGE: TrialUsage = {
 };
 
 /**
- * omp's daemon broker stops the services the agent started (bash `name` + `ready`) once its last
- * client has been gone for `OMP_DAEMON_IDLE_GRACE_MS` (default 3 s). The verifier runs after omp
- * exits, in the same guest, and grades those services, so keep them alive until the guest is
- * removed. An explicit `--env` value wins.
+ * Non-interactive omp keeps the services the agent started (bash `name` + `ready`) alive on its own:
+ * `launch.persist` makes them hold the daemon broker open, so they stay up even with a grace of `0`.
+ * `OMP_DAEMON_IDLE_GRACE_MS` only decides how long the broker waits before it exits once nothing
+ * holds it open; the runners raise it (default 3 s) so the broker lingers until the guest is
+ * removed, where the verifier runs after omp exits and grades those services. An explicit `--env`
+ * value wins.
  */
 const SERVICE_GRACE_ENV: Record<string, string> = { OMP_DAEMON_IDLE_GRACE_MS: String(24 * 60 * 60 * 1_000) };
 
