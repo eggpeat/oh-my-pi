@@ -54,6 +54,7 @@ import type { ContextUsage } from "../../modes/view-model/status-line/types";
 import type { LoopConditionConfig } from "../../modes/view-model/status-line/loop";
 import type { LivePhase } from "../../modes/view-model/apps/live-visualizer";
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
+import type { Settings } from "../../config/settings";
 import type {
 	Api,
 	AssistantMessage,
@@ -864,6 +865,8 @@ export interface ExtensionContext {
 	modelRegistry: ModelRegistry;
 	/** Calling session's `local://` root mapping for external tool bridges. */
 	localProtocolOptions?: LocalProtocolOptions;
+	/** Settings of the session this context belongs to. `undefined` only for hosts without a session-scoped instance. */
+	settings?: Settings;
 	/** Current model (may be undefined) */
 	model: Model | undefined;
 	/** Read-only model query facade: list / current / resolve / family. */

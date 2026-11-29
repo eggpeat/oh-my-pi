@@ -959,6 +959,11 @@ export class ModelRegistry {
 		return this.#mirrorInputs;
 	}
 
+	/** Settings this registry was constructed over; the process settings when omitted. */
+	get settings(): Settings | undefined {
+		return this.#settings;
+	}
+
 	/** Database shared by model discovery and request-time thinking capability probes. */
 	get modelsDbPath(): string | undefined {
 		return this.#cacheDbPath;

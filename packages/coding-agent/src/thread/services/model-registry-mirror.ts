@@ -30,6 +30,7 @@ import type {
 	ModelRegistryRefreshOptions,
 	ProviderConfigInput,
 } from "../../config/model-registry";
+import { resolveSettings, type Settings } from "../../config/settings";
 import { declaredTools } from "../../utils/tool-declarations";
 import { type RemoteObject, registerRpcError, rpcSync } from "../rpc";
 import type {
@@ -43,6 +44,7 @@ import type {
 	WireMirrorChange,
 	WireProviderConfig,
 	WireSearchParams,
+	WireSearchSettings,
 	WireStreamOptions,
 	WorkerFetch,
 } from "./auth-protocol";
@@ -151,13 +153,27 @@ function generateImageOnMain(generateImage: ProviderImage): MainGenerateImage {
 
 /** Run a provider `webSearch` hook here for a worker, against this thread's `AuthStorage` and `registry`. */
 function webSearchOnMain(webSearch: ProviderSearch, registry: ModelRegistry): MainWebSearch {
-	return ({ fetchOnWorker, ...params }) =>
-		webSearch({
+	return ({ fetchOnWorker, settings, ...params }) => {
+		const rebuilt = settings ? fromWireSearchSettings(settings, registry) : undefined;
+		return webSearch({
 			...params,
 			authStorage: registry.authStorage,
 			modelRegistry: registry,
+			settings: rebuilt,
 			fetch: fetchOnWorker ? fetchThroughWorker(fetchOnWorker) : undefined,
 		});
+	};
+}
+
+/** Rebuild a worker's settings over this thread's session settings (the mirrored parent). */
+function fromWireSearchSettings(wire: WireSearchSettings, registry: ModelRegistry): Settings {
+	let scope = registry.settings ?? resolveSettings();
+	for (const layers of wire.layers) scope = scope.restoreOverlay(layers);
+	return scope;
+}
+
+function toWireSearchSettings(settings: Settings): WireSearchSettings {
+	return { layers: [settings.overlayLayers()] };
 }
 
 function toWireProviderConfig(config: ProviderConfigInput, registry: ModelRegistry): WireProviderConfig {
@@ -304,8 +320,9 @@ function proxyGenerateImage(onMain: MainGenerateImage): ProviderImage {
 
 /** Worker side: a provider `webSearch` hook that runs on main; thread-bound services stay here. */
 function proxyWebSearch(onMain: MainWebSearch): ProviderSearch {
-	return ({ authStorage: _authStorage, modelRegistry: _modelRegistry, fetch, ...params }) => {
-		const wire: WireSearchParams = fetch ? { ...params, fetchOnWorker: workerFetch(fetch) } : params;
+	return ({ authStorage: _authStorage, modelRegistry: _modelRegistry, settings, fetch, ...params }) => {
+		const withSettings = settings ? { ...params, settings: toWireSearchSettings(settings) } : params;
+		const wire: WireSearchParams = fetch ? { ...withSettings, fetchOnWorker: workerFetch(fetch) } : withSettings;
 		return onMain(wire);
 	};
 }
@@ -392,3 +409,7 @@ export class RemoteModelRegistryOwner implements ModelRegistryOwner {
 		return this.#remote.call("awaitInitialBackgroundRefresh", signal);
 	}
 }
+
+/** Test seam: wire-shape settings handoff used by the web search bridge. */
+export const __proxyWebSearchForTesting = proxyWebSearch;
+export const __webSearchOnMainForTesting = webSearchOnMain;

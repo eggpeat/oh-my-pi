@@ -965,9 +965,9 @@ export class Settings {
 	 */
 	static isolated(
 		overrides: Readonly<Record<string, unknown>> = {},
-		options: { storage?: AgentStorageApi | null } = {},
+		options: { storage?: AgentStorageApi | null; projection?: boolean } = {},
 	): Settings {
-		const instance = new Settings({ inMemory: true, overrides });
+		const instance = new Settings({ inMemory: true, overrides }, { projection: options.projection === true });
 		instance.#storage = options.storage ?? null;
 		instance.#rebuildMerged();
 		return instance;
@@ -4607,6 +4607,27 @@ export function isSettingsInitialized(): boolean {
 }
 
 /**
+ * Shared fallback for callers that supply no settings and have no initialized global:
+ * one unregistered in-memory instance (env and defaults still apply). Reused so repeated
+ * one-shot calls keep per-instance state such as provider request pacing, and kept out
+ * of the session registry so {@link findScopedSettings} never resolves to it.
+ */
+let fallbackSettings: Settings | null = null;
+
+/**
+ * Resolve the effective settings for a feature that accepts an optional per-session
+ * instance: the caller's instance when given, the global singleton when initialized,
+ * else a detached in-memory instance (env and defaults still apply) so one-shot hosts
+ * never touch the throwing {@link settings} proxy.
+ */
+export function resolveSettings(instance?: Settings): Settings {
+	if (instance) return instance;
+	if (globalInstance) return globalInstance;
+	fallbackSettings ??= Settings.isolated({}, { projection: true });
+	return fallbackSettings;
+}
+
+/**
  * Resolve the settings visible to a legacy Pi `SettingsManager.create()` call.
  *
  * An active extension session is authoritative because `cwd`/`agentDir` cannot
@@ -4651,6 +4672,7 @@ export function resetSettingsForTest(): void {
 	liveSettingsInstances.clear();
 	globalInstance = null;
 	globalInstancePromise = null;
+	fallbackSettings = null;
 	releaseGlobalMirrorEffects = undefined;
 	clearBoundSettingsMethods();
 	// Effect-owned process state (theme, redaction, request limits, …) returns to its defaults.

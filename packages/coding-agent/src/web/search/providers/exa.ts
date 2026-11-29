@@ -6,9 +6,17 @@
  * Requests per-result summaries via `contents.summary` and synthesizes
  * them into a combined `answer` string on the SearchResponse.
  */
-import { type ApiKey, type AuthStorage, type FetchImpl, getEnvApiKey, withAuth } from "@oh-my-pi/pi-ai";
+import {
+	type Api,
+	type ApiKey,
+	type AuthStorage,
+	type FetchImpl,
+	getEnvApiKey,
+	type Model,
+	withAuth,
+} from "@oh-my-pi/pi-ai";
 import { $env, asRecord } from "@oh-my-pi/pi-utils";
-import { settings } from "../../../config/settings";
+import { resolveSettings, type Settings } from "../../../config/settings";
 import { normalizeMcpToolPayload } from "../../../exa/mcp-client";
 import { readMcpJsonRpcResponse } from "../../../mcp/json-rpc";
 import type { SearchResponse, SearchSource } from "../types";
@@ -25,18 +33,29 @@ const EXA_API_URL = "https://api.exa.ai/search";
 const EXA_MCP_URL = "https://mcp.exa.ai/mcp";
 const EXA_MCP_SOURCE = "oh-my-pi";
 const MAX_EXA_SNIPPET_CHARS = 500;
-const DEFAULT_EXA_SEARCH_DELAY_MS = cfgExaSearchDelayMs.default;
 
-let nextExaSearchRequestAt = 0;
-let exaSearchThrottle = Promise.resolve();
+/** Pacing state of one caller: the next allowed request time and the queue of its
+ * pending searches. Keyed by the resolved settings instance so independent callers
+ * pace independently while repeated calls from the same caller stay spaced. */
+interface ExaThrottle {
+	nextRequestAt: number;
+	chain: Promise<void>;
+}
 
-function configuredExaSearchDelayMs(): number {
-	try {
-		const delayMs = cfgExaSearchDelayMs.get(settings);
-		return Number.isFinite(delayMs) && delayMs > 0 ? Math.floor(delayMs) : 0;
-	} catch {
-		return DEFAULT_EXA_SEARCH_DELAY_MS;
+let exaThrottles = new WeakMap<Settings, ExaThrottle>();
+
+function exaThrottleFor(scope: Settings): ExaThrottle {
+	let throttle = exaThrottles.get(scope);
+	if (!throttle) {
+		throttle = { nextRequestAt: 0, chain: Promise.resolve() };
+		exaThrottles.set(scope, throttle);
 	}
+	return throttle;
+}
+
+function configuredExaSearchDelayMs(scope: Settings): number {
+	const delayMs = cfgExaSearchDelayMs.get(scope);
+	return Number.isFinite(delayMs) && delayMs > 0 ? Math.floor(delayMs) : 0;
 }
 
 function rejectWithAbortReason(reject: (reason?: unknown) => void, signal: AbortSignal): void {
@@ -84,28 +103,28 @@ function waitUntilDoneOrAborted<T>(promise: Promise<T>, signal: AbortSignal | un
 	});
 }
 
-async function waitForExaSearchSlot(signal: AbortSignal | undefined): Promise<void> {
-	const delayMs = configuredExaSearchDelayMs();
+async function waitForExaSearchSlot(signal: AbortSignal | undefined, scope: Settings): Promise<void> {
+	const delayMs = configuredExaSearchDelayMs(scope);
 	if (delayMs <= 0) return;
 
-	const prior = exaSearchThrottle.catch(() => {});
+	const throttle = exaThrottleFor(scope);
+	const prior = throttle.chain.catch(() => {});
 	const queued = prior.then(async () => {
 		signal?.throwIfAborted();
-		const waitMs = Math.max(0, nextExaSearchRequestAt - Date.now());
+		const waitMs = Math.max(0, throttle.nextRequestAt - Date.now());
 		if (waitMs > 0) {
 			await abortableSleep(waitMs, signal);
 		}
 		signal?.throwIfAborted();
-		nextExaSearchRequestAt = Date.now() + delayMs;
+		throttle.nextRequestAt = Date.now() + delayMs;
 	});
-	exaSearchThrottle = queued.catch(() => {});
+	throttle.chain = queued.catch(() => {});
 	await waitUntilDoneOrAborted(queued, signal);
 }
 
 /** Reset Exa request pacing state for isolated provider tests. */
 export function resetExaSearchThrottleForTest(): void {
-	nextExaSearchRequestAt = 0;
-	exaSearchThrottle = Promise.resolve();
+	exaThrottles = new WeakMap();
 }
 
 type ExaSearchType = "neural" | "fast" | "auto" | "deep";
@@ -128,6 +147,8 @@ export interface ExaSearchParams {
 	 * Exa works when the key is stored via the broker/auth pipeline.
 	 */
 	authStorage?: AuthStorage;
+	/** The caller's settings instance; the request pacing delay is read from it. */
+	settings?: Settings;
 	sessionId?: string;
 }
 
@@ -276,7 +297,7 @@ async function callExaSearch(apiKey: string, params: ExaSearchParams): Promise<E
 	const body = buildExaRequestBody(params);
 
 	const fetchImpl = params.fetch ?? fetch;
-	await waitForExaSearchSlot(params.signal);
+	await waitForExaSearchSlot(params.signal, resolveSettings(params.settings));
 	const response = await fetchImpl(EXA_API_URL, {
 		method: "POST",
 		headers: {
@@ -320,7 +341,7 @@ async function callExaMcpSearch(params: ExaSearchParams): Promise<ExaSearchRespo
 	if (apiKey) query.set("exaApiKey", apiKey);
 	query.set("tools", "web_search_exa");
 	const fetchImpl = params.fetch ?? fetch;
-	await waitForExaSearchSlot(params.signal);
+	await waitForExaSearchSlot(params.signal, resolveSettings(params.settings));
 	const requestId = Math.random().toString(36).slice(2);
 	const signal = withHardTimeout(params.signal, params.timeoutMs);
 	const response = await fetchImpl(`${EXA_MCP_URL}?${query.toString()}`, {
@@ -455,15 +476,8 @@ export class ExaProvider extends SearchProvider {
 	 * Available unless disabled in settings: without a credential, search runs
 	 * through Exa's unauthenticated public MCP.
 	 */
-	isAvailable(_authStorage: AuthStorage): boolean {
-		try {
-			if (cfgExaEnabled.get(settings) === false) {
-				return false;
-			}
-		} catch {
-			// Settings may be unavailable before CLI initialization; assume not disabled.
-		}
-		return true;
+	isAvailable(_authStorage: AuthStorage, _model?: Model<Api>, scope?: Settings): boolean {
+		return cfgExaEnabled.get(resolveSettings(scope)) !== false;
 	}
 
 	override isKeyless(authStorage: AuthStorage): boolean {
@@ -480,6 +494,7 @@ export class ExaProvider extends SearchProvider {
 			authStorage: params.authStorage,
 			sessionId: params.sessionId,
 			fetch: params.fetch,
+			settings: params.settings,
 		});
 	}
 }

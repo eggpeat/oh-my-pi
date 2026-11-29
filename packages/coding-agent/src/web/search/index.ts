@@ -15,13 +15,13 @@ import { cfgOffline } from "../../config/auxiliary-model-policy";
 import { ModelRegistry } from "../../config/model-registry";
 import { type RoleChainCandidate, resolveModelRoleValue, resolveRoleChain } from "../../config/model-resolver";
 import { roleCandidatePool } from "../../config/model-roles";
-import { settings, type Settings } from "../../config/settings";
+import { resolveSettings, type Settings } from "../../config/settings";
 import type { CustomTool, CustomToolContext } from "../../extensibility/custom-tools/types";
 import webSearchSystemPrompt from "../../prompts/system/web-search.md" with { type: "text" };
 import webSearchDescription from "../../prompts/tools/web-search.md" with { type: "text" };
 import { journalCompletion, type ModelUsageLedger } from "../../session/model-usage-journal";
 import { resolveConfiguredModelTarget } from "../../session/role-models";
-import { discoverSessionAuthStorage as discoverAuthStorage } from "../../session/auth-broker-config";
+import { discoverAuthStorage, discoverSessionAuthStorage } from "../../session/auth-broker-config";
 import type { ToolSession } from "../../tools";
 import { throwIfAborted } from "../../tools/tool-errors";
 import {
@@ -45,6 +45,7 @@ import {
 } from "./types";
 
 import { cfgProvidersWebKeyless, cfgProvidersWebSearchTimeoutSeconds } from "../../session/settings";
+import { cfgSearxngEndpoint } from "../settings";
 
 /** Web search tool parameters schema */
 export const webSearchSchema = type({
@@ -150,6 +151,18 @@ const RATE_LIMIT_COOLDOWN_MS = 5 * 60 * 1000;
  * so retrying it on every call only adds the 429's latency before the fallback answers.
  */
 const rateLimitedUntil = new Map<string, number>();
+
+/**
+ * Cooldown table key for one engine candidate. SearXNG is self-hosted: the same
+ * `web/searxng` model can point at different servers in different sessions, and a
+ * 429 from one must not silence another, so its configured endpoint joins the key.
+ */
+function engineCooldownKey(model: Model<Api>, scope: Settings): string {
+	const engine = `${model.provider}/${model.id}`;
+	if (engine !== "web/searxng") return engine;
+	const endpoint = cfgSearxngEndpoint.get(scope);
+	return endpoint ? `${engine}@${endpoint}` : engine;
+}
 
 function hasRenderableSearchContent(response: SearchResponse): boolean {
 	if (response.answer?.trim()) return true;
@@ -266,7 +279,7 @@ async function executeSearch(
 ): Promise<{ content: Array<{ type: "text"; text: string }>; details: SearchResultDetails }> {
 	const { authStorage, sessionId, signal } = options;
 	// The session's own settings (an ACP session's project, a subagent overlay) win over the process global.
-	const activeSettings = options.settings ?? settings;
+	const activeSettings = resolveSettings(options.settings);
 	const modelRegistry =
 		options.modelRegistry ?? new ModelRegistry(authStorage, undefined, { settings: activeSettings });
 	const pool = roleCandidatePool("web", activeSettings, modelRegistry);
@@ -330,8 +343,8 @@ async function executeSearch(
 		let provider: SearchProvider | undefined;
 		const candidateMeta = { id: candidate.model.id, label: candidate.model.name };
 		lastProvider = candidateMeta;
-		const engineKey = `${candidate.model.provider}/${candidate.model.id}`;
-		const cooldownEnds = rateLimitedUntil.get(engineKey);
+		const cooldown = engineCooldownKey(candidate.model, activeSettings);
+		const cooldownEnds = rateLimitedUntil.get(cooldown);
 		if (cooldownEnds !== undefined && !params.model) {
 			if (cooldownEnds > Date.now()) {
 				const minutes = RATE_LIMIT_COOLDOWN_MS / 60_000;
@@ -341,7 +354,7 @@ async function executeSearch(
 				});
 				continue;
 			}
-			rateLimitedUntil.delete(engineKey);
+			rateLimitedUntil.delete(cooldown);
 		}
 		try {
 			const model = candidate.model;
@@ -362,8 +375,8 @@ async function executeSearch(
 			}
 			lastProvider = provider;
 			const available = candidate.explicit
-				? await provider.isExplicitlyAvailable(authStorage, model)
-				: await provider.isAvailable(authStorage, model);
+				? await provider.isExplicitlyAvailable(authStorage, model, activeSettings)
+				: await provider.isAvailable(authStorage, model, activeSettings);
 			if (!available && !candidate.explicit) continue;
 			if (!available && candidate.explicit) {
 				throw new SearchProviderError(
@@ -382,6 +395,7 @@ async function executeSearch(
 				recency: params.recency,
 				systemPrompt: webSearchSystemPrompt,
 				maxOutputTokens: params.max_tokens,
+				settings: activeSettings,
 				numSearchResults: params.num_search_results,
 				temperature: params.temperature,
 				signal,
@@ -474,7 +488,7 @@ async function executeSearch(
 			failedResponseProvider = provider?.id ?? "none";
 			failures.push({ provider: provider ?? candidateMeta, error });
 			if (error instanceof SearchProviderError && error.status === 429) {
-				rateLimitedUntil.set(engineKey, Date.now() + RATE_LIMIT_COOLDOWN_MS);
+				rateLimitedUntil.set(cooldown, Date.now() + RATE_LIMIT_COOLDOWN_MS);
 			}
 		}
 	}
@@ -525,6 +539,18 @@ async function executeSearch(
 }
 
 /**
+ * Discover the credential store for a caller that supplied none. The
+ * session's own settings decide the store location (its agent directory) and
+ * account policies, so an isolated session does not silently open the
+ * process default with default rules. Without caller settings, discovery
+ * keeps its own global/config-file resolution.
+ */
+async function discoverSearchAuthStorage(scope: Settings | undefined): Promise<AuthStorage> {
+	if (!scope) return discoverAuthStorage();
+	return discoverSessionAuthStorage(scope.getAgentDir(), { settings: scope });
+}
+
+/**
  * Execute a web search query for CLI/testing workflows.
  *
  * `authStorage` may be omitted; in that case we discover one via the standard
@@ -542,7 +568,8 @@ export async function runSearchQuery(
 		signal?: AbortSignal;
 	} = {},
 ): Promise<{ content: Array<{ type: "text"; text: string }>; details: SearchResultDetails }> {
-	const createdAuthStorage = options.authStorage || options.modelRegistry ? undefined : await discoverAuthStorage();
+	const createdAuthStorage =
+		options.authStorage || options.modelRegistry ? undefined : await discoverSearchAuthStorage(options.settings);
 	const authStorage = options.authStorage ?? options.modelRegistry?.authStorage ?? createdAuthStorage;
 	if (!authStorage) {
 		throw new Error("Failed to initialize authentication storage");
@@ -606,7 +633,7 @@ export class WebSearchTool implements AgentTool<typeof webSearchSchema, SearchRe
 		_onUpdate?: AgentToolUpdateCallback<SearchResultDetails>,
 		_context?: AgentToolContext,
 	): Promise<AgentToolResult<SearchResultDetails>> {
-		const authStorage = this.#session.authStorage ?? (await discoverAuthStorage());
+		const authStorage = this.#session.authStorage ?? (await discoverSearchAuthStorage(this.#session.settings));
 		const sessionId = this.#session.getSessionId?.() ?? undefined;
 		return executeSearch(_toolCallId, params, {
 			authStorage,
@@ -635,12 +662,13 @@ export const webSearchCustomTool: CustomTool<typeof webSearchSchema, SearchResul
 		ctx: CustomToolContext,
 		signal?: AbortSignal,
 	) {
-		const authStorage = ctx.modelRegistry?.authStorage ?? (await discoverAuthStorage());
+		const authStorage = ctx.modelRegistry?.authStorage ?? (await discoverSearchAuthStorage(ctx.settings));
 		const sessionId = ctx.sessionManager.getSessionId();
 		return executeSearch(toolCallId, params, {
 			authStorage,
 			modelRegistry: ctx.modelRegistry,
 			sessionId,
+			settings: ctx.settings,
 			sessionModel: ctx.model,
 			signal,
 		});

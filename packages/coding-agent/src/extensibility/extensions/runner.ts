@@ -2154,6 +2154,7 @@ export class ExtensionRunner {
 			cwd: this.cwd,
 			sessionManager: this.sessionManager,
 			modelRegistry: this.modelRegistry,
+			settings: this.settings,
 			isProjectTrusted: () => true,
 			agent,
 			get model() {

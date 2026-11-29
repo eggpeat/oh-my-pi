@@ -95,6 +95,7 @@ import type {
 } from "../../session/anthropic-slow-mode";
 import type { UsageLimitState } from "../../session/usage-limit";
 import type { SearchParams } from "../../web/search/providers/base";
+import type { OverlayLayers } from "../../config/settings";
 import type { SearchResponse } from "../../web/search/types";
 import type { RpcMethod } from "../rpc";
 
@@ -341,12 +342,22 @@ export type MainGenerateImage = (
 	options: WireImageOptions,
 ) => Promise<ImageGenerationResult>;
 
+/** Worker session settings as plain data: its own overlay layers. The main
+ * side rebuilds them over the session settings mirrored to main; absent when
+ * the caller supplied none. */
+export interface WireSearchSettings {
+	layers: OverlayLayers[];
+}
+
 /**
  * Search parameters as a main-side `webSearch` hook receives them: main
- * supplies its own `AuthStorage` and registry; `fetch` crosses as {@link WorkerFetch}.
+ * supplies its own `AuthStorage` and registry; `fetch` crosses as {@link WorkerFetch};
+ * the worker session settings cross as {@link WireSearchSettings} layers, rebuilt
+ * on main over the session's mirrored parent.
  */
-export interface WireSearchParams extends Omit<SearchParams, "authStorage" | "modelRegistry" | "fetch"> {
+export interface WireSearchParams extends Omit<SearchParams, "authStorage" | "modelRegistry" | "fetch" | "settings"> {
 	fetchOnWorker?: WorkerFetch;
+	settings?: WireSearchSettings;
 }
 
 /** A provider `webSearch` hook run on main for a worker. */
