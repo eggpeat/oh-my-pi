@@ -4,21 +4,51 @@
 
 ### Added
 
-- Added `EditStore.close()`, which empties the store and drops every later write ([#20981](https://github.com/can1357/oh-my-pi/pull/20981) by [@sjawhar](https://github.com/sjawhar))
-- Commit creation accepts `hookSession` to set the three OMP session variables for Git hooks without allowing arbitrary environment overrides ([#20364](https://github.com/can1357/oh-my-pi/issues/20364), [#20367](https://github.com/can1357/oh-my-pi/pull/20367) by [@Eridanus117](https://github.com/Eridanus117)).
+- `ShellFilesystem.onAccess` reports how a shell run escalates its work: `read` (files read, directories listed), `write` (entries created, changed or removed), `execute` (a program launched), each at most once
+- `HighlightStream.preview()` highlights an unfinished line without advancing the stream ([#21202](https://github.com/can1357/oh-my-pi/pull/21202) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+
+### Changed
+
+- x64 platforms now ship a single native addon for x86-64-v2 CPUs, named `pi_natives.<platform>-x64.node` like the arm64 addons. The separate AVX2 build is gone, which halves the linux-x64 package.
+- `highlightCode` now uses bat's set of about 220 grammars plus Stencil's (adding Vue, Svelte, Less, Git Attributes, Blade, Gleam, CUDA, HLSL, Metal, WGSL, PTX, LLVM IR, and x86 and ARM64 assembly, among others).
+
+### Removed
+
+- Removed the `PI_NATIVE_VARIANT` environment variable, which chose between the AVX2 and baseline x64 addons.
 
 ### Fixed
 
-- Fixed the bash tool's built-in `grep` with a context option (`-A`, `-B`, `-C`, a count of 0 too) printing no `--` between the groups of lines of two inputs; as GNU grep does, an input's first group now follows the group separator whenever an earlier input selected a line ([#20986](https://github.com/can1357/oh-my-pi/pull/20986) by [@sjawhar](https://github.com/sjawhar))
-- Fixed the shell's built-in `grep -P` matching a digit outside ASCII, such as `٣`, with `\d`: `\d` now matches only the ASCII digits 0–9 in every locale, as in GNU grep ([#20927](https://github.com/can1357/oh-my-pi/pull/20927) by [@sjawhar](https://github.com/sjawhar))
-- Fixed the `sed` builtin leaving different bytes than GNU sed 4.9 in a file that two of its `w` names write (`2w ./d/o` and `w d/o` on lines 1 to 3 now leave `2\n2\n3\n`); like GNU, it now also writes every `w` file when closing one of them fails or when it stops on an error ([#20957](https://github.com/can1357/oh-my-pi/pull/20957) by [@sjawhar](https://github.com/sjawhar))
-- Fixed Mermaid edge labels in flowcharts and state diagrams hiding other labels, corners, route crossings, arrowheads, subgraph frames and subgraph titles: a label whose default spot is taken now moves along its edge to the nearest clear spot when one exists ([#20924](https://github.com/can1357/oh-my-pi/pull/20924) by [@loishi](https://github.com/loishi))
-- Fixed the bash tool's built-in `grep` matching only ASCII letters with `[[:alpha:]]`, `[[:alnum:]]`, `[[:upper:]]` and `[[:lower:]]` in a UTF-8 locale, where GNU grep matches every letter; a search whose patterns (`-e` and `-f` together) would compile to more than 2 MiB with them, such as `[[:alpha:]]\{1,100\}`, keeps the ASCII classes so that it builds at once ([#20900](https://github.com/can1357/oh-my-pi/pull/20900) by [@sjawhar](https://github.com/sjawhar))
-- Fixed shell `rg --null-data` ending records, counts, file names and context separators with a newline instead of NUL, and missing matches anchored at the end of a record (for example `rg --null-data -o '[0-9]$'`) ([#20574](https://github.com/can1357/oh-my-pi/pull/20574) by [@sjawhar](https://github.com/sjawhar))
-- Fixed shell `rg --replace` and `--vimgrep` finding an extra empty match after the end of each line ([#20574](https://github.com/can1357/oh-my-pi/pull/20574) by [@sjawhar](https://github.com/sjawhar))
-- Fixed shell `grep -z` ending `-c` counts, `-l` and `-L` file names and the `--` context separator with NUL instead of a newline, as GNU grep does ([#20574](https://github.com/can1357/oh-my-pi/pull/20574) by [@sjawhar](https://github.com/sjawhar))
-- Fixed the bash tool's built-in `xargs`, `find -exec` and `env` treating a directory as a missing command and running a script whose `#!` interpreter is missing or not executable; such a command is now refused before it runs, as `execve` refuses it ([#20930](https://github.com/can1357/oh-my-pi/pull/20930) by [@sjawhar](https://github.com/sjawhar))
-- Fixed the shell's `read -t` ignoring its timeout on input that never blocks (`read -t 0.5 x < /dev/zero`), and a cancelled command leaving such a read running ([#20795](https://github.com/can1357/oh-my-pi/pull/20795) by [@itskaism](https://github.com/itskaism))
+- Fixed `highlightCode` never returning on deeply nested JavaScript, which froze the JavaScript thread ([#21133](https://github.com/can1357/oh-my-pi/issues/21133)).
+
+## [19.4.0] - 2026-11-30
+
+### Added
+
+- Added `MessageCounter`, which counts an agent message's tokens directly from its JavaScript object, counting tool-call arguments as their `JSON.stringify` text.
+- `countTokens` and `MessageCounter` can count tokens offline for more models: Gemma 3 and Gemma 4 E4B, Qwen 2–3.0 / Xiaomi MiMo (`Encoding.Qwen2`), MiniMax Text-01 through M3.x (`Encoding.MiniMax`), and Llama 4 / Meta Muse (`Encoding.Llama4`). `Encoding.Gemini4` gives approximate, count-only results for Gemini 4 Argon, Hydrogen, Carbon and Neon.
+- Added `EditStore.close()`, which clears the store and ignores any writes made after it ([#20981](https://github.com/can1357/oh-my-pi/pull/20981) by [@sjawhar](https://github.com/sjawhar)).
+- Commit creation now accepts a `hookSession` option, which passes the three OMP session variables to Git hooks without allowing arbitrary environment overrides ([#20364](https://github.com/can1357/oh-my-pi/issues/20364), [#20367](https://github.com/can1357/oh-my-pi/pull/20367) by [@Eridanus117](https://github.com/Eridanus117)).
+- `ShellRunResult` now has an `exited` field that reports whether `exit` or `set -e` ended the command ([#18879](https://github.com/can1357/oh-my-pi/issues/18879), [#21002](https://github.com/can1357/oh-my-pi/pull/21002) by [@Bensonluo](https://github.com/Bensonluo)).
+
+### Changed
+
+- Mermaid flowcharts and state diagrams with repeated edges render several times faster. Other flowcharts and state diagrams get smaller gains or no measurable change ([#21097](https://github.com/can1357/oh-my-pi/pull/21097) by [@loishi](https://github.com/loishi)).
+
+### Fixed
+
+- Fixed Mermaid flowchart and state diagram edge and label placement. Repeated edges between two nodes no longer move their stems onto a box corner. Long labels entering a box from the left no longer cover the box border or arrowhead. Labels now move to the nearest clear spot along their edge when their default position would overlap other content ([#21092](https://github.com/can1357/oh-my-pi/pull/21092) by [@loishi](https://github.com/loishi), [#20924](https://github.com/can1357/oh-my-pi/pull/20924) by [@loishi](https://github.com/loishi)).
+- Fixed standalone binaries failing to load `pi_natives` when another build of the same version starts at the same time and deletes its extracted addon ([#20438](https://github.com/can1357/oh-my-pi/issues/20438)).
+- SQLite lock protection now works under PRoot instead of warning that it is unavailable ([#18421](https://github.com/can1357/oh-my-pi/issues/18421)).
+- Word diffs in one-line edit previews now highlight whole words in Cyrillic, Greek, Arabic, Devanagari and other space-separated scripts, instead of single letters ([#21036](https://github.com/can1357/oh-my-pi/issues/21036)).
+- On Linux, `PowerAssertion.start()` and desktop application listing and launching no longer leave one idle thread per CPU behind the first time they are used ([#20385](https://github.com/can1357/oh-my-pi/pull/20385) by [@iliaal](https://github.com/iliaal)).
+- On Android/Termux, cleaning up leftover processes no longer fails after every turn ([#20984](https://github.com/can1357/oh-my-pi/issues/20984), [#20991](https://github.com/can1357/oh-my-pi/pull/20991) by [@koeria](https://github.com/koeria)).
+- On Linux, a PTY command waiting at a prompt is now detected when the shell polls the terminal before reading, as bash's timed `read` and BusyBox `sh` do ([#20219](https://github.com/can1357/oh-my-pi/issues/20219)).
+- The built-in `grep` now matches GNU grep more closely. Context separators appear between match groups across inputs, even with zero lines of context. With `-z`, counts, filenames and separators end with a NUL byte. In `-P` mode, `\d` matches only ASCII digits. In UTF-8 locales, POSIX classes recognize Unicode letters. If any locale named in the environment cannot be loaded, `grep` stays in the C locale. Locale-aware built-ins no longer crash on very long locale values that contain `;` ([#20986](https://github.com/can1357/oh-my-pi/pull/20986) by [@sjawhar](https://github.com/sjawhar), [#20574](https://github.com/can1357/oh-my-pi/pull/20574) by [@sjawhar](https://github.com/sjawhar), [#20927](https://github.com/can1357/oh-my-pi/pull/20927) by [@sjawhar](https://github.com/sjawhar), [#20900](https://github.com/can1357/oh-my-pi/pull/20900) by [@sjawhar](https://github.com/sjawhar), [#21027](https://github.com/can1357/oh-my-pi/pull/21027) by [@sjawhar](https://github.com/sjawhar)).
+- The built-in `rg --null-data` now uses NUL terminators consistently and finds matches anchored at the end of a record. `--replace` and `--vimgrep` no longer report a spurious empty match after each line ([#20574](https://github.com/can1357/oh-my-pi/pull/20574) by [@sjawhar](https://github.com/sjawhar)).
+- The built-in `sed` now matches GNU sed when several `w` commands write to the same file. It still writes to every `w` destination if a close fails or processing stops on an error ([#20957](https://github.com/can1357/oh-my-pi/pull/20957) by [@sjawhar](https://github.com/sjawhar)).
+- The built-in `env`, `xargs` and `find -exec` now resolve commands the way Linux does. Directories are reported as non-executable rather than missing, and an empty command name as not found. They refuse scripts whose `#!` interpreter is missing or not executable, and refuse a shell builtin name that `PATH` has only as a directory or non-executable file. A `PATH` entry they cannot search counts as permission denied. A relative `#!` interpreter is looked up from the working directory ([#20930](https://github.com/can1357/oh-my-pi/pull/20930) by [@sjawhar](https://github.com/sjawhar), [#21025](https://github.com/can1357/oh-my-pi/pull/21025) by [@sjawhar](https://github.com/sjawhar)).
+- Shell `read -t` now honors its timeout even when input never blocks, and cancelling the command stops the read ([#20795](https://github.com/can1357/oh-my-pi/pull/20795) by [@itskaism](https://github.com/itskaism)).
+- On macOS, completions, spelling suggestions and autocorrection now respect the language of multilingual input. Autocorrection no longer changes words the spell checker accepts ([#12475](https://github.com/can1357/oh-my-pi/pull/12475) by [@aleister1102](https://github.com/aleister1102)).
 
 ## [19.3.0] - 2026-11-28
 

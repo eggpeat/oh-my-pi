@@ -4,7 +4,30 @@
 
 ### Fixed
 
-- Fixed Codex models such as GPT-6.2 Sol disappearing for up to two hours, failing with `Unknown model`, after a slow or failed model-list request on the official ChatGPT backend ([#20720](https://github.com/can1357/oh-my-pi/pull/20720) by [@lij113](https://github.com/lij113))
+- Databricks Claude serving endpoints (`databricks-claude-*`) are now recognized as Claude and get the same model settings as Claude on other hosts ([#21172](https://github.com/can1357/oh-my-pi/issues/21172))
+- Vercel AI Gateway model discovery now uses the default gateway URL when the configured base URL is empty or whitespace, instead of fetching nothing ([#21125](https://github.com/can1357/oh-my-pi/pull/21125) by [@JamieJ5926](https://github.com/JamieJ5926)).
+### Added
+
+- `promptCacheSessionHeader` and `sessionHeader` (KDL `prompt-cache-session-header`, `session-header`) accept any header name
+
+
+### Removed
+
+- Session headers are no longer chosen from the base URL: Morph (`api.morphllm.com`) now gets the generic `x-session-id` with the conversation id, and a custom provider pointing at `api.x.ai` sends `x-grok-conv-id` only with `providerType: xai` or `compat.promptCacheSessionHeader`
+
+## [19.4.0] - 2026-11-30
+
+### Added
+
+- Added the Verda Inference provider with Kimi K3.1 Pro and DeepSeek V4.1 Flash 1017. Sign in with `/login verda` or set `VERDA_INFERENCE_API_KEY` ([#19496](https://github.com/can1357/oh-my-pi/pull/19496) by [@EzgiTastan](https://github.com/EzgiTastan)).
+- Local token counts now use each model's own published tokenizer instead of the OpenAI fallback. This covers Gemini 2.0–3.5, Gemma 3 (270M/1B/4B/12B/27B), Gemma 4 E4B, Xiaomi MiMo V2.x, MiniMax M1–M3.x, Meta Muse Spark, Wonder, Ember, Glimmer and Llama 4. Gemini 4 Argon, Hydrogen, Carbon and Neon, including their effort variants, now use a local `gemini4` tokenizer. The `-fast` variants still use the fallback.
+
+### Fixed
+
+- Fixed LiteLLM models that are missing from LiteLLM's cost map losing native tool calling. With `tools.format: auto`, these models now keep receiving native `tools` ([#21061](https://github.com/can1357/oh-my-pi/issues/21061)).
+- Fixed LiteLLM models offering a generic set of reasoning effort levels. Models now offer only the levels declared in `model_info.reasoning_effort_levels`, and declaring `none` turns thinking off ([#11353](https://github.com/can1357/oh-my-pi/issues/11353)).
+- Fixed outdated intelligence scores and missing output speeds in the bundled catalog, such as Claude Fable 5.1 on OpenRouter and Vercel AI Gateway.
+- Fixed catalog refreshes that briefly hid available models and caused "Unknown model" errors. Codex models now stay available when ChatGPT's model list is slow or fails. Cursor variants, including long-context models, stay available when Cursor returns only its basic model list ([#20720](https://github.com/can1357/oh-my-pi/pull/20720) by [@lij113](https://github.com/lij113), [#16554](https://github.com/can1357/oh-my-pi/pull/16554) by [@gchai](https://github.com/gchai)).
 
 ## [19.3.0] - 2026-11-28
 

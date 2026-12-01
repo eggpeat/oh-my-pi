@@ -20,13 +20,16 @@ export interface SubagentProgressPayload {
 	detached?: boolean;
 }
 
+/** How a subagent run ended, as its settled lifecycle frame reports it. */
+export type SubagentRunEnd = "completed" | "failed" | "aborted";
+
 /** Payload emitted on TASK_SUBAGENT_LIFECYCLE_CHANNEL */
 export interface SubagentLifecyclePayload {
 	id: string;
 	agent: string;
 	agentSource: AgentSource;
 	description?: string;
-	status: "started" | "completed" | "failed" | "aborted";
+	status: "started" | SubagentRunEnd;
 	sessionFile?: string;
 	parentToolCallId?: string;
 	index: number;
@@ -77,6 +80,15 @@ const STATUS_MAP: Record<string, ObservableSession["status"]> = {
 	failed: "failed",
 	aborted: "aborted",
 };
+
+/**
+ * The progress a row keeps once its run has ended: a copy without the executor's `extractedToolData` (every `yield`
+ * payload and nested `task` result of the run) and `currentToolArgs`, which no reader of an ended row shows.
+ */
+function endedProgress(progress: AgentProgress): AgentProgress {
+	const { extractedToolData: _extractedToolData, currentToolArgs: _currentToolArgs, ...kept } = progress;
+	return kept;
+}
 
 export class SessionObserverRegistry {
 	#sessions = new Map<string, ObservableSession>();
@@ -230,6 +242,8 @@ export class SessionObserverRegistry {
 							// A kept-alive or parked agent's next turn restarts its clock; the prior turn's
 							// snapshot must not be aged across the idle gap before the new turn's first frame.
 							if (payload.status === "started") existing.progressAt = undefined;
+							// An ended run lets go of its run data.
+							else if (existing.progress) existing.progress = endedProgress(existing.progress);
 						} else {
 							this.#sessions.set(payload.id, {
 								id: payload.id,
@@ -274,7 +288,7 @@ export class SessionObserverRegistry {
 							existing.index = payload.index;
 							existing.parentToolCallId = payload.parentToolCallId ?? existing.parentToolCallId;
 							existing.detached = payload.detached ?? existing.detached;
-							existing.progress = progress;
+							existing.progress = existing.status === "active" ? progress : endedProgress(progress);
 							existing.progressAt = now;
 							if (progress.description) existing.description = progress.description;
 							if (payload.sessionFile) existing.sessionFile = payload.sessionFile;
@@ -294,7 +308,7 @@ export class SessionObserverRegistry {
 								detached: payload.detached,
 								index: payload.index,
 								lastUpdate: now,
-								progress,
+								progress: progressActive ? progress : endedProgress(progress),
 								progressAt: now,
 							});
 						}
