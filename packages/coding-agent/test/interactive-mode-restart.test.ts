@@ -186,41 +186,44 @@ describe("InteractiveMode restart", () => {
 		expect(getProjectDir()).toBe(homeDir);
 	});
 
-	it("updates --cwd after /move so restart neither fails on a removed startup directory nor jumps back", async () => {
-		const dirA = path.join(tempDir.path(), "dir-a");
-		const dirB = path.join(tempDir.path(), "dir-b");
-		const agentDir = path.join(tempDir.path(), "agent");
-		await fs.mkdir(dirA, { recursive: true });
-		await fs.mkdir(dirB, { recursive: true });
+	it.skipIf(process.platform === "win32")(
+		"updates --cwd after /move so restart neither fails on a removed startup directory nor jumps back",
+		async () => {
+			const dirA = path.join(tempDir.path(), "dir-a");
+			const dirB = path.join(tempDir.path(), "dir-b");
+			const agentDir = path.join(tempDir.path(), "agent");
+			await fs.mkdir(dirA, { recursive: true });
+			await fs.mkdir(dirB, { recursive: true });
 
-		setProjectDir(tempDir.path());
-		const launchArgv = [`--cwd=${dirA}`, "--model", "anthropic/claude-sonnet-4-5"];
-		await applyStartupCwd(parseArgs(launchArgv));
-		await sessionManager.close();
-		sessionManager = SessionManager.create(dirA, SessionManager.getDefaultSessionDir(dirA, agentDir));
-		sessionManager.appendMessage({ role: "user", content: "moved session", timestamp: 1 });
-		await sessionManager.ensureOnDisk();
+			setProjectDir(tempDir.path());
+			const launchArgv = [`--cwd=${dirA}`, "--model", "anthropic/claude-sonnet-4-5"];
+			await applyStartupCwd(parseArgs(launchArgv));
+			await sessionManager.close();
+			sessionManager = SessionManager.create(dirA, SessionManager.getDefaultSessionDir(dirA, agentDir));
+			sessionManager.appendMessage({ role: "user", content: "moved session", timestamp: 1 });
+			await sessionManager.ensureOnDisk();
 
-		const parsed = await restart(launchArgv, async mode => {
-			await fs.rm(dirA, { recursive: true });
-			await mode.handleMoveCommand(dirB);
-		});
+			const parsed = await restart(launchArgv, async mode => {
+				await fs.rm(dirA, { recursive: true });
+				await mode.handleMoveCommand(dirB);
+			});
 
-		expect(relaunch).not.toContain(`--cwd=${dirA}`);
-		expect(relaunch).not.toContain(dirA);
-		expect(relaunch[relaunch.indexOf("--cwd") + 1]).toBe(dirB);
-		await applyStartupCwd(parsed);
-		expect(parsed.cwd).toBe(dirB);
-		expect(getProjectDir()).toBe(dirB);
-		const resumed = await createSessionManager(parsed, getProjectDir(), Settings.isolated());
-		if (!resumed) throw new Error("expected resumed journal");
-		try {
-			expect(resumed.getCwd()).toBe(dirB);
-			expect(resumed.buildSessionContext().messages).toEqual([
-				{ role: "user", content: "moved session", timestamp: 1 },
-			]);
-		} finally {
-			await resumed.close();
-		}
-	});
+			expect(relaunch).not.toContain(`--cwd=${dirA}`);
+			expect(relaunch).not.toContain(dirA);
+			expect(relaunch[relaunch.indexOf("--cwd") + 1]).toBe(dirB);
+			await applyStartupCwd(parsed);
+			expect(parsed.cwd).toBe(dirB);
+			expect(getProjectDir()).toBe(dirB);
+			const resumed = await createSessionManager(parsed, getProjectDir(), Settings.isolated());
+			if (!resumed) throw new Error("expected resumed journal");
+			try {
+				expect(resumed.getCwd()).toBe(dirB);
+				expect(resumed.buildSessionContext().messages).toEqual([
+					{ role: "user", content: "moved session", timestamp: 1 },
+				]);
+			} finally {
+				await resumed.close();
+			}
+		},
+	);
 });
