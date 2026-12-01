@@ -9,6 +9,7 @@
  */
 import type { ArgDescriptor, CliConfig, CommandMetadata, FlagDescriptor } from "@oh-my-pi/pi-utils/cli";
 import { BUILTIN_TOOL_NAMES } from "../tools/builtin-names";
+import { OPTIONAL_VALUE_FLAGS } from "./flag-tables";
 
 export type Shell = "bash" | "zsh" | "fish";
 
@@ -20,7 +21,8 @@ export type ValueSource =
 	| { kind: "list"; values: readonly string[] } // static comma-separated list
 	| { kind: "models"; multiple: boolean } // dynamic: live model catalog
 	| { kind: "sessions" } // dynamic: on-disk sessions
-	| { kind: "file" }
+	| { kind: "file" } // any path
+	| { kind: "absoluteFile" } // path that must be absolute (e.g. `--trusted-extension`)
 	| { kind: "dir" };
 
 export interface CompletionFlag {
@@ -32,6 +34,8 @@ export interface CompletionFlag {
 	value: ValueSource;
 	/** Flag may appear multiple times (oclif `multiple`). */
 	repeatable: boolean;
+	/** The value may be omitted (e.g. a bare `--session` opens the picker). */
+	optional?: boolean;
 }
 
 export type CompletionArg = Pick<CompletionFlag, "name" | "description" | "value">;
@@ -69,6 +73,11 @@ const NAMED_SOURCES: Record<string, ValueSource> = {
 	tools: { kind: "list", values: BUILTIN_TOOL_NAMES },
 	"session-dir": DIR,
 	"plugin-dir": DIR,
+	// Literal strings, not paths — never complete filenames.
+	"provider-session-id": { kind: "value" },
+	"prompt-cache-key": { kind: "value" },
+	// Must be an absolute path; relative paths are rejected.
+	"trusted-extension": { kind: "absoluteFile" },
 };
 
 function optionsValue(desc: FlagDescriptor | ArgDescriptor): ValueSource | undefined {
@@ -94,6 +103,7 @@ function buildFlags(command: CommandMetadata): CompletionFlag[] {
 			description: desc.description ?? "",
 			value: flagValue(name, desc),
 			repeatable: Boolean(desc.multiple),
+			optional: OPTIONAL_VALUE_FLAGS.has(`--${name}`),
 		});
 	}
 	return out;
@@ -215,6 +225,12 @@ const VALUE_COMPLETIONS: {
 		zsh: ":dir:_files -/",
 		fish: "-x -a '(__fish_complete_directories (commandline -ct))'",
 	}),
+	absoluteFile: () => ({
+		// Only absolute paths are accepted, so a relative word completes to nothing.
+		bash: `if [[ "$cur" == /* ]]; then _omp_path -f; fi; return 0`,
+		zsh: ":file:_omp_abs_files",
+		fish: `-f -a '(string match -q -- "/*" (commandline -ct); and __fish_complete_path)'`,
+	}),
 };
 
 function completeValue(v: ValueSource, bin: string): ShellCompletion {
@@ -231,10 +247,19 @@ function bashWords(values: readonly string[]): string {
 
 /** Handler completing `flags` after `-`, `elseBranch` otherwise. */
 function bashHandler(bin: string, fn: string, flags: CompletionFlag[], elseBranch: (words: string) => string): string {
+	const words = flags.flatMap(flagLabels).join(" ");
 	const arms = flags
 		.filter(f => f.value.kind !== "flag")
-		.map(f => `\t\t${flagLabels(f).join("|")})\n\t\t\t${completeValue(f.value, bin).bash}\n\t\t\t;;`);
-	const words = flags.flatMap(flagLabels).join(" ");
+		.map(f => {
+			const value = completeValue(f.value, bin).bash;
+			// A flag with an optional value (`--session`) must not swallow the next
+			// word when that word is another flag: offer the flags of this scope for
+			// a dash-prefixed word, and the flag's values otherwise.
+			const body = f.optional
+				? `if [[ "$cur" == -* ]]; then COMPREPLY=( $(compgen -W "${words}" -- "$cur") ); return 0; else ${value}; fi`
+				: value;
+			return `\t\t${flagLabels(f).join("|")})\n\t\t\t${body}\n\t\t\t;;`;
+		});
 	return `${fn}() {
 	case "$prev" in
 ${arms.join("\n")}
@@ -323,7 +348,11 @@ function zshDesc(s: string): string {
 }
 
 function zshFlagSpec(bin: string, f: CompletionFlag): string {
-	const body = `[${zshDesc(f.description)}]${completeValue(f.value, bin).zsh}`;
+	const description = `[${zshDesc(f.description)}]`;
+	const action = completeValue(f.value, bin).zsh;
+	// `::` marks the value as optional, so zsh keeps offering the option names
+	// when the next word starts with a dash (`omp --session --model`).
+	const body = f.optional && action.startsWith(":") ? `${description}::${action.slice(1)}` : `${description}${action}`;
 	if (f.char && f.repeatable) return `'*'{-${f.char},--${f.name}}'${body}'`;
 	if (f.char) return `'(-${f.char} --${f.name})'{-${f.char},--${f.name}}'${body}'`;
 	return `'${f.repeatable ? "*" : ""}--${f.name}${body}'`;
@@ -382,7 +411,14 @@ _omp_models_list() {
 	done
 	_values -s , 'models' $items
 }
-_omp_tools() { _values -s , 'tools' ${toolNames} }`,
+_omp_tools() { _values -s , 'tools' ${toolNames} }
+# Only absolute paths are accepted by the flags that use this action, so a
+# relative word completes to nothing.
+_omp_abs_files() {
+	local -a expl
+	[[ "$PREFIX" == /* ]] || return 1
+	_wanted files expl file _files
+}`,
 		`_omp_commands() {
 	local -a commands
 	commands=(
@@ -421,7 +457,10 @@ function fishFlagLine(bin: string, cond: string, f: CompletionFlag): string {
 	if (f.char) segs.push(`-s ${f.char}`);
 	segs.push(`-l ${f.name}`);
 	if (f.description) segs.push(`-d '${shellDesc(f.description)}'`);
-	const val = completeValue(f.value, bin).fish;
+	// An optional value must not hide the option names, so the flag keeps
+	// its candidates but loses the exclusive (`-x`) argument requirement.
+	const fish = completeValue(f.value, bin).fish;
+	const val = f.optional ? fish.replace("-x", "-f") : fish;
 	if (val) segs.push(val);
 	return segs.join(" ");
 }
