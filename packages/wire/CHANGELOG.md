@@ -2,9 +2,12 @@
 
 ## [Unreleased]
 
+## [19.4.1] - 2026-12-01
+
 ### Added
 
-- Added `tool` on `omp.tape.span` rows: the raw tool name of the call the span records (`read`, `bash`), absent on a result or a job's life.
+- Added an `interrupted` flag on `omp.assistant` blocks. It's set when a reply stops early, for example when it's aborted. Hosts can use it to treat the reply as unanswered and keep the earlier work open. An Esc interrupt doesn't show a label.
+- Added a `tool` field on `omp.tape.span` rows. It holds the raw name of the tool the span records, such as `read` or `bash`. Spans for tool results and job lifetimes don't include it.
 
 ## [19.4.0] - 2026-11-30
 
