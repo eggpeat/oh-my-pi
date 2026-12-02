@@ -95,7 +95,7 @@ import type {
 } from "../../session/anthropic-slow-mode";
 import type { UsageLimitState } from "../../session/usage-limit";
 import type { SearchParams } from "../../web/search/providers/base";
-import type { OverlayLayers } from "../../config/settings";
+import type { OverlayLayers, Settings } from "../../config/settings";
 import type { SearchResponse } from "../../web/search/types";
 import type { RpcMethod } from "../rpc";
 
@@ -342,10 +342,11 @@ export type MainGenerateImage = (
 	options: WireImageOptions,
 ) => Promise<ImageGenerationResult>;
 
-/** Worker session settings as plain data: its own overlay layers. The main
- * side rebuilds them over the session settings mirrored to main; absent when
- * the caller supplied none. */
+/** Worker session settings as plain data. `ancestor` is the mirrored root (the
+ * main instance, when this crosses a thread). `layers` are every overlay between
+ * that root and the caller, root first — not only the caller's own writes. */
 export interface WireSearchSettings {
+	ancestor?: Settings;
 	layers: OverlayLayers[];
 }
 

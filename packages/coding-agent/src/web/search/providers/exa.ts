@@ -16,7 +16,7 @@ import {
 	withAuth,
 } from "@oh-my-pi/pi-ai";
 import { $env, asRecord } from "@oh-my-pi/pi-utils";
-import { resolveSettings, type Settings } from "../../../config/settings";
+import { isAnonymousSearchFallback, resolveSettings, type Settings } from "../../../config/settings";
 import { normalizeMcpToolPayload } from "../../../exa/mcp-client";
 import { readMcpJsonRpcResponse } from "../../../mcp/json-rpc";
 import type { SearchResponse, SearchSource } from "../types";
@@ -43,8 +43,11 @@ interface ExaThrottle {
 }
 
 let exaThrottles = new WeakMap<Settings, ExaThrottle>();
+/** Callers with no settings share one schedule; their settings instances are not shared. */
+let anonymousThrottle: ExaThrottle = { nextRequestAt: 0, chain: Promise.resolve() };
 
 function exaThrottleFor(scope: Settings): ExaThrottle {
+	if (isAnonymousSearchFallback(scope)) return anonymousThrottle;
 	let throttle = exaThrottles.get(scope);
 	if (!throttle) {
 		throttle = { nextRequestAt: 0, chain: Promise.resolve() };
@@ -125,6 +128,7 @@ async function waitForExaSearchSlot(signal: AbortSignal | undefined, scope: Sett
 /** Reset Exa request pacing state for isolated provider tests. */
 export function resetExaSearchThrottleForTest(): void {
 	exaThrottles = new WeakMap();
+	anonymousThrottle = { nextRequestAt: 0, chain: Promise.resolve() };
 }
 
 type ExaSearchType = "neural" | "fast" | "auto" | "deep";

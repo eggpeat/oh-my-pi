@@ -30,7 +30,7 @@ import type {
 	ModelRegistryRefreshOptions,
 	ProviderConfigInput,
 } from "../../config/model-registry";
-import { resolveSettings, type Settings } from "../../config/settings";
+import { overlayAncestry, resolveSettings, restoreOverlayChain, type Settings } from "../../config/settings";
 import { declaredTools } from "../../utils/tool-declarations";
 import { type RemoteObject, registerRpcError, rpcSync } from "../rpc";
 import type {
@@ -165,15 +165,15 @@ function webSearchOnMain(webSearch: ProviderSearch, registry: ModelRegistry): Ma
 	};
 }
 
-/** Rebuild a worker's settings over this thread's session settings (the mirrored parent). */
+/** Rebuild a worker's settings over the caller's mirrored ancestor, not whatever session owns the registry. */
 function fromWireSearchSettings(wire: WireSearchSettings, registry: ModelRegistry): Settings {
-	let scope = registry.settings ?? resolveSettings();
-	for (const layers of wire.layers) scope = scope.restoreOverlay(layers);
-	return scope;
+	const parent = wire.ancestor ?? registry.settings ?? resolveSettings();
+	return restoreOverlayChain(parent, wire.layers);
 }
 
 function toWireSearchSettings(settings: Settings): WireSearchSettings {
-	return { layers: [settings.overlayLayers()] };
+	const { ancestor, layers } = overlayAncestry(settings);
+	return { ancestor, layers };
 }
 
 function toWireProviderConfig(config: ProviderConfigInput, registry: ModelRegistry): WireProviderConfig {

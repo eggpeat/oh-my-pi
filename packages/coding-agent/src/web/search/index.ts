@@ -5,12 +5,13 @@
  * providers with provider-specific parameters exposed conditionally.
  */
 
+import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import { type Api, type AssistantMessage, type AuthStorage, type Model, tokenUsage } from "@oh-my-pi/pi-ai";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
-import { formatAge, formatCount, prompt, truncate } from "@oh-my-pi/pi-utils";
+import { formatAge, formatCount, getAgentDir, prompt, truncate } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../../config/auxiliary-model-policy";
 import { ModelRegistry } from "../../config/model-registry";
 import { type RoleChainCandidate, resolveModelRoleValue, resolveRoleChain } from "../../config/model-resolver";
@@ -21,7 +22,7 @@ import webSearchSystemPrompt from "../../prompts/system/web-search.md" with { ty
 import webSearchDescription from "../../prompts/tools/web-search.md" with { type: "text" };
 import { journalCompletion, type ModelUsageLedger } from "../../session/model-usage-journal";
 import { resolveConfiguredModelTarget } from "../../session/role-models";
-import { discoverAuthStorage, discoverSessionAuthStorage } from "../../session/auth-broker-config";
+import { discoverSessionAuthStorage } from "../../session/auth-broker-config";
 import type { ToolSession } from "../../tools";
 import { throwIfAborted } from "../../tools/tool-errors";
 import {
@@ -152,6 +153,11 @@ const RATE_LIMIT_COOLDOWN_MS = 5 * 60 * 1000;
  */
 const rateLimitedUntil = new Map<string, number>();
 
+/** Drop rate-limit cooldowns so one test's 429 cannot suppress the next test's first request. */
+export function resetSearchCooldownsForTest(): void {
+	rateLimitedUntil.clear();
+}
+
 /**
  * Cooldown table key for one engine candidate. SearXNG is self-hosted: the same
  * `web/searxng` model can point at different servers in different sessions, and a
@@ -278,10 +284,12 @@ async function executeSearch(
 	options: ExecuteSearchOptions,
 ): Promise<{ content: Array<{ type: "text"; text: string }>; details: SearchResultDetails }> {
 	const { authStorage, sessionId, signal } = options;
-	// The session's own settings (an ACP session's project, a subagent overlay) win over the process global.
-	const activeSettings = resolveSettings(options.settings);
+	// Explicit settings win; otherwise the supplied registry's session (an offline
+	// session passes only its registry) wins over process defaults.
+	const activeSettings = resolveSettings(options.settings ?? options.modelRegistry?.settings);
 	const modelRegistry =
-		options.modelRegistry ?? new ModelRegistry(authStorage, undefined, { settings: activeSettings });
+		options.modelRegistry ??
+		new ModelRegistry(authStorage, modelsFileFor(activeSettings), { settings: activeSettings });
 	const pool = roleCandidatePool("web", activeSettings, modelRegistry);
 	const candidates = params.model
 		? (() => {
@@ -539,14 +547,23 @@ async function executeSearch(
 }
 
 /**
- * Discover the credential store for a caller that supplied none. The
- * session's own settings decide the store location (its agent directory) and
- * account policies, so an isolated session does not silently open the
- * process default with default rules. Without caller settings, discovery
- * keeps its own global/config-file resolution.
+ * models.yml for a caller whose agent directory is not the process default.
+ * The default path stays implicit so the cache location matches a registry
+ * constructed without an explicit file.
+ */
+function modelsFileFor(scope: Settings): string | undefined {
+	const agentDir = path.normalize(scope.getAgentDir());
+	return agentDir === path.normalize(getAgentDir()) ? undefined : path.join(agentDir, "models.yml");
+}
+
+/**
+ * Discover the credential store for a caller that supplied none. The session's
+ * own settings decide the store location and account rules. Without caller
+ * settings, session discovery still applies project and runtime rules; the raw
+ * store factory skips them.
  */
 async function discoverSearchAuthStorage(scope: Settings | undefined): Promise<AuthStorage> {
-	if (!scope) return discoverAuthStorage();
+	if (!scope) return discoverSessionAuthStorage();
 	return discoverSessionAuthStorage(scope.getAgentDir(), { settings: scope });
 }
 
@@ -633,17 +650,23 @@ export class WebSearchTool implements AgentTool<typeof webSearchSchema, SearchRe
 		_onUpdate?: AgentToolUpdateCallback<SearchResultDetails>,
 		_context?: AgentToolContext,
 	): Promise<AgentToolResult<SearchResultDetails>> {
-		const authStorage = this.#session.authStorage ?? (await discoverSearchAuthStorage(this.#session.settings));
+		const existing = this.#session.authStorage ?? this.#session.modelRegistry?.authStorage;
+		const owned = existing === undefined;
+		const authStorage = existing ?? (await discoverSearchAuthStorage(this.#session.settings));
 		const sessionId = this.#session.getSessionId?.() ?? undefined;
-		return executeSearch(_toolCallId, params, {
-			authStorage,
-			modelRegistry: this.#session.modelRegistry,
-			sessionId,
-			sessionModel: this.#session.getActiveModel?.(),
-			settings: this.#session.settings,
-			signal,
-			usageLedger: this.#session.sessionManager,
-		});
+		try {
+			return await executeSearch(_toolCallId, params, {
+				authStorage,
+				modelRegistry: this.#session.modelRegistry,
+				sessionId,
+				sessionModel: this.#session.getActiveModel?.(),
+				settings: this.#session.settings,
+				signal,
+				usageLedger: this.#session.sessionManager,
+			});
+		} finally {
+			if (owned) authStorage.close();
+		}
 	}
 }
 
@@ -662,16 +685,22 @@ export const webSearchCustomTool: CustomTool<typeof webSearchSchema, SearchResul
 		ctx: CustomToolContext,
 		signal?: AbortSignal,
 	) {
-		const authStorage = ctx.modelRegistry?.authStorage ?? (await discoverSearchAuthStorage(ctx.settings));
+		const existing = ctx.modelRegistry?.authStorage;
+		const owned = existing === undefined;
+		const authStorage = existing ?? (await discoverSearchAuthStorage(ctx.settings));
 		const sessionId = ctx.sessionManager.getSessionId();
-		return executeSearch(toolCallId, params, {
-			authStorage,
-			modelRegistry: ctx.modelRegistry,
-			sessionId,
-			settings: ctx.settings,
-			sessionModel: ctx.model,
-			signal,
-		});
+		try {
+			return await executeSearch(toolCallId, params, {
+				authStorage,
+				modelRegistry: ctx.modelRegistry,
+				sessionId,
+				settings: ctx.settings,
+				sessionModel: ctx.model,
+				signal,
+			});
+		} finally {
+			if (owned) authStorage.close();
+		}
 	},
 };
 

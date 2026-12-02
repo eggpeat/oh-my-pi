@@ -139,15 +139,39 @@ interface ScopedLogin {
 }
 
 /**
- * Read a login handle bound to the endpoint's provenance. A login is trusted only when its
- * supplying layer is at least as deep as the layer that produced the endpoint in the same
- * merged view: a session that overrides just the server address must not inherit a login
- * that was written for a different server. An absent value is not withheld: a half-configured
- * Basic pair at the endpoint's own layer must still fail the "requires both" check.
+ * Endpoint effective on the instance that introduced `handle`'s value. A child that only
+ * changes the address must not inherit a login written for the parent's address, even when
+ * both values report the same provenance rank (both runtime overrides).
+ */
+function endpointAtLogin(handle: Setting<string | undefined>, scope: Settings): string | null {
+	let owner = scope;
+	for (let current = scope; ;) {
+		const parent = current.overlayParent();
+		if (!parent) break;
+		if (handle.get(current) !== handle.get(parent) || handle.provenance(current) !== handle.provenance(parent)) {
+			owner = current;
+			break;
+		}
+		owner = parent;
+		current = parent;
+	}
+	return cfgSearxngEndpoint.get(owner) ?? null;
+}
+
+/**
+ * Read a login handle bound to the endpoint it was configured for. A login is trusted only
+ * when its layer is at least as deep as the endpoint's, and the endpoint effective where the
+ * login was introduced is the endpoint being called. An absent value is not withheld: a
+ * half-configured Basic pair at the endpoint's own layer must still fail the "requires both" check.
  */
 function scopedLogin(handle: Setting<string | undefined>, scope: Settings, endpointRank: number): ScopedLogin {
 	const value = handle.get(scope) ?? null;
-	return { value, withheld: value !== null && PROVENANCE_RANK[handle.provenance(scope)] < endpointRank };
+	const effectiveEndpoint = cfgSearxngEndpoint.get(scope) ?? null;
+	const withheld =
+		value !== null &&
+		(PROVENANCE_RANK[handle.provenance(scope)] < endpointRank ||
+			endpointAtLogin(handle, scope) !== effectiveEndpoint);
+	return { value, withheld };
 }
 
 /** Find SearXNG authentication from settings or environment, bound to the endpoint's

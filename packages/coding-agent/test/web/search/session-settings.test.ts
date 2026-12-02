@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import type { AuthStorage, FetchImpl } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import {
@@ -10,18 +13,26 @@ import {
 import { customToolToDefinition } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as brokerConfig from "@oh-my-pi/pi-coding-agent/session/auth-broker-config";
 import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
+import * as threadIdentity from "@oh-my-pi/pi-coding-agent/thread/identity";
 import {
 	__proxyWebSearchForTesting as proxyWebSearchForTesting,
 	__webSearchOnMainForTesting as webSearchOnMainForTesting,
 } from "@oh-my-pi/pi-coding-agent/thread/services/model-registry-mirror";
-import { runSearchQuery, webSearchCustomTool } from "@oh-my-pi/pi-coding-agent/web/search";
+import { toolContextCodec } from "@oh-my-pi/pi-coding-agent/thread/services/tool-context";
+import {
+	resetSearchCooldownsForTest,
+	runSearchQuery,
+	WebSearchTool,
+	webSearchCustomTool,
+} from "@oh-my-pi/pi-coding-agent/web/search";
 import * as provider from "@oh-my-pi/pi-coding-agent/web/search/provider";
 import { SearchProvider } from "@oh-my-pi/pi-coding-agent/web/search/provider";
 import type { SearchParams } from "@oh-my-pi/pi-coding-agent/web/search/providers/base";
-import { searchExa } from "@oh-my-pi/pi-coding-agent/web/search/providers/exa";
+import { resetExaSearchThrottleForTest, searchExa } from "@oh-my-pi/pi-coding-agent/web/search/providers/exa";
 import { SearXNGProvider, searchSearXNG } from "@oh-my-pi/pi-coding-agent/web/search/providers/searxng";
 import { SearchProviderError, type SearchResponse } from "@oh-my-pi/pi-coding-agent/web/search/types";
-import { cfgSearxngEndpoint } from "@oh-my-pi/pi-coding-agent/web/settings";
+import { cfgSearxngEndpoint, cfgSearxngLanguage, cfgSearxngToken } from "@oh-my-pi/pi-coding-agent/web/settings";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
 
 /** Fixture strings are assembled at runtime so the test carries no secret-shaped text. */
@@ -112,6 +123,8 @@ describe("web search session settings", () => {
 
 	beforeEach(() => {
 		resetSettingsForTest();
+		resetSearchCooldownsForTest();
+		resetExaSearchThrottleForTest();
 		authStorage = createInMemoryAuthStorage();
 		for (const name of SEARCH_ENV) savedEnv.set(name, process.env[name]);
 		for (let i = 0; i < SEARCH_ENV.length; i++) setSearchEnv(i, undefined);
@@ -129,12 +142,13 @@ describe("web search session settings", () => {
 		savedEnv.clear();
 	});
 
-	it("keeps throwaway default settings stable and out of the session registry", () => {
+	it("keeps throwaway default settings out of the session registry and unshared", () => {
 		const first = resolveSettings();
 		const second = resolveSettings();
-		expect(first).toBe(second);
-		// A scoped lookup for the same directory must not resolve to the default instance.
 		expect(findScopedSettings(first.getCwd(), first.getAgentDir()) === first).toBe(false);
+		expect(findScopedSettings(second.getCwd(), second.getAgentDir()) === second).toBe(false);
+		cfgSearxngEndpoint.set(first, ENDPOINT_B);
+		expect(cfgSearxngEndpoint.get(second)).not.toBe(ENDPOINT_B);
 	});
 
 	it("runs runSearchQuery without an initialized global settings singleton", async () => {
@@ -216,13 +230,12 @@ describe("web search session settings", () => {
 		expect(seen[0]!.settings).toBe(session);
 	});
 
-	it("rebuilds the worker's settings on main for an extension's web search", async () => {
-		// The worker side serializes the session's own overlay layers; the main
-		// side rebuilds them over the session settings mirrored to main, so a
-		// worker's local changes survive the bridge the real call uses.
-		const session = Settings.isolated({ "searxng.endpoint": ENDPOINT_A });
-		const child = session.overlay({ "searxng.endpoint": ENDPOINT_B, "searxng.language": "all" });
-		const modelRegistry = new ModelRegistry(authStorage, undefined, { settings: session });
+	it("rebuilds a nested session on main even when the registry belongs to another session", async () => {
+		const root = Settings.isolated({ "searxng.endpoint": ENDPOINT_A, "searxng.language": "en" });
+		const mid = root.overlay({ "searxng.endpoint": ENDPOINT_B });
+		const leaf = mid.overlay({ "searxng.language": "de" });
+		const other = Settings.isolated({ "searxng.endpoint": "https://searx.other.example", "searxng.language": "fr" });
+		const modelRegistry = new ModelRegistry(authStorage, undefined, { settings: other });
 		const received: { settings: Settings | undefined }[] = [];
 		const onWorker = proxyWebSearchForTesting(
 			webSearchOnMainForTesting(params => {
@@ -233,15 +246,23 @@ describe("web search session settings", () => {
 		await onWorker({
 			query: "worker search",
 			systemPrompt: "",
-			settings: child,
+			settings: leaf,
 			authStorage,
 			modelRegistry,
 		} as SearchParams);
-		expect(received).toHaveLength(1);
-		const rebuilt = received[0]!.settings;
-		expect(rebuilt).toBeInstanceOf(Settings);
-		expect(rebuilt).not.toBe(child);
-		expect(cfgSearxngEndpoint.get(rebuilt!)).toBe(ENDPOINT_B);
+		const rebuilt = received[0]!.settings!;
+		expect(rebuilt).not.toBe(leaf);
+		expect(cfgSearxngEndpoint.get(rebuilt)).toBe(ENDPOINT_B);
+		expect(cfgSearxngLanguage.get(rebuilt)).toBe("de");
+		await onWorker({
+			query: "worker search again",
+			systemPrompt: "",
+			settings: leaf,
+			authStorage,
+			modelRegistry,
+		} as SearchParams);
+		expect(received[1]!.settings).toBe(rebuilt);
+		expect(findScopedSettings(rebuilt.getCwd(), rebuilt.getAgentDir()) === rebuilt).toBe(false);
 	});
 
 	it("does not send an environment login to a server the session switched to", async () => {
@@ -298,7 +319,8 @@ describe("web search session settings", () => {
 		const attempted: string[] = [];
 		vi.spyOn(provider, "getSearchProvider").mockImplementation((id: string) => {
 			attempted.push(id);
-			return Promise.resolve(new RateLimitedProvider());
+			if (id === "searxng") return Promise.resolve(new RateLimitedProvider());
+			return Promise.resolve(new RecordingProvider([]));
 		});
 
 		await runSearchQuery({ query: "first" }, { authStorage, modelRegistry, settings: sessionA });
@@ -308,7 +330,8 @@ describe("web search session settings", () => {
 		vi.restoreAllMocks();
 		vi.spyOn(provider, "getSearchProvider").mockImplementation((id: string) => {
 			attemptedB.push(id);
-			return Promise.resolve(new RateLimitedProvider());
+			if (id === "searxng") return Promise.resolve(new RateLimitedProvider());
+			return Promise.resolve(new RecordingProvider([]));
 		});
 		await runSearchQuery({ query: "second" }, { authStorage, modelRegistry, settings: sessionB });
 		expect(attemptedB).toContain("searxng");
@@ -393,5 +416,132 @@ describe("web search session settings", () => {
 
 		expect(new SearXNGProvider().isAvailable(authStorage, undefined, configured)).toBe(true);
 		expect(new SearXNGProvider().isAvailable(authStorage, undefined, bare)).toBe(false);
+	});
+
+	it("does not send a runtime login to a child that changed only the address", async () => {
+		const parent = Settings.isolated({ "searxng.endpoint": ENDPOINT_A });
+		cfgSearxngToken.override(parent, placeholder("parent", "login"));
+		const changed = parent.overlay({ "searxng.endpoint": ENDPOINT_B });
+		const blocked = await captureSearxngRequest(changed);
+		expect(blocked.origin).toBe(ENDPOINT_B);
+		expect(blocked.headers.has("Authorization")).toBe(false);
+		const unchanged = parent.overlay({ "searxng.language": "de" });
+		const allowed = await captureSearxngRequest(unchanged);
+		expect(allowed.origin).toBe(ENDPOINT_A);
+		expect(allowed.headers.has("Authorization")).toBe(true);
+	});
+
+	it("discovers credentials with session rules when the caller passes no settings", async () => {
+		const calls: Array<Settings | undefined> = [];
+		vi.spyOn(brokerConfig, "discoverSessionAuthStorage").mockImplementation((_agentDir, options) => {
+			calls.push(options?.settings);
+			return Promise.resolve(authStorage);
+		});
+		vi.spyOn(provider, "getSearchProvider").mockResolvedValue(new RecordingProvider([]));
+		await runSearchQuery({ query: "anything", model: "web/exa" }, {});
+		expect(calls).toEqual([undefined]);
+	});
+
+	it("loads models.yml from the caller's agent directory when no registry is supplied", async () => {
+		const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-search-agent-"));
+		const session = await Settings.init({ inMemory: true, agentDir, cwd: agentDir });
+		const seen: Array<string | undefined> = [];
+		vi.spyOn(provider, "getSearchProvider").mockImplementation(() =>
+			Promise.resolve({
+				id: "exa",
+				label: "Recording",
+				isAvailable: () => true,
+				isExplicitlyAvailable: () => true,
+				search: async (params: SearchParams) => {
+					seen.push(params.modelRegistry.mirrorInputs().modelsPath);
+				},
+			} as never),
+		);
+		await runSearchQuery({ query: "dir", model: "web/exa" }, { authStorage, settings: session });
+		expect(seen[0]).toBe(path.join(agentDir, "models.yml"));
+	});
+
+	it("honors an offline session when only its registry is supplied", async () => {
+		const offline = Settings.isolated({ "models.offline": true });
+		const modelRegistry = new ModelRegistry(authStorage, undefined, { settings: offline });
+		const attempted: string[] = [];
+		vi.spyOn(provider, "getSearchProvider").mockImplementation((id: string) => {
+			attempted.push(id);
+			return Promise.resolve(new RecordingProvider([]));
+		});
+		await runSearchQuery(
+			{ query: "offline" },
+			{
+				authStorage,
+				modelRegistry,
+				sessionModel: { id: "claude", provider: "anthropic", name: "claude", api: "anthropic-messages" } as never,
+			},
+		);
+		expect(attempted).toEqual([]);
+	});
+
+	it("uses the registry store and closes a store the tool opened itself", async () => {
+		const session = Settings.isolated({ modelRoles: { web: "web/tavily" } });
+		const modelRegistry = new ModelRegistry(authStorage, undefined, { settings: session });
+		const discovered = createInMemoryAuthStorage();
+		const close = vi.spyOn(discovered, "close");
+		vi.spyOn(brokerConfig, "discoverSessionAuthStorage").mockResolvedValue(discovered);
+		vi.spyOn(provider, "getSearchProvider").mockResolvedValue(new RecordingProvider([]));
+		const withRegistry = new WebSearchTool({
+			modelRegistry,
+			settings: session,
+			getSessionId: () => "s",
+		} as unknown as ToolSession);
+		await withRegistry.execute("c", { query: "q" });
+		expect(close).not.toHaveBeenCalled();
+		const opened = new WebSearchTool({
+			settings: session,
+			getSessionId: () => "s",
+		} as unknown as ToolSession);
+		await opened.execute("c", { query: "q" });
+		expect(close).toHaveBeenCalledTimes(1);
+		discovered.close();
+	});
+
+	it("keeps a worker tool's child settings across the tool-context handoff", () => {
+		const root = Settings.isolated({ "searxng.endpoint": ENDPOINT_A, "searxng.language": "en" });
+		const mirror = Settings.mirror(
+			{
+				write: () => root.mirrorState(),
+				refresh: async () => root.mirrorState(),
+				cloneForCwd: async () => root,
+			},
+			root.mirrorState(),
+		);
+		const mid = mirror.overlay({ "searxng.endpoint": ENDPOINT_B });
+		const leaf = mid.overlay({ "searxng.language": "de" });
+		vi.spyOn(threadIdentity, "isMainThread").mockReturnValue(false);
+		const encoded = toolContextCodec.encode({
+			sessionManager: {
+				getCwd: () => "/",
+				getRecordedCwd: () => "/",
+				getSessionDir: () => "/tmp",
+				getSessionId: () => "worker",
+				getSessionFile: () => undefined,
+				getSessionName: () => undefined,
+				getArtifactsDir: () => null,
+				getLeafId: () => null,
+				getHeader: () => null,
+				ensureOnDisk: async () => {},
+				allocateArtifactPath: async () => ({}),
+				saveArtifact: async () => undefined,
+				getArtifactPath: async () => null,
+				putBlob: async () => ({ id: "b" }),
+			},
+			modelRegistry: new ModelRegistry(authStorage, undefined, { settings: root }),
+			model: undefined,
+			settings: leaf,
+			isIdle: () => true,
+			hasQueuedMessages: () => false,
+			abort: () => {},
+		} as never);
+		const decoded = toolContextCodec.decode(encoded) as { settings?: Settings };
+		expect(cfgSearxngEndpoint.get(decoded.settings!)).toBe(ENDPOINT_B);
+		expect(cfgSearxngLanguage.get(decoded.settings!)).toBe("de");
 	});
 });

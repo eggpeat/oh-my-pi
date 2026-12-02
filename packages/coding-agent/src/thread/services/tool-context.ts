@@ -14,21 +14,21 @@
  *   on the sending thread, and shipping the transcript with every call is not viable.
  * - `isIdle()`/`hasQueuedMessages()` report the sender's state when the call was made.
  * - `abort()` aborts the sender's run (fire-and-forget).
- * - `settings`: a worker sends the nearest main-backed mirror of its settings (child-local overlay
- *   values are not visible to main-side tool code); main sends its instance, which the worker mirrors.
+ * - `settings`: on main, the live instance. On a worker, the nearest mirrored ancestor plus the
+ *   overlay layers between that ancestor and the caller, rebuilt on main (child-local values survive).
  * - `modelRegistry`, `model`, `localProtocolOptions`, `autoApprove` cross as values/proxies.
  */
 import type { Model } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../../config/model-registry";
-import { Settings } from "../../config/settings";
+import { overlayAncestry, restoreOverlayChain, type OverlayLayers, Settings } from "../../config/settings";
 import type { CustomToolContext } from "../../extensibility/custom-tools/types";
 import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
 import type { ArtifactManagerApi } from "../../session/artifacts";
 import type { BlobPutOptions, BlobPutResult } from "../../session/blob-store";
 import type { SessionEntry, SessionHeader, SessionTreeNode, UsageStatistics } from "../../session/session-entries";
 import type { ReadonlySessionManager } from "../../session/session-manager";
-import { isMainThread } from "../identity";
+import * as threadIdentity from "../identity";
 import type { RpcCodec } from "../rpc";
 
 /** Codec kind of {@link toolContextCodec}. */
@@ -61,6 +61,8 @@ export interface WireToolContext {
 	readonly queued: boolean;
 	readonly abort: () => void;
 	readonly settings: Settings | undefined;
+	/** Overlay layers between {@link settings} and the caller, root first. Absent on the main thread. */
+	readonly settingsLayers?: OverlayLayers[];
 	readonly localProtocolOptions: LocalProtocolOptions | undefined;
 	readonly autoApprove: boolean | undefined;
 }
@@ -207,7 +209,7 @@ function wireSessionView(manager: ReadonlySessionManager): WireSessionView {
 
 /** The settings a worker can name to main: itself when it mirrors a main instance, else its nearest mirrored ancestor. */
 function sendableSettings(settings: Settings | undefined): Settings | undefined {
-	if (isMainThread()) return settings;
+	if (threadIdentity.isMainThread()) return settings;
 	for (let current = settings; current; current = current.overlayParent()) {
 		if (current.isMirror) return current;
 	}
@@ -216,6 +218,10 @@ function sendableSettings(settings: Settings | undefined): Settings | undefined 
 
 function encodeToolContext(ctx: CustomToolContext): WireToolContext {
 	const abort = ctx.abort;
+	const chain = ctx.settings ? overlayAncestry(ctx.settings) : undefined;
+	// Main already holds the live overlay. A worker can only name the mirrored ancestor;
+	// the layers between that ancestor and the caller travel as plain data and are rebuilt on main.
+	const settings = threadIdentity.isMainThread() ? ctx.settings : sendableSettings(chain?.ancestor);
 	return {
 		session: wireSessionView(ctx.sessionManager),
 		modelRegistry: ctx.modelRegistry,
@@ -223,7 +229,8 @@ function encodeToolContext(ctx: CustomToolContext): WireToolContext {
 		idle: ctx.isIdle(),
 		queued: ctx.hasQueuedMessages(),
 		abort: () => abort(),
-		settings: sendableSettings(ctx.settings),
+		settings,
+		settingsLayers: threadIdentity.isMainThread() ? undefined : chain?.layers,
 		localProtocolOptions: ctx.localProtocolOptions,
 		autoApprove: ctx.autoApprove,
 	};
@@ -242,7 +249,8 @@ function isWireToolContext(value: unknown): value is WireToolContext {
 function decodeToolContext(data: unknown): CustomToolContext {
 	if (!isWireToolContext(data)) throw new Error("custom-tool-context: malformed wire value");
 	const { idle, queued, abort } = data;
-	const settings = data.settings instanceof Settings ? data.settings : undefined;
+	const base = data.settings instanceof Settings ? data.settings : undefined;
+	const settings = base && data.settingsLayers?.length ? restoreOverlayChain(base, data.settingsLayers) : base;
 	return {
 		sessionManager: new ToolContextSessionView(data.session),
 		modelRegistry: data.modelRegistry,

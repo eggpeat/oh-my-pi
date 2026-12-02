@@ -1019,8 +1019,14 @@ export class Settings {
 	 *
 	 * @throws Error when `overrides` names an unknown setting or a value its definition rejects.
 	 */
-	overlay(overrides: Readonly<Record<string, unknown>> = {}, options: { derived?: boolean } = {}): Settings {
-		const child = new Settings({ inMemory: true, cwd: this.#cwd, agentDir: this.#agentDir, overrides });
+	overlay(
+		overrides: Readonly<Record<string, unknown>> = {},
+		options: { derived?: boolean; register?: boolean } = {},
+	): Settings {
+		const child = new Settings(
+			{ inMemory: true, cwd: this.#cwd, agentDir: this.#agentDir, overrides },
+			{ projection: options.register === false },
+		);
 		child.#storage = this.#storage;
 		child.#parent = this;
 		child.#derived = options.derived ?? false;
@@ -1051,8 +1057,8 @@ export class Settings {
 	}
 
 	/** {@link overlay} of this instance whose own layers are `layers` (from {@link overlayLayers}). */
-	restoreOverlay(layers: OverlayLayers): Settings {
-		const child = this.overlay({}, { derived: layers.derived });
+	restoreOverlay(layers: OverlayLayers, options: { register?: boolean } = {}): Settings {
+		const child = this.overlay({}, { derived: layers.derived, register: options.register });
 		child.#global = structuredClone(layers.global);
 		child.#overrides = structuredClone(layers.overrides);
 		child.#rebuildMerged();
@@ -4606,13 +4612,52 @@ export function isSettingsInitialized(): boolean {
 	return globalInstance !== null;
 }
 
+/** One rebuilt view per parent and layer list, so a repeated worker search does not register a new child. */
+const restoredOverlayViews = new WeakMap<Settings, Map<string, Settings>>();
+
 /**
- * Shared fallback for callers that supply no settings and have no initialized global:
- * one unregistered in-memory instance (env and defaults still apply). Reused so repeated
- * one-shot calls keep per-instance state such as provider request pacing, and kept out
- * of the session registry so {@link findScopedSettings} never resolves to it.
+ * Overlay children of `parent` whose own layers are `layers` (root first), not registered as
+ * sessions. The same parent and layers return the same instance.
  */
-let fallbackSettings: Settings | null = null;
+export function restoreOverlayChain(parent: Settings, layers: readonly OverlayLayers[]): Settings {
+	if (layers.length === 0) return parent;
+	const key = JSON.stringify(layers);
+	let byKey = restoredOverlayViews.get(parent);
+	const cached = byKey?.get(key);
+	if (cached) return cached;
+	let scope = parent;
+	for (const layer of layers) scope = scope.restoreOverlay(layer, { register: false });
+	if (!byKey) {
+		byKey = new Map();
+		restoredOverlayViews.set(parent, byKey);
+	}
+	byKey.set(key, scope);
+	return scope;
+}
+
+/** The root of `settings` and the overlay layers between that root and `settings`, root first. */
+export function overlayAncestry(settings: Settings): { ancestor: Settings; layers: OverlayLayers[] } {
+	const layers: OverlayLayers[] = [];
+	let current = settings;
+	while (current.overlayParent()) {
+		layers.push(current.overlayLayers());
+		current = current.overlayParent()!;
+	}
+	layers.reverse();
+	return { ancestor: current, layers };
+}
+
+/**
+ * Callers with no settings and no initialized global each get a fresh unregistered
+ * instance. Sharing one writable instance would let a provider hook's address change
+ * leak into the next caller; pacing for these callers is shared separately.
+ */
+const anonymousSearchFallbacks = new WeakSet<Settings>();
+
+/** Whether `scope` is a throwaway default from {@link resolveSettings}, not a real session. */
+export function isAnonymousSearchFallback(scope: Settings): boolean {
+	return anonymousSearchFallbacks.has(scope);
+}
 
 /**
  * Resolve the effective settings for a feature that accepts an optional per-session
@@ -4623,8 +4668,9 @@ let fallbackSettings: Settings | null = null;
 export function resolveSettings(instance?: Settings): Settings {
 	if (instance) return instance;
 	if (globalInstance) return globalInstance;
-	fallbackSettings ??= Settings.isolated({}, { projection: true });
-	return fallbackSettings;
+	const fresh = Settings.isolated({}, { projection: true });
+	anonymousSearchFallbacks.add(fresh);
+	return fresh;
 }
 
 /**
@@ -4672,7 +4718,6 @@ export function resetSettingsForTest(): void {
 	liveSettingsInstances.clear();
 	globalInstance = null;
 	globalInstancePromise = null;
-	fallbackSettings = null;
 	releaseGlobalMirrorEffects = undefined;
 	clearBoundSettingsMethods();
 	// Effect-owned process state (theme, redaction, request limits, …) returns to its defaults.
