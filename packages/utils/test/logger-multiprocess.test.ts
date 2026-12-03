@@ -25,16 +25,19 @@ function localDayBefore(base: Date, daysAgo: number): string {
 	return localDay(date);
 }
 
-/** Runs a short-lived process that logs one record into `logsDir` and closes its sink; returns its pid. */
-async function runInvocation(logsDir: string): Promise<number> {
+/**
+ * Runs a short-lived process that logs one record into `logsDir` and closes its sink; returns its pid.
+ * Retention is scheduled for a later event-loop turn, so pass `false` to exit before that turn.
+ */
+async function runInvocation(logsDir: string, yieldForPrune = true): Promise<number> {
 	const probePath = path.join(await tempDir("omp-logger-probe-"), "probe.ts");
+	const pause = yieldForPrune ? "await new Promise<void>(resolve => setImmediate(resolve));\n" : "";
 	await Bun.write(
 		probePath,
 		`import { info, setTransports } from ${JSON.stringify(loggerModuleUrl)};
 setTransports({ file: ${JSON.stringify(logsDir)} });
 info("multiprocess probe");
-await new Promise<void>(resolve => setImmediate(resolve));
-setTransports({ file: false });
+${pause}setTransports({ file: false });
 `,
 	);
 	const proc = Bun.spawn([process.execPath, probePath], { stdin: "ignore", stdout: "ignore", stderr: "pipe" });
@@ -112,5 +115,13 @@ describe("multiprocess file logging", () => {
 		const entries = await fs.readdir(logsDir);
 		for (const name of [...expired, expiredAudit]) expect(entries).not.toContain(name);
 		for (const name of retained) expect(entries).toContain(name);
+	});
+
+	it("does not prune when the process exits before the event loop turns", async () => {
+		const logsDir = await tempDir("omp-logger-immediate-exit-");
+		const expired = "omp.2020-01-01.9000001.log";
+		await writeAged(logsDir, expired, 2);
+		await runInvocation(logsDir, false);
+		expect(await fs.readdir(logsDir)).toContain(expired);
 	});
 });
