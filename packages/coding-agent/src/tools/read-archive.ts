@@ -5,7 +5,8 @@ import { type ArchiveFormat, type ArchiveReader, formatArchiveEntryLines, openAr
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import type { ToolSession } from "../sdk";
 import { convertBufferWithMarkit } from "../utils/markit";
-import type { ReadToolDetails } from "./details/read";
+import type { ReadFileTarget, ReadToolDetails } from "./details/read";
+import { formatPathRelativeToCwd } from "./path-utils";
 import { RACY_STAMP_WINDOW_MS } from "./racy-stamp";
 import type { ResolvedArchiveReadPath } from "./read-archive-path";
 import {
@@ -82,6 +83,8 @@ export async function readArchive(
 	readPdfPage: (options: PdfPageReadOptions) => Promise<AgentToolResult<ReadToolDetails>>,
 	readImage: (options: ArchiveImageReadOptions) => Promise<AgentToolResult<ReadToolDetails>>,
 	signal?: AbortSignal,
+	/** Receives the archive + member identity once resolved (compaction file lists and stale-read pruning name it). */
+	readTarget?: { value?: ReadFileTarget },
 ): Promise<AgentToolResult<ReadToolDetails>> {
 	throwIfAborted(signal);
 	const { absolutePath, suffixResolution } = resolvedArchivePath;
@@ -99,20 +102,30 @@ export async function readArchive(
 	let sel = parseSel(lineSelector);
 	let pdfImageRead: PdfImageReadTarget | null = null;
 	let node = archive.getNode(archiveSubPath);
+	// Selector text/kind the recorded target reports: the member's own selector,
+	// a JSON query, or a selector the whole subPath turned out to be.
+	let selText = lineSelector;
+	let selKind: ReadFileTarget["kind"] =
+		sel.kind === "lines" || sel.kind === "tail" ? "range" : sel.kind === "none" ? undefined : "alt";
 	// A literal member containing `?` wins; only a miss admits a JSON query.
 	const jsonTarget = node ? null : splitJsonQueryTarget(archiveSubPath);
 	const jsonSelector = jsonTarget ? parseJsonSelector(jsonTarget.queryString) : null;
 	if (jsonTarget && jsonSelector) {
 		archiveSubPath = jsonTarget.jsonPath;
 		node = archive.getNode(archiveSubPath);
+		// The query is the member's view identity; a member line selector still applies after it.
+		selText = `${jsonTarget.queryString}${lineSelector ? `:${lineSelector}` : ""}`;
+		selKind = "alt";
 	}
 	if (!node && archiveSubPath) {
 		// `archive.zip:500` / `archive.zip:raw`: a subPath naming no member is a selector on the archive root.
 		const wholeSel = parseSel(archiveSubPath);
 		if (wholeSel.kind !== "none") {
 			node = archive.getNode("");
+			selText = archiveSubPath;
 			archiveSubPath = "";
 			sel = wholeSel;
+			selKind = wholeSel.kind === "lines" || wholeSel.kind === "tail" ? "range" : "alt";
 		}
 	}
 	if (!node && sel.kind === "none") {
@@ -129,11 +142,26 @@ export async function readArchive(
 		if (jsonSelector) throw new ToolError(`JSON selectors require a text archive member, not ${kind}.`);
 	};
 
+	// Report the archive + member identity the read resolved so file lists and
+	// stale-read pruning name the member itself, never the bare archive path.
+	const recordTarget = (member: string): void => {
+		if (!readTarget) return;
+		const archiveDisplay =
+			resolvedArchivePath.suffixResolution?.to ??
+			formatPathRelativeToCwd(resolvedArchivePath.absolutePath, session.cwd);
+		readTarget.value = {
+			path: member ? `${archiveDisplay}:${member}` : archiveDisplay,
+			sel: pdfImageRead ? undefined : selText,
+			kind: pdfImageRead ? "alt" : selKind,
+		};
+	};
+
 	if (node.isDirectory) {
 		requireTextMember("a directory");
 		if (isMultiRange(sel)) {
 			throw new ToolError("Multi-range line selectors are not supported for archive directory listings.");
 		}
+		recordTarget(archiveSubPath);
 		const allEntries = archive.listDirectory(archiveSubPath);
 		// Selectors address entries with line semantics: `a.zip:dir:50-` starts the
 		// listing at the 50th entry, `a.zip:dir:-20` lists the last 20.
@@ -153,6 +181,7 @@ export async function readArchive(
 
 	const entry = await archive.readFile(archiveSubPath);
 	throwIfAborted(signal);
+	recordTarget(pdfImageRead ? `${entry.path}:${pdfImageRead.member}` : entry.path);
 	const memberPath = `${absolutePath}:${entry.path}`;
 	// File loaders get only the selected, extraction-bounded member, under an owned name rather than its untrusted archive path.
 	const loadScratchMember = async (
