@@ -274,9 +274,8 @@ export const streamDevin: StreamFunction<"devin-agent"> = (
 				output.upstreamModel = assignment.modelUid;
 			}
 			// `/fast`: the effort's wire uid swaps for its fast-lane twin, billed at the lane's card.
-			// A gateway-learned lane has no local wire map; only the gateway can route it.
 			const lane = assignment === undefined && options?.serviceTier === "priority" ? model.priorityLane : undefined;
-			const fastUid = lane?.routes?.[options?.chatModelUid ?? model.requestModelId ?? model.id];
+			const fastUid = lane?.routes[options?.chatModelUid ?? model.requestModelId ?? model.id];
 			if (lane && fastUid !== undefined) {
 				output.serviceTier = "priority";
 				cost = lane.cost;

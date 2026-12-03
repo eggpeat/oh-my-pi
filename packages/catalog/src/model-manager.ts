@@ -10,7 +10,7 @@ import {
 	getBundledProviderModelHash,
 	isBundledModelSlice,
 } from "./models";
-import { TimeBasedCostShape } from "./pricing";
+import { ModelCostShape } from "./pricing";
 import { type Api, type Model, modelKind, type ModelSpec, type Provider } from "./types";
 import { isRecord } from "./utils";
 
@@ -896,8 +896,6 @@ async function buildDiscoveredModelSpecs<TApi extends Api>(values: unknown): Pro
 	return { models, explicitKindModels };
 }
 
-/** Finite rates; 0 and negatives stay valid. */
-const FiniteTokenCost = type({ input: "number", output: "number", cacheRead: "number", cacheWrite: "number" });
 /** Discovery output is built in memory, so optional fields may be present as `undefined`. */
 const ModelSpecShape = type({
 	id: "string > 0",
@@ -908,10 +906,7 @@ const ModelSpecShape = type({
 	baseUrl: "string",
 	"reasoning?": "boolean | undefined",
 	input: "('text' | 'image')[] > 0",
-	cost: FiniteTokenCost.and({
-		"timeBased?": TimeBasedCostShape.or("undefined"),
-		"longContext?": FiniteTokenCost.and({ inputThreshold: "number > 0" }).or("undefined"),
-	}),
+	cost: ModelCostShape,
 	contextWindow: "number > 0 | null",
 	maxTokens: "number > 0 | null",
 });

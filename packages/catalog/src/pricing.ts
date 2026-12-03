@@ -32,6 +32,23 @@ export function isTimeBasedCost(value: unknown): value is TimeBasedCost {
 	return TimeBasedCostShape.allows(value);
 }
 
+/** Finite rates; 0 and negatives stay valid. */
+const FiniteTokenCost = type({ input: "number", output: "number", cacheRead: "number", cacheWrite: "number" });
+
+/** Discovery model cost: finite rates plus optional validated schedule and long-context tier. */
+export const ModelCostShape = FiniteTokenCost.and({
+	"timeBased?": TimeBasedCostShape.or("undefined"),
+	"longContext?": FiniteTokenCost.and({
+		inputThreshold: "number > 0",
+		"inputThresholdInclusive?": "boolean | undefined",
+	}).or("undefined"),
+});
+
+/** Validate a model cost card, including any schedule or long-context tier. */
+export function isModelCost(value: unknown): value is ModelCost {
+	return ModelCostShape.allows(value);
+}
+
 function payload(value: unknown, keys: readonly string[], field: string): Record<string, unknown> {
 	if (!isRecord(value) || Object.keys(value).some(key => !keys.includes(key))) {
 		throw new Error(`Invalid time-based-cost ${field}`);

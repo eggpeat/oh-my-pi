@@ -3,21 +3,22 @@
  *
  * A gateway serves every model it can route as a {@link PiNativeModelSpec}:
  * the facts a client acts on locally (identity, limits, thinking ladder,
- * pricing, and whether a model has a fast lane). Routing state stays on the
- * gateway: base URLs, headers, account entitlements, and provider wire ids
- * (including a fast lane's `routes`) never cross the wire, so a client learns
- * no credential or account detail.
+ * pricing, and fast-lane availability). Routing state stays on the gateway:
+ * base URLs, headers, account entitlements, provider wire profiles, and a fast
+ * lane's `routes` map never cross the wire, so a client learns no credential or
+ * account detail.
  *
  * A client whose provider rides `transport: "pi-native"` takes that provider's
  * roster from here ({@link fetchPiNativeModels}, wired by
  * `piNativeModelManagerOptions`), so models the gateway discovered at runtime
  * are selectable without being bundled in the client.
  */
+import { isModelCost } from "../pricing";
 import { toModelSpec } from "../provider-models/bundled-references";
 import type { Api, FetchImpl, Model, ModelCost, ModelSpec } from "../types";
 import { discoveryFetch, isRecord } from "../utils";
 
-/** Fast-lane price a client can act on. The wire-id map stays on the gateway. */
+/** Fast-lane metadata a client acts on locally; `routes` stays on the gateway. */
 export interface PiNativePriorityLane {
 	/** Logical id the lane was listed under; `buildModel` prices it under this id's catalog rules. */
 	id: string;
@@ -52,10 +53,10 @@ export type PiNativeModelSpec = Pick<
 	| "isRecommended"
 > & {
 	/**
-	 * Fast lane the gateway can route, without the wire-id map. Absent when the
-	 * served model has no fast lane. A pi-native client uses it to offer `/fast`
-	 * and sends `serviceTier: "priority"`; the gateway holds the wire map and
-	 * routes the request.
+	 * Fast lane the gateway can route for this caller, without `routes`. Absent
+	 * when the served model has no fast lane or the caller is scoped. A
+	 * pi-native client uses it to offer `/fast` and sends `serviceTier: "priority"`;
+	 * the gateway holds `routes` and routes the request.
 	 */
 	priorityLane?: PiNativePriorityLane;
 };
@@ -65,9 +66,9 @@ export interface PiNativeModelsResponse {
 	models: PiNativeModelSpec[];
 }
 
-/** The {@link PiNativeModelSpec} fields of `spec`; both ends drop everything else, including a fast lane's wire ids. */
-function pickPiNativeSpec(spec: PiNativeModelSpec): PiNativeModelSpec {
-	const priorityLane = piNativePriorityLane(spec.priorityLane);
+/** The {@link PiNativeModelSpec} fields of `spec`; both ends drop everything else, including `priorityLane.routes`. */
+function pickPiNativeSpec(spec: PiNativeModelSpec, includePriorityLane = true): PiNativeModelSpec {
+	const priorityLane = includePriorityLane ? piNativePriorityLane(spec.priorityLane) : undefined;
 	return {
 		id: spec.id,
 		name: spec.name,
@@ -95,27 +96,23 @@ function pickPiNativeSpec(spec: PiNativeModelSpec): PiNativeModelSpec {
 	};
 }
 
-/** `{ id, cost }` from a lane, or `undefined` when the lane cannot be priced. Wire ids are never copied. */
+/** `{ id, cost }` from a lane, or `undefined` when the lane has no valid price card. `routes` is never copied. */
 function piNativePriorityLane(lane: unknown): PiNativePriorityLane | undefined {
 	if (!isRecord(lane)) return undefined;
 	const id = lane.id;
 	const cost = lane.cost;
-	if (typeof id !== "string" || id.length === 0 || !isLaneCost(cost)) return undefined;
+	if (typeof id !== "string" || id.length === 0 || !isModelCost(cost)) return undefined;
 	return { id, cost };
 }
 
-function isLaneCost(value: unknown): value is ModelCost {
-	return (
-		isRecord(value) &&
-		typeof value.input === "number" &&
-		Number.isFinite(value.input) &&
-		typeof value.output === "number" &&
-		Number.isFinite(value.output) &&
-		typeof value.cacheRead === "number" &&
-		Number.isFinite(value.cacheRead) &&
-		typeof value.cacheWrite === "number" &&
-		Number.isFinite(value.cacheWrite)
-	);
+/** Options for projecting a gateway-served model onto `GET /v1/pi/models`. */
+export interface ToPiNativeModelSpecOptions {
+	/**
+	 * Whether the caller is a scoped gateway client. Scoped clients cannot set
+	 * `serviceTier`, so fast lanes whose `priority` tier the gateway would drop
+	 * are omitted.
+	 */
+	scoped?: boolean;
 }
 
 /**
@@ -123,8 +120,14 @@ function isLaneCost(value: unknown): value is ModelCost {
  * {@link toModelSpec}, so unverified thinking never reaches a client as
  * reasoning capability.
  */
-export function toPiNativeModelSpec(model: Model<Api>): PiNativeModelSpec {
-	return pickPiNativeSpec(toModelSpec(model));
+export function toPiNativeModelSpec(model: Model<Api>): PiNativeModelSpec;
+export function toPiNativeModelSpec(model: Model<Api>, options?: ToPiNativeModelSpecOptions): PiNativeModelSpec;
+export function toPiNativeModelSpec(
+	model: Model<Api>,
+	options?: ToPiNativeModelSpecOptions | number,
+): PiNativeModelSpec {
+	const scoped = typeof options === "object" && options !== null && options.scoped === true;
+	return pickPiNativeSpec(toModelSpec(model), !scoped);
 }
 
 /** Where and as whom to read one provider's roster from a gateway. */
@@ -143,7 +146,7 @@ export interface PiNativeModelDiscoveryOptions {
  * routed at the gateway.
  *
  * Returns `null` when the gateway predates the route (404): the provider then
- * keeps its bundled roster. Malformed rows are skipped. A fast lane is kept as its id and price; wire ids on the row are dropped.
+ * keeps its bundled roster. Malformed rows are skipped. A fast lane is read with an empty `routes` map; any `priorityLane.routes` map on the wire is dropped.
  *
  * @throws when the request fails, the gateway answers any other non-2xx
  * status (e.g. 401 for a wrong bearer), or the body is not a model list.
@@ -173,7 +176,12 @@ export async function fetchPiNativeModels(options: PiNativeModelDiscoveryOptions
 		) {
 			continue;
 		}
-		models.push({ ...pickPiNativeSpec(row), baseUrl });
+		const { priorityLane, ...spec } = pickPiNativeSpec(row);
+		models.push({
+			...spec,
+			...(priorityLane !== undefined ? { priorityLane: { ...priorityLane, routes: {} } } : {}),
+			baseUrl,
+		});
 	}
 	return models;
 }

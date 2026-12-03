@@ -861,7 +861,10 @@ function handleModelsList(opts: AuthGatewayRouteOptions): Response {
 
 /** `GET /v1/pi/models`: the `/v1/models` catalog as specs, from which pi-native clients build their rosters. */
 function handlePiNativeModelsList(opts: AuthGatewayRouteOptions): Response {
-	const body: PiNativeModelsResponse = { models: [...uniqueListedModels(opts)].map(toPiNativeModelSpec) };
+	const scoped = opts.client !== undefined;
+	const body: PiNativeModelsResponse = {
+		models: [...uniqueListedModels(opts)].map(model => toPiNativeModelSpec(model, { scoped })),
+	};
 	return json(200, body);
 }
 
