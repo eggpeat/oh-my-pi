@@ -119,6 +119,20 @@ interface VcsSnapshot {
 	readonly activeRepoRoot?: string;
 }
 
+/**
+ * When recorded work on one message ended. An assistant `timestamp` is the
+ * request start, so only its `completedAt` (stamped at `message_end`) counts.
+ */
+function recordedActivityEnd(message: {
+	role?: string;
+	timestamp?: unknown;
+	completedAt?: unknown;
+}): number | undefined {
+	if (typeof message.completedAt === "number" && Number.isFinite(message.completedAt)) return message.completedAt;
+	if (message.role === "assistant") return undefined;
+	return typeof message.timestamp === "number" && Number.isFinite(message.timestamp) ? message.timestamp : undefined;
+}
+
 /** See the module docs. */
 export class SessionStatusLine implements StatusLineModel {
 	readonly #revision = signal(0);
@@ -565,8 +579,9 @@ export class SessionStatusLine implements StatusLineModel {
 	/**
 	 * Fold a window whose run ended while another session was on screen. The bar
 	 * never saw that session's end event, so an open window would restart the
-	 * activity timer for a session that is already idle. Credit stops at the last
-	 * recorded message, the closest known end; idle time after it is not counted.
+	 * activity timer for a session that is already idle. Credit stops at the
+	 * response's local finish (`completedAt`), not its request-start timestamp;
+	 * idle time after that finish is not counted.
 	 */
 	#closeWindowOfEndedRun(session: AgentViewSession): void {
 		const meter = this.#meters.get(session);
@@ -577,16 +592,17 @@ export class SessionStatusLine implements StatusLineModel {
 		meter.since = undefined;
 	}
 
-	/** Newest finite message timestamp, or undefined when the run left none. */
+	/**
+	 * Latest known end of work on `session`. An assistant `timestamp` is the
+	 * request start; `completedAt` is the local finish stamped at `message_end`.
+	 */
 	#lastRecordedActivity(session: AgentViewSession): number | undefined {
-		const messages = session.messages;
-		for (let i = messages.length - 1; i >= 0; i--) {
-			const message = messages[i];
-			if (!message || !("timestamp" in message)) continue;
-			const at = message.timestamp;
-			if (typeof at === "number" && Number.isFinite(at)) return at;
+		let latest: number | undefined;
+		for (const message of session.messages) {
+			const at = recordedActivityEnd(message);
+			if (at !== undefined && (latest === undefined || at > latest)) latest = at;
 		}
-		return undefined;
+		return latest;
 	}
 
 	/** Tick the wall clock once a second while a segment shows time or a turn's active window is open. */

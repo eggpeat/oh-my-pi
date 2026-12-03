@@ -100,21 +100,27 @@ describe("status line clock sync", () => {
 
 		line.setSession(main);
 		vi.advanceTimersByTime(60_000);
-		// The run's last write lands while main is on screen; its end never reaches this line.
+		// The response started at 4s (its timestamp) and finished at 40s (`completedAt`).
+		// The finish never reaches this line.
 		Object.assign(worker, {
 			runStartedAt: undefined,
 			isStreaming: false,
 			messages: [
 				{ role: "user", timestamp: 5_000_000_000, content: "go" },
-				{ role: "assistant", timestamp: 5_000_010_000, content: [{ type: "text", text: "done" }] },
+				{
+					role: "assistant",
+					timestamp: 5_000_004_000,
+					completedAt: 5_000_040_000,
+					content: [{ type: "text", text: "done" }],
+				},
 			],
 		});
 		line.setSession(worker);
-		expect(line.facts().activeMs).toBe(10_000);
+		expect(line.facts().activeMs).toBe(40_000);
 		const frozen = line.facts().now;
 		vi.advanceTimersByTime(5_000);
 		expect(line.facts().now).toBe(frozen);
-		expect(line.facts().activeMs).toBe(10_000);
+		expect(line.facts().activeMs).toBe(40_000);
 	});
 
 	it("shows a new loop's countdown from the current time when the clock restarts after a long idle", () => {
