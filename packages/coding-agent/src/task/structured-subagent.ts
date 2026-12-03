@@ -218,7 +218,7 @@ export interface EffectiveSubagentPolicy {
 	modelRole?: string;
 	/** Extension routing note explaining a `before_subagent_spawn` model replacement. */
 	modelRoute?: string;
-	/** Exact-name `task.agentServiceTierOverrides` entry for this agent, applied after model resolution. */
+	/** The agent's tagged tier, else its exact-name `task.agentServiceTierOverrides` entry; applied after model resolution. */
 	serviceTierOverride?: ServiceTierInheritSettingValue;
 	/** Exact-name entry normalized to both child compaction threshold fields. */
 	compactionThresholdOverride?: CompactionThresholdPair;
@@ -552,9 +552,9 @@ export async function resolveEffectiveSubagentPolicy(
 	const agentServiceTierOverrides = validateAgentServiceTierOverrides(
 		cfgTaskAgentServiceTierOverrides.get(request.session.settings),
 	);
-	const serviceTierOverride = Object.hasOwn(agentServiceTierOverrides, agentName)
-		? agentServiceTierOverrides[agentName]
-		: undefined;
+	const serviceTierOverride =
+		agent.serviceTier ??
+		(Object.hasOwn(agentServiceTierOverrides, agentName) ? agentServiceTierOverrides[agentName] : undefined);
 	const compactionThresholdOverrides = validateAgentCompactionThresholdOverrides(
 		cfgTaskAgentCompactionThresholdOverrides.get(request.session.settings),
 	);
@@ -800,6 +800,9 @@ function buildExecutorOptions(
 		enableIrc: policy.enableIrc,
 		maxRuntimeMs: request.maxRuntimeMs,
 		restrictToolNames,
+		// The opt-in belongs to a restricted parent; plan mode restricting an
+		// unrestricted parent's child does not admit extension tools.
+		allowRestrictedExtensionTools: session.allowRestrictedExtensionTools,
 		keepAlive: request.keepAlive,
 		signal: request.signal,
 		eventBus: session.eventBus,

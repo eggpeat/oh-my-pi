@@ -9,6 +9,7 @@
  */
 import { logger, postmortem } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "../../tools";
+import type { FileChange } from "../../tools/file-changes";
 import { callSessionTool, type JsStatusEvent } from "../js/tool-bridge";
 
 export interface PyToolBridgeEntry {
@@ -32,6 +33,12 @@ export interface PyToolBridgeEntry {
 	emitStatus?: (event: JsStatusEvent) => void;
 	/** Shows the user `out://` replies of bridged calls (`ToolBridgeOptions.onReply`). */
 	onReply?: (text: string) => void;
+	/** Appends to the cell's output while a bridged call runs (`ToolBridgeOptions.onText`). */
+	onText?: (chunk: string) => void;
+	/** Each file bridged `sh()` and `write()` calls change (`ToolBridgeOptions.onFileChange`). */
+	onFileChange?: (change: FileChange) => void;
+	/** Journal the cell's Python file I/O so far (`ToolBridgeOptions.syncFileChanges`). */
+	syncFileChanges?: () => Promise<void>;
 	abortRequested?: () => boolean;
 }
 
@@ -88,6 +95,9 @@ async function callSessionToolPromptOnAbort(name: string, args: unknown, entry: 
 		cellTimeoutMs: entry.cellTimeoutMs,
 		emitStatus: entry.emitStatus,
 		onReply: entry.onReply,
+		onText: entry.onText,
+		onFileChange: entry.onFileChange,
+		syncFileChanges: entry.syncFileChanges,
 	});
 	const signal = entry.shieldedSignal ?? entry.signal;
 	if (!signal) return await call;
