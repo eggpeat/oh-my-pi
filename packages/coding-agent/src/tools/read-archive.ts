@@ -18,10 +18,28 @@ import {
 import { parseJsonSelector, readJson, splitJsonQueryTarget } from "./read-json";
 import { headTruncatedResult } from "./read-sqlite";
 import { type PdfImageReadTarget, type PdfPageReadOptions, splitPdfImageReadPath } from "./read-pdf";
-import { isMultiRange, parseSel, resolveTailSelector, selToOffsetLimit } from "./read-selector";
+import {
+	isMultiRange,
+	isRawSelector,
+	type ParsedSelector,
+	parseSel,
+	resolveTailSelector,
+	selToOffsetLimit,
+} from "./read-selector";
 import { cfgReadRenderMarkdown } from "./settings";
 import { ToolError, throwIfAborted } from "./tool-errors";
 import { toolResult } from "./tool-result";
+
+/**
+ * How a selector presents the member for supersede bucketing: raw output and
+ * `conflicts` show a different form than the plain lines even when they also
+ * carry a line range (`member.ipynb:1-3:raw` is raw JSON, not lines).
+ */
+function archiveSelectorKind(sel: ParsedSelector): ReadFileTarget["kind"] {
+	if (sel.kind === "none") return undefined;
+	if (isRawSelector(sel) || (sel.kind !== "lines" && sel.kind !== "tail")) return "alt";
+	return "range";
+}
 
 /** An image member, materialized for the read tool's image loader. */
 export interface ArchiveImageReadOptions {
@@ -105,8 +123,7 @@ export async function readArchive(
 	// Selector text/kind the recorded target reports: the member's own selector,
 	// a JSON query, or a selector the whole subPath turned out to be.
 	let selText = lineSelector;
-	let selKind: ReadFileTarget["kind"] =
-		sel.kind === "lines" || sel.kind === "tail" ? "range" : sel.kind === "none" ? undefined : "alt";
+	let selKind: ReadFileTarget["kind"] = archiveSelectorKind(sel);
 	// A literal member containing `?` wins; only a miss admits a JSON query.
 	const jsonTarget = node ? null : splitJsonQueryTarget(archiveSubPath);
 	const jsonSelector = jsonTarget ? parseJsonSelector(jsonTarget.queryString) : null;
@@ -125,7 +142,7 @@ export async function readArchive(
 			selText = archiveSubPath;
 			archiveSubPath = "";
 			sel = wholeSel;
-			selKind = wholeSel.kind === "lines" || wholeSel.kind === "tail" ? "range" : "alt";
+			selKind = archiveSelectorKind(wholeSel);
 		}
 	}
 	if (!node && sel.kind === "none") {
@@ -144,6 +161,8 @@ export async function readArchive(
 
 	// Report the archive + member identity the read resolved so file lists and
 	// stale-read pruning name the member itself, never the bare archive path.
+	// `location` is the absolute identity, so equal member names in different
+	// archives never merge.
 	const recordTarget = (member: string): void => {
 		if (!readTarget) return;
 		const archiveDisplay =
@@ -151,6 +170,7 @@ export async function readArchive(
 			formatPathRelativeToCwd(resolvedArchivePath.absolutePath, session.cwd);
 		readTarget.value = {
 			path: member ? `${archiveDisplay}:${member}` : archiveDisplay,
+			location: member ? `${resolvedArchivePath.absolutePath}:${member}` : resolvedArchivePath.absolutePath,
 			sel: pdfImageRead ? undefined : selText,
 			kind: pdfImageRead ? "alt" : selKind,
 		};

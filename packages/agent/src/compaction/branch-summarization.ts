@@ -27,6 +27,7 @@ import branchSummaryPreamble from "./prompts/branch-summary-preamble.md" with { 
 import {
 	addSummaryFileOps,
 	extractFileOpsFromMessages,
+	forwardMessages,
 	incompleteOutputError,
 	SUMMARIZATION_SYSTEM_PROMPT,
 	serializeConversationForSummary,
@@ -258,15 +259,17 @@ export function prepareBranchEntries(
 	}
 
 	// Second pass: walk from newest to oldest, adding messages until token budget.
-	// Visited messages are replayed oldest → newest at the end so every read call
-	// pairs with the result that followed it (ids can repeat across the range).
-	const visited: AgentMessage[] = [];
+	// `oldestVisited` is the first index the walk kept, so the visited messages are
+	// scanned forward once (oldest → newest) when pairing calls with results:
+	// every read call then meets the result that followed it, and ids that repeat
+	// across the range never cross-attribute.
+	let oldestVisited = entries.length;
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i];
 		const message = getMessageFromEntry(entry);
 		if (!message) continue;
 
-		visited.unshift(message);
+		oldestVisited = i;
 		const tokens = estimateBranchSummaryTokens(message, tokenizer);
 
 		// Check budget before adding
@@ -286,8 +289,9 @@ export function prepareBranchEntries(
 		totalTokens += tokens;
 	}
 
-	// Extract file ops from assistant tool calls and their paired results.
-	extractFileOpsFromMessages(visited, fileOps);
+	// Extract file ops from the visited messages once, oldest → newest, through
+	// ONE extractor so each call still pairs with the result that followed it.
+	extractFileOpsFromMessages(forwardMessages(entries, oldestVisited), fileOps);
 
 	return { messages, fileOps, totalTokens };
 }

@@ -951,6 +951,48 @@ function isMediaQuestionTarget(readPath: string): boolean {
 	return queryIndex !== -1 && MEDIA_QUESTION_TARGET.test(readPath.slice(0, queryIndex));
 }
 
+/**
+ * A `file?q=<filter>` read: the computed answer is a view of the file, not its
+ * lines. It keys apart from a full read (and from another query), so cleanup
+ * never erases it; the line slice of the answer rides in `sel`.
+ */
+function jsonReadTarget(
+	cwd: string,
+	absolutePath: string,
+	queryString: string | undefined,
+	lineSelector: string | undefined,
+): ReadFileTarget {
+	const member = queryString === undefined ? "" : `:?${queryString}`;
+	return {
+		path: `${formatPathRelativeToCwd(absolutePath, cwd)}${member}`,
+		location: `${absolutePath}${member}`,
+		sel: lineSelector,
+		kind: "alt",
+	};
+}
+
+/**
+ * A SQLite member or row query: `db.sqlite:users`, `db.sqlite?query`. It is a
+ * view of the database, so a full read of the database never erases it.
+ */
+function sqliteReadTarget(
+	cwd: string,
+	resolved: {
+		absolutePath: string;
+		sqliteSubPath: string;
+		queryString: string;
+	},
+): ReadFileTarget {
+	const member = `${resolved.sqliteSubPath ? `:${resolved.sqliteSubPath}` : ""}${
+		resolved.queryString ? `?${resolved.queryString}` : ""
+	}`;
+	return {
+		path: `${formatPathRelativeToCwd(resolved.absolutePath, cwd)}${member}`,
+		location: `${resolved.absolutePath}${member}`,
+		...(member.length === 0 ? {} : { kind: "alt" as const }),
+	};
+}
+
 // Maximum image file size (20MB) - larger images will be rejected to prevent OOM during serialization
 const MAX_IMAGE_SIZE = MAX_IMAGE_INPUT_BYTES;
 
@@ -1341,7 +1383,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const notes = [notice];
 		const list: ReadList = { notice, entries: [] };
 		const displayReadTargets: string[] = [];
+		const displayReadTargetLocations: Array<string | null> = [];
 		const displayReadTargetLinks: Array<string | null> = [];
+		// One part's resolved file: its recorded target, else the suffix-matched
+		// path, else the asked part with its selector peeled.
+		const partLocation = (details: ReadDetailsWithWindow | undefined, part: string): string =>
+			details?.readTarget?.location ?? details?.suffixResolution?.to ?? splitPathAndSel(part).path;
 		const readPart = (part: string, plainWindow?: boolean) =>
 			this.#executeInner("read-delimited-part", { path: part }, signal, undefined, toolContext, plainWindow);
 
@@ -1364,12 +1411,15 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				const nestedTargets = result.details?.displayReadTargets;
 				if (nestedTargets?.length) {
 					const nestedLinks = result.details?.displayReadTargetLinks;
+					const nestedLocations = result.details?.displayReadTargetLocations;
 					for (const [index, target] of nestedTargets.entries()) {
 						displayReadTargets.push(target);
+						displayReadTargetLocations.push(nestedLocations?.[index] ?? null);
 						displayReadTargetLinks.push(nestedLinks?.[index] ?? null);
 					}
 				} else {
 					displayReadTargets.push(result.details?.suffixResolution?.to ?? part);
+					displayReadTargetLocations.push(partLocation(partDetails, part));
 					displayReadTargetLinks.push(readDetailsLinkPath(result.details));
 				}
 			} catch (error) {
@@ -1378,12 +1428,19 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				const errorNote = `Could not read ${part}: ${message}`;
 				notes.push(errorNote);
 				displayReadTargets.push(part);
+				displayReadTargetLocations.push(null);
 				displayReadTargetLinks.push(null);
 				list.entries.push({ error: errorNote });
 			}
 		}
 
-		const details: ReadDetailsWithWindow = { notes, displayReadTargets, displayReadTargetLinks, [kReadList]: list };
+		const details: ReadDetailsWithWindow = {
+			notes,
+			displayReadTargets,
+			displayReadTargetLocations,
+			displayReadTargetLinks,
+			[kReadList]: list,
+		};
 		return toolResult<ReadToolDetails>(details)
 			.content(joinReadList(list, part => part.result).content)
 			.done();
@@ -2223,6 +2280,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			// A disassembler database stored as SQLite (Binary Ninja `.bndb`) belongs to its backend:
 			// views take the disassembler route below and a bare read shows database metadata.
 			if (sqlitePath && !databaseOwner(sqlitePath.absolutePath)) {
+				// A member/query read of a database is a view, not the database file.
+				readTarget.value = sqliteReadTarget(this.session.cwd, sqlitePath);
 				return readSqlite(sqlitePath, signal);
 			}
 			// local:// locates backing files without its URL query;
@@ -2241,6 +2300,14 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				if (jsonPath.suffixResolution) {
 					markRawSuffixResolution(jsonPath.suffixResolution, isRawSelector(parseSel(literalSplit.sel)));
 				}
+				// A query (and any line slice of its output) is a view of the file, not
+				// the file's lines: a later full read must not erase the answer.
+				readTarget.value = jsonReadTarget(
+					this.session.cwd,
+					jsonPath.absolutePath,
+					splitJsonQueryTarget(jsonReadPath)?.queryString,
+					literalSplit.sel,
+				);
 				return readJson(this.session, jsonPath, literalSplit.sel, signal);
 			}
 
@@ -2387,21 +2454,23 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		// Record the target as resolved so compaction file lists and stale-read
 		// pruning name the file actually read — a literal `notes.txt:-60` file
 		// (selector-shaped but real), a suffix-glob match, or a PDF page member —
-		// instead of the ambiguous asked-for path. Line selectors bucket as
-		// `range`; raw/conflicts/img, video frames and PDF page members bucket as
-		// `alt` since they show a different form than plain lines.
+		// instead of the ambiguous asked-for path. `location` is the absolute
+		// identity two reads must share. Raw output, `conflicts`, `img`, video
+		// frames and PDF page members show a different form than the plain lines,
+		// so they bucket as `alt` even when they also carry a line range
+		// (`book.ipynb:1-3:raw` is raw JSON, not notebook lines).
+		const memberSuffix = pdfImageRead ? `:${pdfImageRead.member}` : "";
 		readTarget.value = {
-			path: `${formatPathRelativeToCwd(absolutePath, this.session.cwd)}${
-				pdfImageRead ? `:${pdfImageRead.member}` : ""
-			}`,
+			path: `${formatPathRelativeToCwd(absolutePath, this.session.cwd)}${memberSuffix}`,
+			location: `${absolutePath}${memberSuffix}`,
 			sel: pdfImageRead ? undefined : localTarget.sel,
 			kind: pdfImageRead
 				? "alt"
 				: localTarget.sel === undefined
 					? undefined
-					: parsed.kind === "lines" || parsed.kind === "tail"
-						? "range"
-						: "alt",
+					: isRawSelector(parsed) || (parsed.kind !== "lines" && parsed.kind !== "tail")
+						? "alt"
+						: "range",
 			question,
 		};
 
@@ -2640,6 +2709,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			if (looksBinary) {
 				// A database without a `.db`/`.sqlite` name (`state.vscdb`, Chrome's `History`) lists its tables.
 				if (parsed.kind === "none" && (await isSqliteFile(absolutePath))) {
+					readTarget.value = sqliteReadTarget(this.session.cwd, {
+						absolutePath,
+						sqliteSubPath: "",
+						queryString: "",
+					});
 					return readSqlite({ absolutePath, sqliteSubPath: "", queryString: "", suffixResolution }, signal);
 				}
 				return toolResult<ReadToolDetails>({ resolvedPath: absolutePath, suffixResolution })

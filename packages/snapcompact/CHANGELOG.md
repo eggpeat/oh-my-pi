@@ -6,6 +6,10 @@
 
 - `scanRenderability()`, `resolveShapeAndScan()`, and `frames()` return promises: the installed-font lookup runs on a native worker instead of blocking the event loop ([#21366](https://github.com/can1357/oh-my-pi/issues/21366))
 
+### Fixed
+
+- Compaction summaries keep the file a read actually resolved — suffix-matched names, archive members, and selector-named files — instead of re-splitting the asked path ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+
 ## [19.4.0] - 2026-11-30
 
 ### Fixed

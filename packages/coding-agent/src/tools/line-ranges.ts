@@ -1,6 +1,9 @@
 import { LINE_RANGE_CHUNK_SOURCE } from "@oh-my-pi/pi-utils";
 import { ToolError } from "./tool-errors";
 
+/** Shared line-range grammar, re-exported from its new home for existing importers. */
+export { LINE_RANGE_CHUNK_SOURCE };
+
 /** Inclusive line range of one selector segment (`50-100`, `301-`, `50+10`); `endLine` undefined is open-ended. */
 export interface LineRange {
 	startLine: number;

@@ -6,9 +6,11 @@ import type { Message, TextContent, ToolCall, ToolResultMessage } from "@oh-my-p
 import { type Dialect, getDialectDefinition } from "@oh-my-pi/pi-ai/dialect";
 import { escapeHarmonyControlTokens } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
-import { prompt, splitPathAndSel, stringifyJson } from "@oh-my-pi/pi-utils";
+import { isAlternateFormReadSelector, prompt, splitPathAndSel, stringifyJson } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import type { AgentMessage } from "../types";
+import type { SessionEntry } from "./entries";
+import { getMessageFromEntry } from "./messages";
 import summarizationSystemPrompt from "./prompts/summarization-system.md" with { type: "text" };
 
 /** @deprecated Import these from `@oh-my-pi/snapcompact`. */
@@ -52,12 +54,16 @@ export function incompleteOutputError(prefix: string): string {
 export interface ResolvedReadTarget {
 	/** Resolved file identity: display path plus member specs (archive member, PDF page). */
 	path: string;
+	/** Absolute identity of the same file, when recorded: `file://` URL or absolute path, member specs included. */
+	location?: string;
 	/** Selector the read applied (`50-200`, `raw`, `img`, a video frame), absent for whole reads. */
 	sel?: string;
 	/** `range` supersede buckets under the base path; `alt` (raw/conflicts/img/other views) beside it. */
 	kind?: "range" | "alt";
-	/** `?q=` image question the read answered; part of the result's identity, not the file's. */
+	/** A `?q=` image question the read answered; part of the result's identity, not the file's. */
 	question?: string;
+	/** The resolved path is a real filename: never rewrite or strip part of it. */
+	verbatim?: boolean;
 }
 
 /** Read `toolResult.details` only as much as this package needs (never typed across packages). */
@@ -80,16 +86,21 @@ export function isRemoteReadResult(result: ToolResultMessage | undefined): boole
  * Recover the file identity of one read call+result pair. Priority: the
  * read-recorded {@link ResolvedReadTarget}, then a recorded `suffixResolution`
  * recombined with the asked-for remainder (old sessions), then the `path`
- * argument split with the shared selector grammar.
+ * argument split with the shared selector grammar. `location`, when the read
+ * recorded it, is the absolute identity two reads must share to supersede.
  */
 export function resolveReadTarget(argsPath: string, result: ToolResultMessage | undefined): ResolvedReadTarget {
 	const details = readResultDetails(result);
+	// Older read results say where the file came from in `meta.source`; it is
+	// the only record of which file a selector-shaped argument named.
+	const source = readSourcePath(details);
 	const recorded = details?.readTarget;
 	if (typeof recorded === "object" && recorded !== null) {
 		const target = recorded as Record<string, unknown>;
 		if (typeof target.path === "string") {
 			return {
 				path: target.path,
+				location: typeof target.location === "string" && target.location.length > 0 ? target.location : undefined,
 				sel: typeof target.sel === "string" ? target.sel : undefined,
 				kind: target.kind === "range" || target.kind === "alt" ? target.kind : undefined,
 				question: typeof target.question === "string" ? target.question : undefined,
@@ -97,32 +108,40 @@ export function resolveReadTarget(argsPath: string, result: ToolResultMessage | 
 		}
 	}
 	// A recorded unique-suffix redirect: rebuild the resolved path as `to` plus
-	// whatever member/selector/query text followed `from` in the asked path.
+	// whatever member/selector/query text followed `from` in the asked path. The
+	// matched filename is replaced whole; the remainder keeps its own selector,
+	// so `a.ts:5-9` and `a.ts:80-90` stay distinct reads of the matched file.
 	const resolution = details?.suffixResolution;
 	if (typeof resolution === "object" && resolution !== null) {
 		const { from, to } = resolution as Record<string, unknown>;
 		if (typeof from === "string" && typeof to === "string" && argsPath.startsWith(from)) {
 			const rest = argsPath.slice(from.length);
-			const restSplit = splitReadSelector(`x${rest}`);
-			const combined = restSplit.path === "x" ? to : `${to}${rest}`;
-			const split = splitReadSelector(combined);
-			return { path: split.path, sel: split.sel };
+			const restSplit = rest.length === 0 ? { path: "x" } : splitReadSelector(`x${rest}`);
+			// Only the matched filename is replaced. Whatever followed it in the
+			// asked path (a selector, an archive member, both) stays with the file:
+			// `a.ts:5-9` and `a.ts:80-90` are two reads of one matched file, and a
+			// member spec keeps its own trailing selector.
+			const memberPath = restSplit.path === "x" ? "" : restSplit.path.slice(1);
+			const sel = restSplit.sel;
+			return {
+				path: `${to}${memberPath}`,
+				...(sel === undefined ? {} : { sel, kind: selectorKind(sel) }),
+				verbatim: true,
+			};
 		}
 	}
 	// Old sessions recorded no target: a real file named `notes.txt:-60` shows up in
 	// `meta.source` as that exact filename, so an unpeelable argument tail means
 	// the whole recorded source — not the selector-split path — is the file.
 	const argSplit = splitReadSelector(argsPath);
-	if (argSplit.sel !== undefined) {
-		const meta = details?.meta;
-		if (typeof meta === "object" && meta !== null) {
-			const source = (meta as Record<string, unknown>).source;
-			if (typeof source === "object" && source !== null) {
-				const { type, value } = source as Record<string, unknown>;
-				if (type === "path" && typeof value === "string" && value.endsWith(`:${argSplit.sel}`)) {
-					return { path: value };
-				}
-			}
+	if (argSplit.sel !== undefined && source !== undefined) {
+		const from = stripLeadingAt(source);
+		if (from === argsPath) return { path: from, verbatim: true };
+		// The rewrite may have normalized the selector text (`a:1-30,:-30` reads as
+		// `a:1-30,-30`), so compare the saved file with the pre-rewrite spelling too.
+		const rewritten = splitReadSelector(from);
+		if (rewritten.sel !== undefined && (rewritten.sel === argSplit.sel || from.startsWith(`${argSplit.path}:`))) {
+			return { path: from, verbatim: true };
 		}
 	}
 	// The asked `?q=` question stayed on the argument path for unrecorded reads;
@@ -131,10 +150,36 @@ export function resolveReadTarget(argsPath: string, result: ToolResultMessage | 
 	if (queryIndex > 0 && argSplit.path.slice(queryIndex).startsWith("?q=")) {
 		const question = argSplit.path.slice(queryIndex + 3);
 		if (question) {
-			return { path: argSplit.path.slice(0, queryIndex), sel: argSplit.sel, question };
+			return {
+				path: argSplit.path.slice(0, queryIndex),
+				sel: argSplit.sel,
+				kind: selectorKind(argSplit.sel),
+				question,
+			};
 		}
 	}
-	return argSplit;
+	return { path: argSplit.path, sel: argSplit.sel, kind: selectorKind(argSplit.sel) };
+}
+
+/** `range` for line and tail slices; `alt` for raw, conflicts, img, and other views. */
+function selectorKind(sel: string | undefined): ResolvedReadTarget["kind"] {
+	if (sel === undefined) return undefined;
+	return isAlternateFormReadSelector(sel) ? "alt" : "range";
+}
+
+/** The `path` a read result recorded as its source, when it is a local file. */
+function readSourcePath(details: Record<string, unknown> | undefined): string | undefined {
+	const meta = details?.meta;
+	if (typeof meta !== "object" || meta === null) return undefined;
+	const source = (meta as Record<string, unknown>).source;
+	if (typeof source !== "object" || source === null) return undefined;
+	const { type, value } = source as Record<string, unknown>;
+	return type === "path" && typeof value === "string" ? value : undefined;
+}
+
+/** Older results carry `@`-prefixed read targets; the file itself has no `@`. */
+function stripLeadingAt(filePath: string): string {
+	return filePath.startsWith("@") ? filePath.slice(1) : filePath;
 }
 
 /** Strip a read result's `?q=` image question off a recorded target path. */
@@ -143,10 +188,46 @@ function stripImageQuestion(path: string): string {
 	return queryIndex > 0 && path.slice(queryIndex).startsWith("?q=") ? path.slice(0, queryIndex) : path;
 }
 
-/** Recorded per-part targets of a `;`/`,` list read, aligned entries only. */
-function listReadTargets(result: ToolResultMessage | undefined): string[] | undefined {
+/** Recorded per-part display labels of a `;`/`,` list read, aligned entries only. */
+export function listReadTargets(result: ToolResultMessage | undefined): string[] | undefined {
 	const targets = readResultDetails(result)?.displayReadTargets;
 	return Array.isArray(targets) ? targets.filter((entry): entry is string => typeof entry === "string") : undefined;
+}
+
+/**
+ * Recorded per-part FILES of a `;`/`,` list read, aligned by index: each part's
+ * resolved file without its selector, so a list read of `a.ts:-5;b.ts:2`
+ * names `a.ts` and `b.ts` rather than its display labels. Local parts only.
+ */
+export function listReadFiles(result: ToolResultMessage | undefined): string[] | undefined {
+	const targets = readResultDetails(result)?.displayReadTargets;
+	if (!Array.isArray(targets)) return undefined;
+	return targets.flatMap((entry): string[] => {
+		if (typeof entry !== "string") return [];
+		const file = splitReadSelector(entry).path;
+		return [file];
+	});
+}
+
+/**
+ * Recorded per-part read VIEWS of a `;`/`,` list read: each part's absolute
+ * file (when recorded) with the selector it applied, so cleanup compares a
+ * grouped read against exactly the same files and views.
+ */
+export function listReadViews(
+	result: ToolResultMessage | undefined,
+): Array<{ path: string; sel?: string }> | undefined {
+	const details = readResultDetails(result);
+	const targets = details?.displayReadTargets;
+	if (!Array.isArray(targets)) return undefined;
+	const locations = details?.displayReadTargetLocations;
+	return targets.flatMap((entry, index): Array<{ path: string; sel?: string }> => {
+		if (typeof entry !== "string") return [];
+		const located = Array.isArray(locations) ? locations[index] : undefined;
+		const label = splitReadSelector(entry);
+		const path = typeof located === "string" && located.length > 0 ? located : label.path;
+		return [label.sel === undefined ? { path } : { path, sel: label.sel }];
+	});
 }
 
 /**
@@ -169,11 +250,13 @@ export function stripReadSelector(path: string): string {
 
 /**
  * Stateful pairing of read calls with their results so each recorded target is
- * attributed to the call that produced it — tool-call ids can repeat across a
- * summarized range (or within forked branches), and a result must claim only
- * its own call's slot. Backward iteration (branch summarization walks newest →
- * oldest) is handled by matching a call against the result LATEST-seen for its
- * id — the one nearest the call in message order.
+ * attributed to the call that produced it. A tool-call id can repeat across a
+ * summarized range (or within forked branches), and a result belongs to the
+ * call of its OWN turn: once a later assistant turn starts, calls still waiting
+ * from an earlier turn will never receive a result and are recorded from their
+ * arguments. Backward iteration (branch summarization walks newest → oldest,
+ * then replays the visited messages oldest → newest) is handled by matching a
+ * call against the result LATEST-seen for its id — the one nearest the call.
  */
 class FileOpsExtractor {
 	readonly #fileOps: snapcompact.FileOperations;
@@ -196,6 +279,8 @@ class FileOpsExtractor {
 
 	#addAssistant(message: AgentMessage): void {
 		if (!("content" in message) || !Array.isArray(message.content)) return;
+		// A new turn starts: unanswered calls from the previous one never get a result.
+		this.#flushUnansweredCalls();
 		for (const block of message.content) {
 			if (typeof block !== "object" || block === null) continue;
 			if (!("type" in block) || block.type !== "toolCall") continue;
@@ -210,10 +295,14 @@ class FileOpsExtractor {
 			// web URLs are not re-groundable files — keep them out of `<files>`.
 			if (snapcompact.isUrlSchemePath(path)) continue;
 
+			// One spelling per file: the read tool resolves `./src/a.ts` to
+			// `src/a.ts`, while edit and write keep the argument verbatim. Without
+			// this the summary shows separate Read and Write rows instead of RW.
+			const key = pathFormKey(path);
 			switch (block.name) {
 				case "read": {
-					// A queued result wins its own call's slot; without one the call is
-					// deferred until flush so a later message's result can claim it.
+					// A queued result wins its own call's slot; without one the call
+					// waits for the result of this turn.
 					const results = this.#pendingResults.get(block.id as string);
 					if (results !== undefined && results.length > 0) {
 						this.#recordRead(path, results.pop()!);
@@ -226,10 +315,10 @@ class FileOpsExtractor {
 					break;
 				}
 				case "write":
-					this.#fileOps.written.add(path);
+					this.#fileOps.written.add(key);
 					break;
 				case "edit":
-					this.#fileOps.edited.add(path);
+					this.#fileOps.edited.add(key);
 					break;
 			}
 		}
@@ -243,6 +332,7 @@ class FileOpsExtractor {
 			if (calls.length === 0) this.#pendingCalls.delete(message.toolCallId);
 			this.#recordRead(typeof args.path === "string" ? args.path : "", message);
 		} else {
+			// A result seen before its call (a repeated id, or a reversed walk) waits.
 			const pending = this.#pendingResults.get(message.toolCallId) ?? [];
 			pending.push(message);
 			this.#pendingResults.set(message.toolCallId, pending);
@@ -252,40 +342,60 @@ class FileOpsExtractor {
 	/** One read call/result pair: the recorded target wins; server resources and web pages never count. */
 	#recordRead(argsPath: string, result: ToolResultMessage): void {
 		if (isRemoteReadResult(result)) return;
-		const parts = listReadTargets(result);
+		const parts = listReadFiles(result);
 		if (parts !== undefined) {
-			// A `;`/`,` list read names each part it actually read.
+			// A `;`/`,` list read names each part's resolved file. A part that is a
+			// server resource or web page drops out; the local parts stay.
 			for (const part of parts) {
-				if (!snapcompact.isUrlSchemePath(part)) this.#fileOps.read.add(stripImageQuestion(part));
+				if (!snapcompact.isUrlSchemePath(part)) this.#fileOps.read.add(pathFormKey(part));
 			}
 			return;
 		}
 		const target = resolveReadTarget(argsPath, result);
 		if (snapcompact.isUrlSchemePath(target.path)) return;
-		this.#fileOps.read.add(stripImageQuestion(target.path));
+		// The resolved path is the file's identity: a recorded name keeps every
+		// character (`notes?q=draft` is a file), and a suffix match keeps the
+		// selector it applied, so two ranges of one file stay distinct.
+		this.#fileOps.read.add(pathFormKey(target.path));
 	}
 
-	/** Read calls that never got a paired result keep argument-derived tracking, as before. */
-	flush(): void {
+	/** Calls still waiting when their turn ended keep argument-derived tracking, as before. */
+	#flushUnansweredCalls(): void {
+		if (this.#pendingCalls.size === 0) return;
 		for (const args of [...this.#pendingCalls.values()].flat()) {
 			const path = typeof args.path === "string" ? args.path : "";
-			if (path) this.#fileOps.read.add(stripImageQuestion(stripReadSelector(path)));
+			if (!path) continue;
+			const stripped = stripImageQuestion(stripReadSelector(path));
+			if (!snapcompact.isUrlSchemePath(stripped)) this.#fileOps.read.add(pathFormKey(stripped));
 		}
 		this.#pendingCalls.clear();
-		// Results whose calls were never visited still report their recorded targets.
+	}
+
+	/** End of input: unanswered calls, and results whose calls were never visited. */
+	flush(): void {
+		this.#flushUnansweredCalls();
 		for (const results of this.#pendingResults.values()) {
-			for (const result of results) {
-				if (isRemoteReadResult(result)) continue;
-				const recorded = readResultDetails(result)?.readTarget;
-				if (typeof recorded === "object" && recorded !== null) {
-					const target = (recorded as Record<string, unknown>).path;
-					if (typeof target === "string" && !snapcompact.isUrlSchemePath(target)) {
-						this.#fileOps.read.add(stripImageQuestion(target));
-					}
-				}
-			}
+			for (const result of results) this.#recordRead("", result);
 		}
 		this.#pendingResults.clear();
+	}
+}
+
+/** One spelling of a path for comparing the read, write, and edit sets (`./src/a.ts` vs `src/a.ts`). */
+export function pathFormKey(filePath: string): string {
+	let key = filePath;
+	while (key.startsWith("./")) key = key.slice(2);
+	return key;
+}
+
+/**
+ * The messages of `entries[start, end)` that carry one, oldest first — what a
+ * forward pairing pass consumes without materializing a second array.
+ */
+export function* forwardMessages(entries: readonly SessionEntry[], start: number): Generator<AgentMessage> {
+	for (let i = Math.max(0, start); i < entries.length; i++) {
+		const message = getMessageFromEntry(entries[i]);
+		if (message) yield message;
 	}
 }
 
@@ -307,6 +417,13 @@ export function extractFileOpsFromMessages(
 export function extractFileOpsFromMessage(message: AgentMessage, fileOps: snapcompact.FileOperations): void {
 	extractFileOpsFromMessages([message], fileOps);
 }
+
+/**
+ * Whether a selector shows the file in a form other than its plain lines.
+ * Re-exported here because compaction consumers imported it from this package
+ * before the grammar moved to `@oh-my-pi/pi-utils/read-selector`.
+ */
+export { isAlternateFormReadSelector } from "@oh-my-pi/pi-utils";
 
 // ============================================================================
 // Message Serialization

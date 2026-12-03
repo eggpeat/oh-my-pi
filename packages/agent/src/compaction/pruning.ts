@@ -9,14 +9,19 @@ import type { SessionEntry, SessionMessageEntry } from "./entries";
 import { invalidateMessageCache } from "./message-cache";
 import { type ConvertToLlm, defaultConvertToLlm, getMessageFromEntry } from "./messages";
 import {
-	collectToolCallsById,
+	collectToolCallsByOccurrence,
 	getToolResultMessage,
 	isProtectedToolResult,
 	isSkillReadToolResult,
 	type ProtectedToolMatcher,
 } from "./tool-protection";
-import { isAlternateFormReadSelector } from "@oh-my-pi/pi-utils";
-import { isRemoteReadResult, resolveReadTarget } from "./utils";
+import {
+	isAlternateFormReadSelector,
+	isRemoteReadResult,
+	listReadViews,
+	pathFormKey,
+	resolveReadTarget,
+} from "./utils";
 
 /** Bound warm-cache pruning by the provider's prompt-cache lookback window. */
 export interface CacheLookbackConfig {
@@ -117,6 +122,9 @@ function undoAll(steps: Array<() => void>): () => void {
 
 /** Exact placeholder written over a superseded tool result. */
 export const SUPERSEDED_NOTICE = "[Superseded by a newer read of this file]";
+
+/** Prefix of a grouped (`a;b`) read key: only an identical file+view set matches it. */
+const GROUPED_READ_PREFIX = "\u0003";
 
 /** Exact placeholder written over an elided useless tool result. */
 export const USELESS_NOTICE = "[Uneventful result elided]";
@@ -326,20 +334,52 @@ function resolveBoundaryIndex(entries: readonly SessionEntry[], keepBoundaryId: 
 class SentToolCalls {
 	readonly #entries: readonly SessionEntry[];
 	readonly #start: number;
-	readonly #sent: Map<string, AgentToolCall>;
-	#prefix: Map<string, AgentToolCall> | undefined;
+	/** Per id and session-entry index, the call the closest result pairs with. */
+	readonly #pairs: Map<string, Map<number, AgentToolCall>>;
+	#prefix: { last: Map<string, AgentToolCall>; all: Map<string, AgentToolCall[]> } | undefined;
 
 	constructor(entries: readonly SessionEntry[], start: number) {
 		this.#entries = entries;
 		this.#start = start;
-		this.#sent = collectToolCallsById(entries, start);
+		const { all } = collectToolCallsByOccurrence(entries, start);
+		this.#pairs = SentToolCalls.#pair(entries, all, start);
 	}
 
 	get(id: string): AgentToolCall | undefined {
-		const call = this.#sent.get(id);
-		if (call !== undefined || this.#start === 0) return call;
-		this.#prefix ??= collectToolCallsById(this.#entries, 0, this.#start);
-		return this.#prefix.get(id);
+		// No index: the latest sent call, as before.
+		const pairs = this.#pairs.get(id);
+		if (pairs !== undefined && pairs.size > 0) return [...pairs.values()].at(-1);
+		if (this.#start === 0) return undefined;
+		this.#prefix ??= collectToolCallsByOccurrence(this.#entries, 0, this.#start);
+		return this.#prefix.last.get(id);
+	}
+
+	/** The call a result at `entryIndex` came from: the nearest earlier call of its id in its own turn. */
+	at(id: string, entryIndex: number): AgentToolCall | undefined {
+		return this.#pairs.get(id)?.get(entryIndex) ?? this.get(id);
+	}
+
+	/** Pair each result with its call: the latest call before it that no earlier result of the id claimed. */
+	static #pair(
+		entries: readonly SessionEntry[],
+		all: Map<string, AgentToolCall[]>,
+		start: number,
+	): Map<string, Map<number, AgentToolCall>> {
+		const pairs = new Map<string, Map<number, AgentToolCall>>();
+		const claimed = new Map<string, number>();
+		for (let i = Math.max(0, start); i < entries.length; i++) {
+			const message = getToolResultMessage(entries[i]);
+			if (message === undefined) continue;
+			const calls = all.get(message.toolCallId);
+			if (calls === undefined || calls.length === 0) continue;
+			// Calls are oldest-first; each result takes the next unclaimed one.
+			const index = Math.min(claimed.get(message.toolCallId) ?? 0, calls.length - 1);
+			claimed.set(message.toolCallId, index + 1);
+			const byEntry = pairs.get(message.toolCallId) ?? new Map<number, AgentToolCall>();
+			byEntry.set(i, calls[index]!);
+			pairs.set(message.toolCallId, byEntry);
+		}
+		return pairs;
 	}
 }
 
@@ -389,7 +429,7 @@ function collectSupersededResults(
 		const entry = entries[i];
 		const message = getToolResultMessage(entry);
 		if (!message || message.prunedAt !== undefined) continue;
-		const toolCall = toolCalls.get(message.toolCallId);
+		const toolCall = toolCalls.at(message.toolCallId, i);
 		if (!toolCall) continue;
 		if (isProtectedToolResult(message, toolCall, protectedTools)) continue;
 		const key = supersedeKey(toolCall.name, toolCall.arguments as Record<string, unknown>, message);
@@ -438,7 +478,7 @@ function collectUselessResults(
 		const message = getToolResultMessage(entry);
 		if (message?.useless !== true || message.prunedAt !== undefined || message.isError === true) continue;
 		if (exclude.has(message)) continue;
-		if (isProtectedToolResult(message, toolCalls.get(message.toolCallId), protectedTools)) continue;
+		if (isProtectedToolResult(message, toolCalls.at(message.toolCallId, i), protectedTools)) continue;
 		const tokens = tokenizer.countMessage(message as AgentMessage);
 		if (estimatePrunedSavings(tokens, USELESS_NOTICE) <= 0) continue;
 		candidates.push({ entry: entry as SessionMessageEntry, message, index: i, tokens, notice: USELESS_NOTICE });
@@ -700,8 +740,26 @@ export function readToolSupersedeKey(
 	if (typeof path !== "string" || path.length === 0) return undefined;
 	if (path.includes("://")) return undefined;
 	if (result !== undefined && isRemoteReadResult(result)) return undefined;
-	const { path: base, sel, kind, question } = resolveReadTarget(path, result);
-	if (base.includes("://")) return undefined;
+	const parts = result === undefined ? undefined : listReadViews(result);
+	if (parts !== undefined) {
+		// A grouped read is one result over several files: only the same set of
+		// files and views replaces it, never a single later read of one member —
+		// nor a literal file that happens to be named like the list (`a;b`).
+		const keys: string[] = [];
+		for (const part of parts) {
+			if (part.path.includes("://")) return undefined;
+			keys.push(part.sel === undefined ? part.path : `${part.path}\u0000${part.sel}`);
+		}
+		return keys.length === 0 ? undefined : `${GROUPED_READ_PREFIX}${keys.join("\u0002")}`;
+	}
+	return readViewKey(path, result);
+}
+
+/** Supersede key of one read view: absolute location (or path) plus the selector it applied. */
+function readViewKey(argsPath: string, result: ToolResultMessage | undefined): string | undefined {
+	const { path, location, sel, kind, question } = resolveReadTarget(argsPath, result);
+	if (path.includes("://")) return undefined;
+	const base = pathFormKey(location ?? path);
 	const alternate = kind !== undefined ? kind === "alt" : sel !== undefined && isAlternateFormReadSelector(sel);
 	const key = sel === undefined ? base : `${base}${alternate ? "\u0001" : "\u0000"}${sel}`;
 	return question === undefined ? key : `${key}\u0001q=${question}`;

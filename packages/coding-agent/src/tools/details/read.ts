@@ -19,6 +19,12 @@ import type { ProcReadDetails } from "./proc-render";
 export interface ReadFileTarget {
 	/** Resolved file identity as a display path; member specs ride inside it. */
 	path: string;
+	/**
+	 * The same file as an absolute path (member specs included). Two reads of
+	 * `config` in different working directories are different files, so cleanup
+	 * compares this, never the short display name.
+	 */
+	location?: string;
 	/** Selector applied to `path` (`50-200`, `-60`, `raw`, `img`, a video frame); absent for whole reads. */
 	sel?: string;
 	/** `range` for line-range slices; `alt` for raw/conflicts/img/other-form reads. Guides supersede bucketing. */
@@ -80,6 +86,12 @@ export interface ReadToolDetails {
 	 * keeps such a composite result as text.
 	 */
 	displayReadTargets?: string[];
+	/**
+	 * Resolved identity of each {@link displayReadTargets} entry, aligned by index:
+	 * the part's actual file and view, not its display label (`a.ts:-5` displays
+	 * with its selector but names the file `a.ts`).
+	 */
+	displayReadTargetLocations?: Array<string | null>;
 	/** What this read actually read, recorded by the executing tool (see {@link ReadFileTarget}). */
 	readTarget?: ReadFileTarget;
 	/**

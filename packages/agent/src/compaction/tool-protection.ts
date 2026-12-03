@@ -18,17 +18,35 @@ export function collectToolCallsById(
 	start = 0,
 	end = entries.length,
 ): Map<string, AgentToolCall> {
-	const toolCalls = new Map<string, AgentToolCall>();
+	return collectToolCallsByOccurrence(entries, start, end).last;
+}
+
+/**
+ * Tool calls by id in `entries[start, end)`, keeping every occurrence: `last` is
+ * the latest call (the old lookup), `all` is oldest-first. A reused id belongs
+ * to two different calls, and a result only pairs with the call of its turn.
+ */
+export function collectToolCallsByOccurrence(
+	entries: readonly SessionEntry[],
+	start = 0,
+	end = entries.length,
+): { last: Map<string, AgentToolCall>; all: Map<string, AgentToolCall[]> } {
+	const last = new Map<string, AgentToolCall>();
+	const all = new Map<string, AgentToolCall[]>();
 	for (let i = start; i < end; i++) {
 		const entry = entries[i];
 		if (entry.type !== "message") continue;
 		const message = entry.message;
 		if (message.role !== "assistant") continue;
 		for (const block of message.content) {
-			if (block.type === "toolCall") toolCalls.set(block.id, block);
+			if (block.type !== "toolCall") continue;
+			last.set(block.id, block);
+			const occurrences = all.get(block.id) ?? [];
+			occurrences.push(block);
+			all.set(block.id, occurrences);
 		}
 	}
-	return toolCalls;
+	return { last, all };
 }
 
 /** Return the tool-result message carried by a session entry, if any. */
