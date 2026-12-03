@@ -71,6 +71,23 @@ export function mockRepos(operational: VcsRepo | ((cwd: string) => VcsRepo | nul
 	vi.spyOn(vcs, "repoForDisplay").mockImplementation(typeof display === "function" ? display : () => display);
 }
 
+/**
+ * A status-line checkout on `branch` (default branch `main`): display, operational,
+ * and `git` reads. Shared so a branch-read change is fixed in one place.
+ */
+export function mockFeatureCheckout(branch = "feature/preset-facts"): void {
+	const repository = gitRepo(
+		"/repo/preset-facts",
+		() => refHead(branch),
+		async () => CLEAN,
+		{
+			defaultBranch: async () => "main",
+		},
+	);
+	mockRepos(repository);
+	vi.spyOn(vcs, "git").mockReturnValue(repository.asGit());
+}
+
 /** Paint once (a paint starts the due background reads), let them land, and paint again. */
 export async function paint(line: SessionStatusLine): Promise<string> {
 	lineText(line);

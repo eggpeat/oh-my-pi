@@ -9,8 +9,8 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:te
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { statusLineHost } from "@oh-my-pi/pi-coding-agent/modes/status-line-host";
 import { cfgGitEnabled, cfgStatusLinePreset } from "@oh-my-pi/pi-coding-agent/modes/settings";
-import type { VcsGitRepo, VcsRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
+import { mockFeatureCheckout } from "./helpers/ucodingagen13";
 import { disposeStatusLines, flushStatus, statusLine, statusSession } from "./helpers/session-status-line";
 
 beforeAll(async () => {
@@ -29,41 +29,37 @@ afterEach(() => {
 	vi.restoreAllMocks();
 });
 
-/** A git checkout on `feature/preset-facts` with default branch `main`. */
-function mockCheckout(): void {
-	const git = {
-		headSync: () => ({ kind: "ref", branch: "feature/preset-facts" }),
-		linkedWorktree: () => null,
-		defaultBranch: async () => "main",
+/** A saved preset with git off, so a fact read cannot start a real checkout or `gh pr view`. */
+function savedPreset(preset: "full" | "minimal") {
+	cfgGitEnabled.override(Settings.instance, false);
+	cfgStatusLinePreset.override(Settings.instance, preset);
+	const repo = vi.spyOn(vcs, "repo");
+	const display = vi.spyOn(vcs, "repoForDisplay");
+	return {
+		line: statusLine(statusSession()),
+		gitReads: () => repo.mock.calls.length + display.mock.calls.length,
 	};
-	const repository = {
-		asGit: () => git,
-		statusSummary: async () => ({ staged: 0, unstaged: 0, untracked: 0 }),
-	};
-	vi.spyOn(vcs, "repoForDisplay").mockReturnValue(repository as unknown as VcsRepo);
-	vi.spyOn(vcs, "repo").mockReturnValue(repository as unknown as VcsRepo);
-	vi.spyOn(vcs, "git").mockReturnValue(git as unknown as VcsGitRepo);
 }
 
 describe("status line built-in preset facts", () => {
 	it("collects the hostname a saved full preset shows", () => {
-		cfgStatusLinePreset.override(Settings.instance, "full");
-		const line = statusLine(statusSession());
+		const { line, gitReads } = savedPreset("full");
 
 		expect(line.facts().hostname).toBe(os.hostname().split(".")[0]);
+		expect(gitReads()).toBe(0);
 	});
 
 	it("omits the hostname for a saved preset without the segment", () => {
-		cfgStatusLinePreset.override(Settings.instance, "minimal");
-		const line = statusLine(statusSession());
+		const { line, gitReads } = savedPreset("minimal");
 
 		expect(line.facts().hostname).toBeUndefined();
+		expect(gitReads()).toBe(0);
 	});
 
 	it("does not look up pull requests omitted by the minimal preset", async () => {
 		cfgGitEnabled.override(Settings.instance, true);
 		cfgStatusLinePreset.override(Settings.instance, "minimal");
-		mockCheckout();
+		mockFeatureCheckout();
 		const lookup = vi.spyOn(statusLineHost, "lookupPullRequest").mockResolvedValue({ exitCode: 1, stdout: "" });
 		const line = statusLine(statusSession());
 
