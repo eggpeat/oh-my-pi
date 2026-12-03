@@ -30,7 +30,8 @@ import { getActiveProfile, getProjectDir } from "@oh-my-pi/pi-utils";
 import type { AgentViewSession } from "../../session/agent-session-handle";
 import { type AiuTotals, sessionAiu } from "../../session/aiu-billing";
 import { latestJobWidget } from "../../tools/details/job-widget";
-import { BRAND_FADE_MS, type StatusFacts, type StatusLineSettings } from "../../ui/status/facts";
+import { BRAND_FADE_MS, type StatusFacts, type StatusLineSettings, statusModel } from "../../ui/status/facts";
+import { effectiveStatusSettings } from "../../ui/status/segments";
 import type { CollabStatus, StatusLineModel } from "../types";
 import { statusLineHost } from "../status-line-host";
 import type { LoopConditionConfig, LoopLimitRuntime } from "../view-model/status-line/loop";
@@ -189,6 +190,11 @@ export class SessionStatusLine implements StatusLineModel {
 	readonly #live: Signal<boolean>;
 
 	readonly settings: Accessor<StatusLineSettings> = computed(() => ({ ...this.#saved(), ...this.#preview() }));
+	/** Segment ids the bar renders: a built-in preset's lists, not the stored custom ones (#20911). */
+	readonly #segments = computed(() => {
+		const { leftSegments, rightSegments } = effectiveStatusSettings(this.settings());
+		return [...leftSegments, ...rightSegments];
+	});
 
 	readonly #sessionFacts = computed(() => this.#buildSessionFacts());
 	readonly #context = computed((previous: StatusFacts["context"] | undefined) => this.#readContext(previous));
@@ -431,6 +437,7 @@ export class SessionStatusLine implements StatusLineModel {
 			this.#session = session;
 			this.#attach(session);
 		}
+		this.#closeWindowOfEndedRun(session);
 		this.#syncClock();
 		this.refresh();
 	}
@@ -555,15 +562,44 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#streamBump.unref?.();
 	}
 
+	/**
+	 * Fold a window whose run ended while another session was on screen. The bar
+	 * never saw that session's end event, so an open window would restart the
+	 * activity timer for a session that is already idle. Credit stops at the last
+	 * recorded message, the closest known end; idle time after it is not counted.
+	 */
+	#closeWindowOfEndedRun(session: AgentViewSession): void {
+		const meter = this.#meters.get(session);
+		if (!meter || meter.since === undefined) return;
+		if (session.isStreaming || session.runStartedAt !== undefined) return;
+		const endedAt = this.#lastRecordedActivity(session);
+		meter.activeMs += Math.max(0, Math.min(Date.now(), endedAt ?? meter.since) - meter.since);
+		meter.since = undefined;
+	}
+
+	/** Newest finite message timestamp, or undefined when the run left none. */
+	#lastRecordedActivity(session: AgentViewSession): number | undefined {
+		const messages = session.messages;
+		for (let i = messages.length - 1; i >= 0; i--) {
+			const message = messages[i];
+			if (!message || !("timestamp" in message)) continue;
+			const at = message.timestamp;
+			if (typeof at === "number" && Number.isFinite(at)) return at;
+		}
+		return undefined;
+	}
+
 	/** Tick the wall clock once a second while a segment shows time or a turn's active window is open. */
 	#syncClock(): void {
-		const settings = this.settings();
-		const segments = [...(settings.leftSegments ?? []), ...(settings.rightSegments ?? [])];
+		const segments = this.#segments();
 		const needs =
 			segments.includes("time") ||
 			(segments.includes("time_spent") && this.#meter().since !== undefined) ||
 			this.#modes.peek().loop?.limit?.kind === "duration";
 		if (needs && !this.#clockTimer) {
+			// The interval first fires a second later. A countdown started after a long idle
+			// would otherwise show the stale construction time until that tick.
+			this.#clock.set(Date.now());
 			this.#clockTimer = setInterval(() => this.#clock.set(Date.now()), 1_000);
 			this.#clockTimer.unref?.();
 		} else if (!needs && this.#clockTimer) {
@@ -632,17 +668,7 @@ export class SessionStatusLine implements StatusLineModel {
 				: undefined;
 
 		return {
-			...(model
-				? {
-						model: {
-							id: model.id,
-							...(model.name ? { name: model.name } : {}),
-							...(model.provider ? { provider: model.provider } : {}),
-							thinking: model.thinking !== undefined,
-							...(model.contextWindow ? { contextWindow: model.contextWindow } : {}),
-						},
-					}
-				: {}),
+			...(model ? { model: statusModel(model) } : {}),
 			...(thinkingLevel ? { thinkingLevel } : {}),
 			...(session.isAutoThinking ? { autoThinking: true } : {}),
 			...(session.isAutoThinking && session.autoResolvedThinkingLevel()

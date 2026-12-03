@@ -1,14 +1,15 @@
 /**
  * The status line's one-second clock starts and stops with what the bar
- * shows: a `time` segment in the saved settings from construction on, a
- * duration-limited loop started while idle, and the viewed session's open
- * activity window across focus switches. Every other path that changes those
- * facts (turn starts and ends, settings edits) already resynced the timer;
- * construction, `setSession` and `setModes` must too.
+ * shows: a saved preset that includes `time` (Nerd, not only custom lists)
+ * from construction on, a duration-limited loop started while idle, and the
+ * viewed session's open activity window across focus switches. A run that
+ * ended off-screen must not restart that window, and a restarted countdown
+ * must read the current time before its first tick.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn, vi } from "bun:test";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { disposeStatusLines, statusLine, statusSession } from "./helpers/session-status-line";
+import { statusLineHost } from "@oh-my-pi/pi-coding-agent/modes/status-line-host";
+import { disposeStatusLines, segmentText, statusLine, statusSession } from "./helpers/session-status-line";
 
 beforeAll(async () => {
 	resetSettingsForTest();
@@ -56,7 +57,7 @@ describe("status line clock sync", () => {
 	it("follows the viewed session's open activity window across focus switches", () => {
 		vi.useFakeTimers({ now: 3_000_000_000 });
 		const main = statusSession();
-		const subagent = statusSession();
+		const subagent = statusSession({ runStartedAt: 3_000_000_000 });
 		const line = statusLine(subagent, { preset: "custom", leftSegments: ["time_spent"], rightSegments: [] });
 
 		// The subagent is mid-run: its open window keeps the clock ticking.
@@ -73,5 +74,58 @@ describe("status line clock sync", () => {
 		line.setSession(subagent);
 		vi.advanceTimersByTime(1_000);
 		expect(line.facts().now).toBe(3_000_007_000);
+	});
+
+	it("ticks from construction when the saved Nerd preset shows a clock and no custom lists do", () => {
+		vi.useFakeTimers({ now: 6_000_000_000 });
+		spyOn(statusLineHost, "getSettings").mockReturnValue({ preset: "nerd" });
+		const line = statusLine(statusSession());
+		const before = line.facts().now;
+		vi.advanceTimersByTime(2_000);
+		expect(line.facts().now - before).toBe(2_000);
+	});
+
+	it("does not restart the activity timer of a run that ended while another session was on screen", () => {
+		vi.useFakeTimers({ now: 5_000_000_000 });
+		const main = statusSession();
+		const worker = statusSession({
+			sessionFile: "/w.jsonl",
+			runStartedAt: 5_000_000_000,
+			messages: [{ role: "user", timestamp: 5_000_000_000, content: "go" }],
+		});
+		const line = statusLine(worker, { preset: "custom", leftSegments: ["time_spent"], rightSegments: [] });
+		line.markActivityStart();
+		vi.advanceTimersByTime(4_000);
+		expect(line.facts().activeMs).toBe(4_000);
+
+		line.setSession(main);
+		vi.advanceTimersByTime(60_000);
+		// The run's last write lands while main is on screen; its end never reaches this line.
+		Object.assign(worker, {
+			runStartedAt: undefined,
+			isStreaming: false,
+			messages: [
+				{ role: "user", timestamp: 5_000_000_000, content: "go" },
+				{ role: "assistant", timestamp: 5_000_010_000, content: [{ type: "text", text: "done" }] },
+			],
+		});
+		line.setSession(worker);
+		expect(line.facts().activeMs).toBe(10_000);
+		const frozen = line.facts().now;
+		vi.advanceTimersByTime(5_000);
+		expect(line.facts().now).toBe(frozen);
+		expect(line.facts().activeMs).toBe(10_000);
+	});
+
+	it("shows a new loop's countdown from the current time when the clock restarts after a long idle", () => {
+		vi.useFakeTimers({ now: 4_000_000_000 });
+		const line = statusLine(statusSession(), { preset: "custom", leftSegments: [], rightSegments: [] });
+		vi.advanceTimersByTime(3_600_000);
+		const deadline = Date.now() + 60_000;
+		line.setModes({
+			loop: { state: "running", limit: { kind: "duration", durationMs: 60_000, deadlineMs: deadline } },
+		});
+		expect(line.facts().now).toBe(deadline - 60_000);
+		expect(segmentText("mode", line.facts(), line.settings())).toContain("1m left");
 	});
 });
