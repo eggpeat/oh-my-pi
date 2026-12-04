@@ -962,11 +962,11 @@ function jsonReadTarget(
 	queryString: string | undefined,
 	lineSelector: string | undefined,
 ): ReadFileTarget {
-	const member = queryString === undefined ? "" : `:?${queryString}`;
 	return {
-		path: `${formatPathRelativeToCwd(absolutePath, cwd)}${member}`,
-		location: `${absolutePath}${member}`,
+		path: formatPathRelativeToCwd(absolutePath, cwd),
+		location: absolutePath,
 		sel: lineSelector,
+		view: queryString === undefined ? undefined : `?${queryString}`,
 		kind: "alt",
 	};
 }
@@ -983,13 +983,36 @@ function sqliteReadTarget(
 		queryString: string;
 	},
 ): ReadFileTarget {
-	const member = `${resolved.sqliteSubPath ? `:${resolved.sqliteSubPath}` : ""}${
+	const view = `${resolved.sqliteSubPath ? `:${resolved.sqliteSubPath}` : ""}${
 		resolved.queryString ? `?${resolved.queryString}` : ""
 	}`;
 	return {
-		path: `${formatPathRelativeToCwd(resolved.absolutePath, cwd)}${member}`,
-		location: `${resolved.absolutePath}${member}`,
-		...(member.length === 0 ? {} : { kind: "alt" as const }),
+		path: formatPathRelativeToCwd(resolved.absolutePath, cwd),
+		location: resolved.absolutePath,
+		...(view.length === 0 ? {} : { view, kind: "alt" as const }),
+	};
+}
+
+/** One part of a grouped read, with its resolved file and source kept separate from its display label. */
+function readPartTarget(details: ReadToolDetails | undefined, part: string): ReadFileTarget {
+	if (details?.readTarget) return details.readTarget;
+	const source = details?.meta?.source;
+	if (source?.type === "internal" || source?.type === "url") return { path: part, source: source.type };
+	if (details?.kind === "url" || details?.url || details?.finalUrl || isReadableUrlPath(part)) {
+		return { path: part, source: "url" };
+	}
+	if (extractUriScheme(part)) return { path: part, source: "internal" };
+	const split = splitPathAndSel(part);
+	const parsed = parseSel(split.sel);
+	return {
+		path: details?.suffixResolution?.to ?? split.path,
+		sel: split.sel,
+		kind:
+			split.sel === undefined
+				? undefined
+				: isRawSelector(parsed) || (parsed.kind !== "lines" && parsed.kind !== "tail")
+					? "alt"
+					: "range",
 	};
 }
 
@@ -1383,12 +1406,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const notes = [notice];
 		const list: ReadList = { notice, entries: [] };
 		const displayReadTargets: string[] = [];
-		const displayReadTargetLocations: Array<string | null> = [];
+		const readTargets: Array<ReadFileTarget | null> = [];
 		const displayReadTargetLinks: Array<string | null> = [];
-		// One part's resolved file: its recorded target, else the suffix-matched
-		// path, else the asked part with its selector peeled.
-		const partLocation = (details: ReadDetailsWithWindow | undefined, part: string): string =>
-			details?.readTarget?.location ?? details?.suffixResolution?.to ?? splitPathAndSel(part).path;
 		const readPart = (part: string, plainWindow?: boolean) =>
 			this.#executeInner("read-delimited-part", { path: part }, signal, undefined, toolContext, plainWindow);
 
@@ -1411,15 +1430,15 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				const nestedTargets = result.details?.displayReadTargets;
 				if (nestedTargets?.length) {
 					const nestedLinks = result.details?.displayReadTargetLinks;
-					const nestedLocations = result.details?.displayReadTargetLocations;
+					const nestedReadTargets = result.details?.readTargets;
 					for (const [index, target] of nestedTargets.entries()) {
 						displayReadTargets.push(target);
-						displayReadTargetLocations.push(nestedLocations?.[index] ?? null);
+						readTargets.push(nestedReadTargets?.[index] ?? null);
 						displayReadTargetLinks.push(nestedLinks?.[index] ?? null);
 					}
 				} else {
 					displayReadTargets.push(result.details?.suffixResolution?.to ?? part);
-					displayReadTargetLocations.push(partLocation(partDetails, part));
+					readTargets.push(readPartTarget(partDetails, part));
 					displayReadTargetLinks.push(readDetailsLinkPath(result.details));
 				}
 			} catch (error) {
@@ -1428,7 +1447,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				const errorNote = `Could not read ${part}: ${message}`;
 				notes.push(errorNote);
 				displayReadTargets.push(part);
-				displayReadTargetLocations.push(null);
+				readTargets.push(null);
 				displayReadTargetLinks.push(null);
 				list.entries.push({ error: errorNote });
 			}
@@ -1437,7 +1456,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const details: ReadDetailsWithWindow = {
 			notes,
 			displayReadTargets,
-			displayReadTargetLocations,
+			readTargets,
 			displayReadTargetLinks,
 			[kReadList]: list,
 		};

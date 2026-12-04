@@ -62,8 +62,10 @@ export interface ResolvedReadTarget {
 	kind?: "range" | "alt";
 	/** A `?q=` image question the read answered; part of the result's identity, not the file's. */
 	question?: string;
-	/** The resolved path is a real filename: never rewrite or strip part of it. */
-	verbatim?: boolean;
+	/** Computed JSON/SQLite view of the file, separate from its name and output line range. */
+	view?: string;
+	/** Remote parts of a grouped read are excluded from local file operations and pruning. */
+	source?: "file" | "internal" | "url";
 }
 
 /** Read `toolResult.details` only as much as this package needs (never typed across packages). */
@@ -92,73 +94,69 @@ export function isRemoteReadResult(result: ToolResultMessage | undefined): boole
 export function resolveReadTarget(argsPath: string, result: ToolResultMessage | undefined): ResolvedReadTarget {
 	const details = readResultDetails(result);
 	// Older read results say where the file came from in `meta.source`; it is
-	// the only record of which file a selector-shaped argument named.
+	// both the absolute identity of an ordinary read and the proof that a
+	// selector- or question-shaped argument was a real filename.
 	const source = readSourcePath(details);
 	const recorded = details?.readTarget;
-	if (typeof recorded === "object" && recorded !== null) {
-		const target = recorded as Record<string, unknown>;
-		if (typeof target.path === "string") {
-			return {
-				path: target.path,
-				location: typeof target.location === "string" && target.location.length > 0 ? target.location : undefined,
-				sel: typeof target.sel === "string" ? target.sel : undefined,
-				kind: target.kind === "range" || target.kind === "alt" ? target.kind : undefined,
-				question: typeof target.question === "string" ? target.question : undefined,
-			};
-		}
-	}
+	const target = readRecordedTarget(recorded);
+	if (target !== null) return { ...target, location: target.location ?? source };
+	const { path: askedPath, question } = splitAskedImageQuestion(argsPath);
 	// A recorded unique-suffix redirect: rebuild the resolved path as `to` plus
-	// whatever member/selector/query text followed `from` in the asked path. The
-	// matched filename is replaced whole; the remainder keeps its own selector,
-	// so `a.ts:5-9` and `a.ts:80-90` stay distinct reads of the matched file.
+	// whatever member/selector text followed `from` in the asked path. Only the
+	// matched filename is replaced, so two ranges of one matched file stay apart.
 	const resolution = details?.suffixResolution;
 	if (typeof resolution === "object" && resolution !== null) {
 		const { from, to } = resolution as Record<string, unknown>;
-		if (typeof from === "string" && typeof to === "string" && argsPath.startsWith(from)) {
-			const rest = argsPath.slice(from.length);
+		if (typeof from === "string" && typeof to === "string" && askedPath.startsWith(from)) {
+			const rest = askedPath.slice(from.length);
 			const restSplit = rest.length === 0 ? { path: "x" } : splitReadSelector(`x${rest}`);
-			// Only the matched filename is replaced. Whatever followed it in the
-			// asked path (a selector, an archive member, both) stays with the file:
-			// `a.ts:5-9` and `a.ts:80-90` are two reads of one matched file, and a
-			// member spec keeps its own trailing selector.
 			const memberPath = restSplit.path === "x" ? "" : restSplit.path.slice(1);
 			const sel = restSplit.sel;
 			return {
 				path: `${to}${memberPath}`,
+				location: source,
 				...(sel === undefined ? {} : { sel, kind: selectorKind(sel) }),
-				verbatim: true,
-			};
-		}
-	}
-	// Old sessions recorded no target: a real file named `notes.txt:-60` shows up in
-	// `meta.source` as that exact filename, so an unpeelable argument tail means
-	// the whole recorded source — not the selector-split path — is the file.
-	const argSplit = splitReadSelector(argsPath);
-	if (argSplit.sel !== undefined && source !== undefined) {
-		const from = stripLeadingAt(source);
-		if (from === argsPath) return { path: from, verbatim: true };
-		// The rewrite may have normalized the selector text (`a:1-30,:-30` reads as
-		// `a:1-30,-30`), so compare the saved file with the pre-rewrite spelling too.
-		const rewritten = splitReadSelector(from);
-		if (rewritten.sel !== undefined && (rewritten.sel === argSplit.sel || from.startsWith(`${argSplit.path}:`))) {
-			return { path: from, verbatim: true };
-		}
-	}
-	// The asked `?q=` question stayed on the argument path for unrecorded reads;
-	// it is part of the answer's identity, not the file's.
-	const queryIndex = argSplit.path.indexOf("?");
-	if (queryIndex > 0 && argSplit.path.slice(queryIndex).startsWith("?q=")) {
-		const question = argSplit.path.slice(queryIndex + 3);
-		if (question) {
-			return {
-				path: argSplit.path.slice(0, queryIndex),
-				sel: argSplit.sel,
-				kind: selectorKind(argSplit.sel),
 				question,
 			};
 		}
 	}
-	return { path: argSplit.path, sel: argSplit.sel, kind: selectorKind(argSplit.sel) };
+	const argSplit = splitReadSelector(askedPath);
+	if (source !== undefined) {
+		const from = stripLeadingAt(source);
+		// Exact saved-name match: the whole argument was the filename, even when it
+		// contains `?q=` or a selector-shaped tail. An absolute saved path may be
+		// compared with the relative spelling used by the call.
+		if (from === argsPath || from.endsWith(`/${argsPath}`) || from.endsWith(`\\${argsPath}`)) {
+			return { path: from, location: from };
+		}
+		// A selector can follow the saved name itself, which may already contain
+		// colon-shaped text. Preserve that suffix instead of treating the saved name
+		// as a prefix of a different file (`/repo/a:20:40,85:100`).
+		if (argsPath.startsWith(`${from}:`)) {
+			const rest = argsPath.slice(from.length + 1);
+			if (splitReadSelector(`x:${rest}`).path === "x") {
+				return { path: from, location: from, sel: rest, kind: selectorKind(rest), question };
+			}
+		}
+		// Ordinary older reads: the argument names the display path and view, while
+		// `meta.source` supplies the same absolute identity new reads record.
+		return {
+			path: argSplit.path || from,
+			location: from,
+			sel: argSplit.sel,
+			kind: selectorKind(argSplit.sel),
+			question,
+		};
+	}
+	return { path: argSplit.path, sel: argSplit.sel, kind: selectorKind(argSplit.sel), question };
+}
+
+/** A `?q=` question is a view only after literal saved filenames have had their say. */
+function splitAskedImageQuestion(argsPath: string): { path: string; question?: string } {
+	const queryIndex = argsPath.indexOf("?");
+	if (queryIndex <= 0 || !argsPath.slice(queryIndex).startsWith("?q=")) return { path: argsPath };
+	const question = argsPath.slice(queryIndex + 3);
+	return question ? { path: argsPath.slice(0, queryIndex), question } : { path: argsPath };
 }
 
 /** `range` for line and tail slices; `alt` for raw, conflicts, img, and other views. */
@@ -200,34 +198,64 @@ export function listReadTargets(result: ToolResultMessage | undefined): string[]
  * names `a.ts` and `b.ts` rather than its display labels. Local parts only.
  */
 export function listReadFiles(result: ToolResultMessage | undefined): string[] | undefined {
-	const targets = readResultDetails(result)?.displayReadTargets;
+	const details = readResultDetails(result);
+	const recorded = details?.readTargets;
+	if (Array.isArray(recorded)) {
+		return recorded.flatMap((entry): string[] => {
+			const target = readRecordedTarget(entry);
+			if (target === null || target.source === "internal" || target.source === "url") return [];
+			return target.path ? [target.path] : [];
+		});
+	}
+	// Older grouped results have only display labels. Never peel a selector from
+	// one: `notes:-5` may be the real filename. Preserve the saved location when
+	// available, and filter web-looking parts individually.
+	const targets = details?.displayReadTargets;
 	if (!Array.isArray(targets)) return undefined;
-	return targets.flatMap((entry): string[] => {
+	const locations = details?.displayReadTargetLocations;
+	return targets.flatMap((entry, index): string[] => {
 		if (typeof entry !== "string") return [];
-		const file = splitReadSelector(entry).path;
-		return [file];
+		const located = Array.isArray(locations) ? locations[index] : undefined;
+		const file = typeof located === "string" && located.length > 0 ? located : entry;
+		return isRemoteReadLabel(file) ? [] : [file];
 	});
 }
 
 /**
- * Recorded per-part read VIEWS of a `;`/`,` list read: each part's absolute
- * file (when recorded) with the selector it applied, so cleanup compares a
- * grouped read against exactly the same files and views.
+ * Resolved views of a grouped read, `null` for a failed or unknown part. A
+ * legacy group without per-part targets yields unknowns and is therefore
+ * exempt from supersession; guessing would merge different files or questions.
  */
-export function listReadViews(
-	result: ToolResultMessage | undefined,
-): Array<{ path: string; sel?: string }> | undefined {
+export function listReadViews(result: ToolResultMessage | undefined): Array<ResolvedReadTarget | null> | undefined {
 	const details = readResultDetails(result);
+	const recorded = details?.readTargets;
+	if (Array.isArray(recorded)) return recorded.map(readRecordedTarget);
 	const targets = details?.displayReadTargets;
-	if (!Array.isArray(targets)) return undefined;
-	const locations = details?.displayReadTargetLocations;
-	return targets.flatMap((entry, index): Array<{ path: string; sel?: string }> => {
-		if (typeof entry !== "string") return [];
-		const located = Array.isArray(locations) ? locations[index] : undefined;
-		const label = splitReadSelector(entry);
-		const path = typeof located === "string" && located.length > 0 ? located : label.path;
-		return [label.sel === undefined ? { path } : { path, sel: label.sel }];
-	});
+	return Array.isArray(targets) ? targets.map(() => null) : undefined;
+}
+
+/** Read one recorded target without re-parsing its filename. */
+function readRecordedTarget(value: unknown): ResolvedReadTarget | null {
+	if (typeof value !== "object" || value === null) return null;
+	const target = value as Record<string, unknown>;
+	if (typeof target.path !== "string" || target.path.length === 0) return null;
+	return {
+		path: target.path,
+		location: typeof target.location === "string" && target.location.length > 0 ? target.location : undefined,
+		sel: typeof target.sel === "string" ? target.sel : undefined,
+		kind: target.kind === "range" || target.kind === "alt" ? target.kind : undefined,
+		question: typeof target.question === "string" ? target.question : undefined,
+		view: typeof target.view === "string" ? target.view : undefined,
+		source:
+			target.source === "internal" || target.source === "url" || target.source === "file"
+				? target.source
+				: undefined,
+	};
+}
+
+/** A legacy grouped label that names a remote resource rather than a local file. */
+function isRemoteReadLabel(path: string): boolean {
+	return snapcompact.isUrlSchemePath(path) || /^www\./i.test(path);
 }
 
 /**
@@ -250,20 +278,19 @@ export function stripReadSelector(path: string): string {
 
 /**
  * Stateful pairing of read calls with their results so each recorded target is
- * attributed to the call that produced it. A tool-call id can repeat across a
- * summarized range (or within forked branches), and a result belongs to the
- * call of its OWN turn: once a later assistant turn starts, calls still waiting
- * from an earlier turn will never receive a result and are recorded from their
- * arguments. Backward iteration (branch summarization walks newest → oldest,
- * then replays the visited messages oldest → newest) is handled by matching a
- * call against the result LATEST-seen for its id — the one nearest the call.
+ * attributed to the call that produced it. Messages arrive oldest → newest;
+ * a result belongs to the call of its OWN turn, and an id can repeat across a
+ * summarized range or within forked branches. Once a later assistant turn
+ * starts, calls still waiting from an earlier turn will never receive a result
+ * and are recorded from their arguments. An orphan result never claims a
+ * future call with the same id: only its own saved source can name the file.
  */
 class FileOpsExtractor {
 	readonly #fileOps: snapcompact.FileOperations;
-	// Per tool-call id: read calls waiting for their result, in visit order.
+	// Per tool-call id: read calls waiting for their result in this turn.
 	readonly #pendingCalls = new Map<string, Array<Record<string, unknown>>>();
-	// Per tool-call id: read results waiting for their call, in visit order.
-	readonly #pendingResults = new Map<string, ToolResultMessage[]>();
+	// Absolute location → display path, recorded by reads for the final merge.
+	readonly #locations = new Map<string, string>();
 
 	constructor(fileOps: snapcompact.FileOperations) {
 		this.#fileOps = fileOps;
@@ -295,23 +322,12 @@ class FileOpsExtractor {
 			// web URLs are not re-groundable files — keep them out of `<files>`.
 			if (snapcompact.isUrlSchemePath(path)) continue;
 
-			// One spelling per file: the read tool resolves `./src/a.ts` to
-			// `src/a.ts`, while edit and write keep the argument verbatim. Without
-			// this the summary shows separate Read and Write rows instead of RW.
 			const key = pathFormKey(path);
 			switch (block.name) {
 				case "read": {
-					// A queued result wins its own call's slot; without one the call
-					// waits for the result of this turn.
-					const results = this.#pendingResults.get(block.id as string);
-					if (results !== undefined && results.length > 0) {
-						this.#recordRead(path, results.pop()!);
-						if (results.length === 0) this.#pendingResults.delete(block.id as string);
-					} else {
-						const pending = this.#pendingCalls.get(block.id as string) ?? [];
-						pending.push(args);
-						this.#pendingCalls.set(block.id as string, pending);
-					}
+					const pending = this.#pendingCalls.get(block.id as string) ?? [];
+					pending.push(args);
+					this.#pendingCalls.set(block.id as string, pending);
 					break;
 				}
 				case "write":
@@ -331,11 +347,16 @@ class FileOpsExtractor {
 			const args = calls.shift()!;
 			if (calls.length === 0) this.#pendingCalls.delete(message.toolCallId);
 			this.#recordRead(typeof args.path === "string" ? args.path : "", message);
-		} else {
-			// A result seen before its call (a repeated id, or a reversed walk) waits.
-			const pending = this.#pendingResults.get(message.toolCallId) ?? [];
-			pending.push(message);
-			this.#pendingResults.set(message.toolCallId, pending);
+			return;
+		}
+		// An orphan result must never claim a future call with the same id. Its own
+		// saved source is enough, or it contributes no local file.
+		this.#recordRead("", message);
+	}
+
+	#rememberLocation(target: ResolvedReadTarget): void {
+		if (target.location && target.path && target.location !== target.path) {
+			this.#locations.set(pathFormKey(target.location), pathFormKey(target.path));
 		}
 	}
 
@@ -344,18 +365,18 @@ class FileOpsExtractor {
 		if (isRemoteReadResult(result)) return;
 		const parts = listReadFiles(result);
 		if (parts !== undefined) {
-			// A `;`/`,` list read names each part's resolved file. A part that is a
-			// server resource or web page drops out; the local parts stay.
 			for (const part of parts) {
-				if (!snapcompact.isUrlSchemePath(part)) this.#fileOps.read.add(pathFormKey(part));
+				if (part && !snapcompact.isUrlSchemePath(part)) this.#fileOps.read.add(pathFormKey(part));
+			}
+			const views = listReadViews(result) ?? [];
+			for (const view of views) {
+				if (view !== null && view.source !== "internal" && view.source !== "url") this.#rememberLocation(view);
 			}
 			return;
 		}
 		const target = resolveReadTarget(argsPath, result);
-		if (snapcompact.isUrlSchemePath(target.path)) return;
-		// The resolved path is the file's identity: a recorded name keeps every
-		// character (`notes?q=draft` is a file), and a suffix match keeps the
-		// selector it applied, so two ranges of one file stay distinct.
+		if (!target.path || snapcompact.isUrlSchemePath(target.path)) return;
+		this.#rememberLocation(target);
 		this.#fileOps.read.add(pathFormKey(target.path));
 	}
 
@@ -371,14 +392,56 @@ class FileOpsExtractor {
 		this.#pendingCalls.clear();
 	}
 
-	/** End of input: unanswered calls, and results whose calls were never visited. */
+	/** End of input: merge absolute and display spellings before computing Read/Write/RW. */
 	flush(): void {
 		this.#flushUnansweredCalls();
-		for (const results of this.#pendingResults.values()) {
-			for (const result of results) this.#recordRead("", result);
-		}
-		this.#pendingResults.clear();
+		this.#mergePathForms();
 	}
+
+	/**
+	 * Match absolute saved locations to the display paths used by reads, writes,
+	 * edits, and older file lists. Exact recorded aliases win. Otherwise an
+	 * absolute path adopts the longest unambiguous relative suffix in the sets.
+	 */
+	#mergePathForms(): void {
+		for (const files of [this.#fileOps.read, this.#fileOps.written, this.#fileOps.edited]) {
+			const normalized = new Map<string, string>();
+			for (const file of files) normalized.set(file, pathFormKey(file));
+			mergeSet(files, normalized);
+		}
+		const aliases = new Map(this.#locations);
+		const keys = new Set<string>([...this.#fileOps.read, ...this.#fileOps.written, ...this.#fileOps.edited]);
+		for (const key of keys) {
+			if (aliases.has(key) || !isAbsolutePathForm(key) || snapcompact.isUrlSchemePath(key)) continue;
+			let best: string | undefined;
+			for (const candidate of keys) {
+				if (candidate === key || isAbsolutePathForm(candidate) || snapcompact.isUrlSchemePath(candidate)) continue;
+				if (!key.endsWith(`/${candidate}`) && !key.endsWith(`\\${candidate}`)) continue;
+				if (best !== undefined && best.length === candidate.length && best !== candidate) {
+					best = undefined;
+					break;
+				}
+				if (best === undefined || candidate.length > best.length) best = candidate;
+			}
+			if (best !== undefined) aliases.set(key, best);
+		}
+		mergeSet(this.#fileOps.read, aliases);
+		mergeSet(this.#fileOps.written, aliases);
+		mergeSet(this.#fileOps.edited, aliases);
+	}
+}
+
+/** Whether a path is absolute on POSIX or Windows. */
+function isAbsolutePathForm(path: string): boolean {
+	return path.startsWith("/") || /^[a-z]:[\\/]/i.test(path);
+}
+
+/** Rewrite one file-operation set through `aliases`, coalescing duplicate identities. */
+function mergeSet(files: Set<string>, aliases: ReadonlyMap<string, string>): void {
+	const merged = new Set<string>();
+	for (const file of files) merged.add(aliases.get(file) ?? file);
+	files.clear();
+	for (const file of merged) files.add(file);
 }
 
 /** One spelling of a path for comparing the read, write, and edit sets (`./src/a.ts` vs `src/a.ts`). */

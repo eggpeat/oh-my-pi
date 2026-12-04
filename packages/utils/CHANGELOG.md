@@ -5,7 +5,7 @@
 ### Added
 
 - Added `getForeignConfigReviewedPath` and `getTaskAgentsCachePath` to locate the migration review marker and task-agent cache in their XDG directories ([#21388](https://github.com/can1357/oh-my-pi/pull/21388) by [@Parsifa1](https://github.com/Parsifa1)).
-- Added the read-tool selector helpers (`splitPathAndSel`, `LINE_RANGE_CHUNK_SOURCE`, and friends) so the read tool and compaction share one grammar ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat)).
+- Added the read-tool selector helpers (`splitPathAndSel`, `LINE_RANGE_CHUNK_SOURCE`, and friends) so the read tool and compaction share one grammar ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.4.1] - 2026-12-01
 

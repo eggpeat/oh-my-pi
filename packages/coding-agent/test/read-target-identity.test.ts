@@ -81,17 +81,40 @@ describe("recorded read targets", () => {
 		const query = await read(root, "data.json?q=length");
 		const full = await read(root, "data.json");
 		expect(query.readTarget?.kind).toBe("alt");
+		expect(query.readTarget?.path).toBe("data.json");
+		expect(query.readTarget?.location).toBe(path.join(root, "data.json"));
+		expect(query.readTarget?.view).toBe("?q=length");
 		expect(readToolSupersedeKey("read", { path: "data.json?q=length" }, toolResult(query))).not.toBe(
 			readToolSupersedeKey("read", { path: "data.json" }, toolResult(full)),
 		);
+		// The query still belongs to data.json, so an edit is RW, not a blind write.
+		const fileOps = snapcompact.createFileOps();
+		extractFileOpsFromMessages([toolResult(query)], fileOps);
+		fileOps.edited.add("data.json");
+		expect(snapcompact.computeFileLists(fileOps)).toMatchObject({ readFiles: [], modifiedFiles: ["data.json"] });
 	});
 
 	it("files a grouped read by each part's file, not its display label", async () => {
 		await Bun.write(path.join(root, "a.ts"), Array.from({ length: 20 }, (_, i) => `const a${i} = ${i};`).join("\n"));
 		await Bun.write(path.join(root, "b.ts"), Array.from({ length: 20 }, (_, i) => `const b${i} = ${i};`).join("\n"));
 		const grouped = await read(root, "a.ts:-5;b.ts:2");
+		expect(grouped.readTargets?.map(part => part?.path)).toEqual(["a.ts", "b.ts"]);
+		expect(grouped.readTargets?.map(part => part?.sel)).toEqual(["-5", "2"]);
 		const fileOps = snapcompact.createFileOps();
 		extractFileOpsFromMessages([toolResult(grouped)], fileOps);
 		expect([...fileOps.read].sort()).toEqual(["a.ts", "b.ts"]);
+	});
+
+	it("keeps a literal selector-shaped filename and a failed part in a group", async () => {
+		await Bun.write(path.join(root, "notes:-5"), "literal filename\n");
+		await Bun.write(path.join(root, "a.ts"), "alpha\n");
+		const literal = await read(root, "notes:-5;a.ts");
+		expect(literal.readTargets?.[0]?.path).toBe("notes:-5");
+		expect(literal.readTargets?.[0]?.sel).toBeUndefined();
+
+		const missing = await read(root, "a.ts;missing.txt");
+		expect(missing.readTargets?.[0]?.path).toBe("a.ts");
+		expect(missing.readTargets?.[1]).toBeNull();
+		expect(readToolSupersedeKey("read", { path: "a.ts;missing.txt" }, toolResult(missing))).toBeUndefined();
 	});
 });

@@ -87,7 +87,7 @@ describe("extractFileOpsFromMessages — resolved selectors and turns", () => {
 	it("keeps a resolved filename verbatim instead of stripping a query-like suffix", () => {
 		const fileOps = snapcompact.createFileOps();
 		const assistant = createAssistantMessage([readCall("r1", "notes?q=draft")]);
-		const result = readResult("r1", { readTarget: { path: "notes?q=draft", verbatim: true } });
+		const result = readResult("r1", { readTarget: { path: "notes?q=draft" } });
 		extractFileOpsFromMessages([assistant, result], fileOps);
 		expect([...fileOps.read]).toEqual(["notes?q=draft"]);
 	});
@@ -119,5 +119,89 @@ describe("extractFileOpsFromMessages — resolved selectors and turns", () => {
 		const resultB = readResult("same", { readTarget: { path: "b.ts" } });
 		extractFileOpsFromMessages([turn1, turn2, resultB], fileOps);
 		expect([...fileOps.read].sort()).toEqual(["a.ts", "b.ts"]);
+	});
+
+	it("never pairs an orphan result with a future call that reuses its id", () => {
+		const fileOps = snapcompact.createFileOps();
+		const resultA = readResult("same", { readTarget: { path: "a.ts" } });
+		const turnB = createAssistantMessage([readCall("same", "b.ts")]);
+		const resultB = readResult("same", { readTarget: { path: "b.ts" } });
+		extractFileOpsFromMessages([resultA, turnB, resultB], fileOps);
+		expect([...fileOps.read].sort()).toEqual(["a.ts", "b.ts"]);
+	});
+});
+
+describe("extractFileOpsFromMessages — saved sources and grouped reads", () => {
+	it("matches absolute read and edit locations, including older file lists", () => {
+		const current = snapcompact.createFileOps();
+		const assistant = createAssistantMessage([
+			readCall("r1", "src/a.ts"),
+			{ type: "toolCall" as const, id: "e1", name: "edit", arguments: { path: "/repo/src/a.ts" } },
+		]);
+		const result = readResult("r1", { readTarget: { path: "src/a.ts", location: "/repo/src/a.ts" } });
+		extractFileOpsFromMessages([assistant, result], current);
+		expect(snapcompact.computeFileLists(current)).toMatchObject({ readFiles: [], modifiedFiles: ["src/a.ts"] });
+
+		// A summary restored from older details has no readTarget location; its
+		// absolute and relative spellings still merge to the same file.
+		const older = snapcompact.createFileOps();
+		older.read.add("src/a.ts");
+		older.written.add("/repo/src/a.ts");
+		extractFileOpsFromMessages([], older);
+		expect(snapcompact.computeFileLists(older)).toMatchObject({ readFiles: [], modifiedFiles: ["src/a.ts"] });
+	});
+
+	it("uses each recorded part's filename and source, never its display label", () => {
+		const fileOps = snapcompact.createFileOps();
+		const result = readResult("g1", {
+			displayReadTargets: ["notes", "www.example.com", "local.ts"],
+			readTargets: [{ path: "notes:-5" }, { path: "www.example.com", source: "url" }, { path: "local.ts" }],
+		});
+		extractFileOpsFromMessages([result], fileOps);
+		expect([...fileOps.read]).toEqual(["notes:-5", "local.ts"]);
+	});
+
+	it("keeps an older question-shaped real filename from its saved source", () => {
+		const fileOps = snapcompact.createFileOps();
+		const assistant = createAssistantMessage([readCall("r1", "notes?q=draft")]);
+		const result = readResult("r1", { meta: { source: { type: "path", value: "/repo/notes?q=draft" } } });
+		extractFileOpsFromMessages([assistant, result], fileOps);
+		expect([...fileOps.read]).toEqual(["/repo/notes?q=draft"]);
+	});
+
+	it("skips an orphan result with no filename, but uses its saved local source", () => {
+		const empty = snapcompact.createFileOps();
+		extractFileOpsFromMessages([readResult("orphan")], empty);
+		expect([...empty.read]).toEqual([]);
+
+		const saved = snapcompact.createFileOps();
+		extractFileOpsFromMessages(
+			[readResult("orphan", { meta: { source: { type: "path", value: "/repo/a.ts" } } })],
+			saved,
+		);
+		expect([...saved.read]).toEqual(["/repo/a.ts"]);
+	});
+
+	it("distinguishes grouped views by range and question, requiring an exact match", () => {
+		const group = (question: string, sel?: string) =>
+			readResult("g1", {
+				readTargets: [
+					{ path: "photo.png", location: "/repo/photo.png", question },
+					{ path: "b.ts", location: "/repo/b.ts", sel, kind: "range" },
+				],
+			});
+		const first = readToolSupersedeKey("read", { path: "photo.png?q=A;b.ts:2" }, group("A", "2"));
+		expect(first).toBe(readToolSupersedeKey("read", { path: "photo.png?q=A;b.ts:2" }, group("A", "2")));
+		expect(first).not.toBe(readToolSupersedeKey("read", { path: "photo.png?q=B;b.ts:2" }, group("B", "2")));
+		expect(first).not.toBe(readToolSupersedeKey("read", { path: "photo.png?q=A;b.ts:3" }, group("A", "3")));
+		expect(
+			readToolSupersedeKey(
+				"read",
+				{ path: "photo.png?q=A;b.ts:2" },
+				readResult("g2", {
+					readTargets: [{ path: "photo.png", question: "A" }, null],
+				}),
+			),
+		).toBeUndefined();
 	});
 });

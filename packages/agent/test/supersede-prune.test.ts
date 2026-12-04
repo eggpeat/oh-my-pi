@@ -840,3 +840,109 @@ describe("warm-cache guard — prompt-cache lookback window", () => {
 		}
 	});
 });
+
+describe("pruneSupersededToolResults — saved identities and turn pairing", () => {
+	function reusedPair(
+		id: string,
+		path: string,
+		timestamp: number,
+		details?: ToolResultMessage["details"],
+	): [SessionMessageEntry, SessionMessageEntry] {
+		return [
+			assistantEntry([{ type: "toolCall", id, name: "read", arguments: { path } }], timestamp),
+			messageEntry({ ...toolResult("read", id, FILE_CONTENT, timestamp), details }, timestamp),
+		];
+	}
+
+	test("an old range read uses its saved absolute source, so a new full read replaces it", () => {
+		const [oldCall, oldResult] = readPair("src/a.ts:-5", T0, FILE_CONTENT, {
+			details: { meta: { source: { type: "path", value: "/repo/src/a.ts" } } },
+		});
+		const [newCall, newResult] = readPair("src/a.ts", T0 + 1_000, FILE_CONTENT, {
+			details: { readTarget: { path: "src/a.ts", location: "/repo/src/a.ts" } },
+		});
+		const result = stalePass([oldCall, oldResult, newCall, newResult], { now: T0 + 1_000 });
+		expect(result.prunedCount).toBe(1);
+		expect(resultText(oldResult)).toBe(SUPERSEDED_NOTICE);
+	});
+
+	test("a selector after a colon-rich saved filename does not erase the full read", () => {
+		const [fullCall, fullResult] = readPair("/repo/a:20:40,85", T0, FILE_CONTENT, {
+			details: { meta: { source: { type: "path", value: "/repo/a:20:40,85" } } },
+		});
+		const [sliceCall, sliceResult] = readPair("/repo/a:20:40,85:100", T0 + 1_000, FILE_CONTENT, {
+			details: { meta: { source: { type: "path", value: "/repo/a:20:40,85" } } },
+		});
+		const result = stalePass([fullCall, fullResult, sliceCall, sliceResult], { now: T0 + 1_000 });
+		expect(result.prunedCount).toBe(0);
+		expect(resultText(fullResult)).toBe(FILE_CONTENT);
+	});
+
+	test("a shorter group never supersedes a group with another file", () => {
+		const [firstCall, firstResult] = readPair("photo.png;b:1;c", T0, FILE_CONTENT, {
+			details: {
+				readTargets: [{ path: "photo.png" }, { path: "b", sel: "1", kind: "range" }, { path: "c" }],
+			},
+		});
+		const [secondCall, secondResult] = readPair("photo.png;b", T0 + 1_000, FILE_CONTENT, {
+			details: { readTargets: [{ path: "photo.png" }, { path: "b" }] },
+		});
+		const result = stalePass([firstCall, firstResult, secondCall, secondResult], { now: T0 + 1_000 });
+		expect(result.prunedCount).toBe(0);
+		expect(resultText(firstResult)).toBe(FILE_CONTENT);
+	});
+
+	test("a group with a failed part cannot replace a successful group", () => {
+		const [firstCall, firstResult] = readPair("/repo/a;/repo/b", T0, FILE_CONTENT, {
+			details: {
+				readTargets: [
+					{ path: "a", location: "/repo/a" },
+					{ path: "b", location: "/repo/b" },
+				],
+			},
+		});
+		const [secondCall, secondResult] = readPair("/repo/a;/repo/b", T0 + 1_000, FILE_CONTENT, {
+			details: { readTargets: [{ path: "a", location: "/repo/a" }, null] },
+		});
+		const result = stalePass([firstCall, firstResult, secondCall, secondResult], { now: T0 + 1_000 });
+		expect(result.prunedCount).toBe(0);
+		expect(resultText(firstResult)).toBe(FILE_CONTENT);
+	});
+
+	test("an unanswered read cannot claim a later protected skill result with the same id", () => {
+		const unanswered = assistantEntry(
+			[{ type: "toolCall", id: "same", name: "read", arguments: { path: "src/a.ts" } }],
+			T0,
+		);
+		const [skillCall, skillResult] = reusedPair("same", "skill://react", T0 + 1_000);
+		const [nextCall, nextResult] = readPair("src/a.ts", T0 + 2_000);
+		const result = stalePass([unanswered, skillCall, skillResult, nextCall, nextResult], {
+			protectedTools: [
+				({ toolCall }) => {
+					const path = (toolCall?.arguments as Record<string, unknown> | undefined)?.path;
+					return typeof path === "string" && path.startsWith("skill://");
+				},
+			],
+			now: T0 + 2_000,
+		});
+		expect(result.prunedCount).toBe(0);
+		expect(resultText(skillResult)).toBe(FILE_CONTENT);
+	});
+
+	test("two calls sharing an id in one turn pair with their results in order", () => {
+		const calls = assistantEntry(
+			[
+				{ type: "toolCall", id: "same", name: "read", arguments: { path: "a.ts" } },
+				{ type: "toolCall", id: "same", name: "read", arguments: { path: "b.ts" } },
+			],
+			T0,
+		);
+		const resultA = messageEntry(toolResult("read", "same", FILE_CONTENT, T0), T0);
+		const resultB = messageEntry(toolResult("read", "same", FILE_CONTENT, T0), T0);
+		const [nextCall, nextResult] = readPair("a.ts", T0 + 1_000);
+		const result = stalePass([calls, resultA, resultB, nextCall, nextResult], { now: T0 + 1_000 });
+		expect(result.prunedCount).toBe(1);
+		expect(resultText(resultA)).toBe(SUPERSEDED_NOTICE);
+		expect(resultText(resultB)).toBe(FILE_CONTENT);
+	});
+});

@@ -31,6 +31,10 @@ export interface ReadFileTarget {
 	kind?: "range" | "alt";
 	/** `?q=` image question this read answered — part of the result's identity, not the file's. */
 	question?: string;
+	/** Computed view of the file (a JSON filter, SQLite member/query), kept separate from its name and line range. */
+	view?: string;
+	/** Where the read came from. Remote resources never enter local file lists or supersede keys. */
+	source?: "file" | "internal" | "url";
 }
 
 /** Read result metadata retains truncation statistics, not a second copy of the body. */
@@ -87,11 +91,11 @@ export interface ReadToolDetails {
 	 */
 	displayReadTargets?: string[];
 	/**
-	 * Resolved identity of each {@link displayReadTargets} entry, aligned by index:
-	 * the part's actual file and view, not its display label (`a.ts:-5` displays
-	 * with its selector but names the file `a.ts`).
+	 * Resolved file and view of each {@link displayReadTargets} entry, aligned by
+	 * index; `null` when that part failed. Unlike display labels, these never
+	 * mistake a real `notes:-5` filename for a selector or drop a `www.` source.
 	 */
-	displayReadTargetLocations?: Array<string | null>;
+	readTargets?: Array<ReadFileTarget | null>;
 	/** What this read actually read, recorded by the executing tool (see {@link ReadFileTarget}). */
 	readTarget?: ReadFileTarget;
 	/**

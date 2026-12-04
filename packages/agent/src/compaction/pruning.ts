@@ -9,7 +9,7 @@ import type { SessionEntry, SessionMessageEntry } from "./entries";
 import { invalidateMessageCache } from "./message-cache";
 import { type ConvertToLlm, defaultConvertToLlm, getMessageFromEntry } from "./messages";
 import {
-	collectToolCallsByOccurrence,
+	collectToolCallsById,
 	getToolResultMessage,
 	isProtectedToolResult,
 	isSkillReadToolResult,
@@ -334,52 +334,63 @@ function resolveBoundaryIndex(entries: readonly SessionEntry[], keepBoundaryId: 
 class SentToolCalls {
 	readonly #entries: readonly SessionEntry[];
 	readonly #start: number;
-	/** Per id and session-entry index, the call the closest result pairs with. */
-	readonly #pairs: Map<string, Map<number, AgentToolCall>>;
-	#prefix: { last: Map<string, AgentToolCall>; all: Map<string, AgentToolCall[]> } | undefined;
+	/** Result entry index → the call in the immediately preceding assistant turn. */
+	#pairs: Map<number, AgentToolCall> | undefined;
+	/** Results before any sent assistant turn: their call may live above the boundary. */
+	#prefixCandidates = new Set<number>();
+	#prefix: Map<string, AgentToolCall> | undefined;
 
 	constructor(entries: readonly SessionEntry[], start: number) {
 		this.#entries = entries;
 		this.#start = start;
-		const { all } = collectToolCallsByOccurrence(entries, start);
-		this.#pairs = SentToolCalls.#pair(entries, all, start);
 	}
 
-	get(id: string): AgentToolCall | undefined {
-		// No index: the latest sent call, as before.
-		const pairs = this.#pairs.get(id);
-		if (pairs !== undefined && pairs.size > 0) return [...pairs.values()].at(-1);
-		if (this.#start === 0) return undefined;
-		this.#prefix ??= collectToolCallsByOccurrence(this.#entries, 0, this.#start);
-		return this.#prefix.last.get(id);
-	}
-
-	/** The call a result at `entryIndex` came from: the nearest earlier call of its id in its own turn. */
+	/** The call a result at `entryIndex` came from. Reused ids never pair across turns. */
 	at(id: string, entryIndex: number): AgentToolCall | undefined {
-		return this.#pairs.get(id)?.get(entryIndex) ?? this.get(id);
+		this.#index();
+		const call = this.#pairs?.get(entryIndex);
+		if (call?.id === id) return call;
+		if (!this.#prefixCandidates.has(entryIndex) || this.#start === 0) return undefined;
+		this.#prefix ??= collectToolCallsById(this.#entries, 0, this.#start);
+		return this.#prefix.get(id);
 	}
 
-	/** Pair each result with its call: the latest call before it that no earlier result of the id claimed. */
-	static #pair(
-		entries: readonly SessionEntry[],
-		all: Map<string, AgentToolCall[]>,
-		start: number,
-	): Map<string, Map<number, AgentToolCall>> {
-		const pairs = new Map<string, Map<number, AgentToolCall>>();
-		const claimed = new Map<string, number>();
-		for (let i = Math.max(0, start); i < entries.length; i++) {
-			const message = getToolResultMessage(entries[i]);
-			if (message === undefined) continue;
-			const calls = all.get(message.toolCallId);
-			if (calls === undefined || calls.length === 0) continue;
-			// Calls are oldest-first; each result takes the next unclaimed one.
-			const index = Math.min(claimed.get(message.toolCallId) ?? 0, calls.length - 1);
-			claimed.set(message.toolCallId, index + 1);
-			const byEntry = pairs.get(message.toolCallId) ?? new Map<number, AgentToolCall>();
-			byEntry.set(i, calls[index]!);
-			pairs.set(message.toolCallId, byEntry);
+	/**
+	 * Pair results on first use, scanning once with only the current turn's call
+	 * map. Whole-history protection that never asks for a pair keeps the cheap
+	 * single-map lookup; no per-id occurrence lists are allocated.
+	 */
+	#index(): void {
+		if (this.#pairs !== undefined) return;
+		this.#pairs = new Map<number, AgentToolCall>();
+		let turnCalls = new Map<string, AgentToolCall[]>();
+		let sawAssistant = false;
+		for (let i = Math.max(0, this.#start); i < this.#entries.length; i++) {
+			const entry = this.#entries[i];
+			if (entry.type !== "message") continue;
+			const message = entry.message as AgentMessage;
+			if (message.role === "assistant") {
+				sawAssistant = true;
+				turnCalls = new Map<string, AgentToolCall[]>();
+				for (const block of message.content) {
+					if (block.type !== "toolCall") continue;
+					const calls = turnCalls.get(block.id) ?? [];
+					calls.push(block);
+					turnCalls.set(block.id, calls);
+				}
+				continue;
+			}
+			if (message.role !== "toolResult") continue;
+			const result = message as ToolResultMessage;
+			const calls = turnCalls.get(result.toolCallId);
+			const call = calls?.shift();
+			if (call !== undefined) {
+				if (calls!.length === 0) turnCalls.delete(result.toolCallId);
+				this.#pairs.set(i, call);
+			} else if (!sawAssistant) {
+				this.#prefixCandidates.add(i);
+			}
 		}
-		return pairs;
 	}
 }
 
@@ -674,7 +685,7 @@ export function pruneToolOutputs(
 			!useless &&
 			(accumulatedTokens < config.protectTokens ||
 				tooSmall ||
-				isProtectedToolResult(message, toolCalls.get(message.toolCallId), config.protectedTools))
+				isProtectedToolResult(message, toolCalls.at(message.toolCallId, i), config.protectedTools))
 		) {
 			accumulatedTokens += tokens;
 			continue;
@@ -742,25 +753,41 @@ export function readToolSupersedeKey(
 	if (result !== undefined && isRemoteReadResult(result)) return undefined;
 	const parts = result === undefined ? undefined : listReadViews(result);
 	if (parts !== undefined) {
-		// A grouped read is one result over several files: only the same set of
-		// files and views replaces it, never a single later read of one member —
-		// nor a literal file that happens to be named like the list (`a;b`).
+		// Only an identical, fully-known set of files and views can replace a
+		// grouped read. A failed part, an unknown legacy part, or a remote part
+		// exempts the group; the key itself has no parent/child relationship.
+		if (parts.length === 0 || parts.some(part => part === null)) return undefined;
 		const keys: string[] = [];
 		for (const part of parts) {
-			if (part.path.includes("://")) return undefined;
-			keys.push(part.sel === undefined ? part.path : `${part.path}\u0000${part.sel}`);
+			if (part === null || part.source === "internal" || part.source === "url" || part.path.includes("://")) {
+				return undefined;
+			}
+			keys.push(
+				JSON.stringify([
+					pathFormKey(part.location ?? part.path),
+					part.sel ?? null,
+					part.kind ?? null,
+					part.question ?? null,
+					part.view ?? null,
+				]),
+			);
 		}
-		return keys.length === 0 ? undefined : `${GROUPED_READ_PREFIX}${keys.join("\u0002")}`;
+		keys.sort();
+		return `${GROUPED_READ_PREFIX}${JSON.stringify(keys)}`;
 	}
 	return readViewKey(path, result);
 }
 
 /** Supersede key of one read view: absolute location (or path) plus the selector it applied. */
 function readViewKey(argsPath: string, result: ToolResultMessage | undefined): string | undefined {
-	const { path, location, sel, kind, question } = resolveReadTarget(argsPath, result);
+	const { path, location, sel, kind, question, view } = resolveReadTarget(argsPath, result);
 	if (path.includes("://")) return undefined;
 	const base = pathFormKey(location ?? path);
 	const alternate = kind !== undefined ? kind === "alt" : sel !== undefined && isAlternateFormReadSelector(sel);
-	const key = sel === undefined ? base : `${base}${alternate ? "\u0001" : "\u0000"}${sel}`;
+	const viewSelector = view === undefined ? sel : `${view}${sel === undefined ? "" : `\u0001${sel}`}`;
+	const key =
+		viewSelector === undefined
+			? base
+			: `${base}${view !== undefined || alternate ? "\u0001" : "\u0000"}${viewSelector}`;
 	return question === undefined ? key : `${key}\u0001q=${question}`;
 }
