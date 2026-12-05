@@ -1073,6 +1073,7 @@ export class MCPCommandController {
 		if (!manager) return;
 		const { configs, sources } = await loadAllMCPConfigs(getProjectDir(), {
 			extensionRoots: this.#ctx.session.effectiveExtensionRoots,
+			settings: this.#ctx.settings,
 			allowedServers: cfgMcpAllowedServers.get(this.#ctx.settings),
 		});
 		const config = configs[name];
@@ -1107,6 +1108,7 @@ export class MCPCommandController {
 		const result = await reconnectMCPServers(this.#ctx.mcpManager, session, {
 			enableProjectConfig: cfgMcpEnableProjectConfig.get(this.#ctx.settings),
 			filterExa: true,
+			settings: this.#ctx.settings,
 			filterBrowser: session.getEvalPreludes().some(definition => definition.name === "browser"),
 			builtinTransforms: resolveMCPTransformContext(this.#ctx.settings, {
 				evalActive: session.getActiveToolNames().includes("eval"),

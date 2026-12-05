@@ -54,6 +54,7 @@ export function createExtensionDashboardRuntime(options: {
 				discovery: {
 					enableProjectConfig: cfgMcpEnableProjectConfig.get(settings),
 					filterExa: true,
+					settings,
 					filterBrowser: browserMcpFilterEnabled?.() ?? false,
 					allowedServers: cfgMcpAllowedServers.get(settings),
 				},

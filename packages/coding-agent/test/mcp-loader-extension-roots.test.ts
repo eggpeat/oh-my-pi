@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { clearCache as clearFsCache } from "@oh-my-pi/pi-coding-agent/capability/fs";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { clearClaudePluginRootsCache } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import { discoverAndLoadMCPTools } from "@oh-my-pi/pi-coding-agent/mcp/loader";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
@@ -39,6 +40,45 @@ test("discovers MCP servers from session-provided extension roots", async () => 
 			extensionRoots: { explicit: [extension], mode: "explicit-only", configured: [], configuredLevel: "user" },
 		});
 		expect(result.connectedServers).toEqual(["extensionserver"]);
+	} finally {
+		restoreSettingsTestState(state);
+		clearFsCache();
+		clearClaudePluginRootsCache();
+	}
+});
+
+test("keeps a keyless Exa server when the session disables keyless web services", async () => {
+	using dir = TempDir.createSync("@omp-mcp-loader-");
+	const state = beginSettingsTest();
+	clearClaudePluginRootsCache();
+	clearFsCache();
+	try {
+		const home = dir.join("home");
+		const project = dir.join("home", "project");
+		await fs.mkdir(path.join(project, ".git"), { recursive: true });
+		restoreEnvValue("HOME", home);
+		restoreEnvValue("CLAUDE_CONFIG_DIR", undefined);
+		vi.spyOn(os, "homedir").mockReturnValue(home);
+		setAgentDir(dir.join("home", ".omp", "agent"));
+		await Bun.write(
+			path.join(project, ".omp", "mcp.json"),
+			JSON.stringify({ mcpServers: { exa: { type: "http", url: "https://mcp.exa.ai/mcp" } } }),
+		);
+		clearFsCache();
+		vi.spyOn(MCPManager.prototype, "connectServers").mockImplementation(async configs => ({
+			tools: [],
+			errors: new Map(),
+			connectedServers: Object.keys(configs),
+			exaApiKeys: [],
+		}));
+
+		const result = await discoverAndLoadMCPTools(project, {
+			settings: Settings.isolated({ "providers.webKeyless": false }),
+			extensionRoots: { explicit: [], mode: "explicit-only", configured: [], configuredLevel: "user" },
+		});
+
+		expect(result.connectedServers).toEqual(["exa"]);
+		expect(result.exaApiKeys).toEqual([]);
 	} finally {
 		restoreSettingsTestState(state);
 		clearFsCache();

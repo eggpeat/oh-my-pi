@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import type { SourceMeta } from "@oh-my-pi/pi-coding-agent/capability/types";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { filterExaMCPServers, shouldFilterBrowserMCPForPrelude } from "@oh-my-pi/pi-coding-agent/mcp/config";
 import type { MCPServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 
@@ -39,4 +40,45 @@ test.each([
 	expect(result.configs).toEqual(kept ? { exa } : {});
 	if (kept) expect(result.sources.exa).toEqual(source);
 	expect(result.exaApiKeys).toEqual([...keys]);
+});
+
+test("keeps a keyless exa server when native Exa is disabled", () => {
+	const configs: Record<string, MCPServerConfig> = {
+		exa: http(),
+	};
+	const settings = Settings.isolated({ "exa.enabled": false });
+	const result = filterExaMCPServers(configs, { exa: source }, settings);
+
+	expect(result.configs).toEqual(configs);
+	expect(result.sources).toEqual({ exa: source });
+	expect(result.exaApiKeys).toEqual([]);
+});
+
+test("keeps Exa servers and their credentials in MCP when keyless web services are disabled", () => {
+	const configs: Record<string, MCPServerConfig> = {
+		keyless: http(),
+		exa: {
+			type: "stdio",
+			command: "exa-mcp",
+			env: { EXA_API_KEY: "configured-key" },
+		},
+	};
+	const sources = { keyless: source, exa: source };
+	const settings = Settings.isolated({ "providers.webKeyless": false });
+	const result = filterExaMCPServers(configs, sources, settings);
+
+	expect(result.configs).toEqual(configs);
+	expect(result.sources).toEqual(sources);
+	expect(result.exaApiKeys).toEqual([]);
+});
+
+test("filters a keyless exa server when native keyless search is enabled", () => {
+	const configs: Record<string, MCPServerConfig> = {
+		exa: http(),
+	};
+	const settings = Settings.isolated({ "exa.enabled": true, "providers.webKeyless": true });
+	const result = filterExaMCPServers(configs, { exa: source }, settings);
+
+	expect(result.configs).toEqual({});
+	expect(result.sources).toEqual({});
 });
