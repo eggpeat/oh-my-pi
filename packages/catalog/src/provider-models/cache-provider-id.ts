@@ -1,3 +1,4 @@
+import { $envExact } from "@oh-my-pi/pi-utils";
 import { providerEntry } from "../compat/providers";
 import { CHARM_HYPER_API_BASE_URL, normalizeCharmHyperBaseUrl } from "../wire/charm-hyper";
 import { CODEX_BASE_URL } from "../wire/codex";
@@ -60,20 +61,33 @@ const CREDENTIAL_SCOPED_MODEL_CACHE_PROVIDERS: Readonly<Record<string, true>> = 
 };
 
 /**
+ * The bearer a configured gateway `apiKey` sends: an environment variable's
+ * live value, else the literal token. Resolved synchronously so startup can
+ * name the namespace without running a process; a `!command` value stays its
+ * command text, since the command names one stable source.
+ */
+function piNativeBearer(apiKey: string | undefined): string {
+	if (apiKey === undefined) return "";
+	return $envExact(apiKey) || apiKey;
+}
+
+/**
  * Cache namespace for a provider's auth-gateway roster (`transport: "pi-native"`).
- * Scoped by gateway and configured bearer: a client-scoped gateway token lists
- * only its granted models and the roster replaces the provider's catalog, so
- * another gateway's or token's rows must never serve this one. `apiKey` is the
- * configured value (a literal, env name, or `!command`), never resolved, so
- * startup can name the namespace without running a command. Distinct from the
- * provider's own namespace, which holds its direct roster.
+ * Scoped by gateway and the bearer it actually sends: a client-scoped gateway
+ * token lists only its granted models and the roster replaces the provider's
+ * catalog, so another gateway's or token's rows must never serve this one.
+ * `apiKey` is the configured value (a literal, env name, or `!command`); an env
+ * name is keyed by the token behind it, so rotating the token behind one name
+ * cannot replay the previous token's roster. v2 keys on that bearer where v1
+ * keyed on the variable name. Distinct from the provider's own namespace, which
+ * holds its direct roster.
  */
 export function resolvePiNativeModelCacheProviderId(
 	providerId: string,
 	scope: { baseUrl: string; apiKey?: string },
 ): string {
 	const baseUrl = scope.baseUrl.trim().replace(/\/+$/, "");
-	return `${providerId}:pi-native-v1:${Bun.hash(`${scope.apiKey ?? ""}\u0000${baseUrl}`).toString(36)}`;
+	return `${providerId}:pi-native-v2:${Bun.hash(`${piNativeBearer(scope.apiKey)}\u0000${baseUrl}`).toString(36)}`;
 }
 
 /** Whether a provider's model-cache namespace requires its resolved credential. */

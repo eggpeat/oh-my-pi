@@ -5,6 +5,11 @@ import * as path from "node:path";
 import { gunzipSync } from "node:zlib";
 import { AuthGatewayClientTable, createAuthGatewayRouter, hashAuthGatewayToken } from "@oh-my-pi/pi-ai/auth-gateway";
 import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
+import {
+	CONNECT_COMPRESSED_FLAG,
+	ConnectFrameDecoder,
+	frameConnectMessage,
+} from "@oh-my-pi/pi-ai/providers/connect-frame";
 import { realizesPriorityServiceTier, serviceTierFamily } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import {
@@ -16,6 +21,7 @@ import {
 import { fetchPiNativeModels, toPiNativeModelSpec } from "@oh-my-pi/pi-catalog/discovery/pi-native";
 import { create, fromBinary, toBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import { createModelManager } from "@oh-my-pi/pi-catalog/model-manager";
+import { resolvePiNativeModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models";
 import { piNativeModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/special";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
 
@@ -47,20 +53,13 @@ function devinModel(withLane: boolean): Model<"devin-agent"> {
 	});
 }
 
-function frameConnectMessage(payload: Uint8Array): Uint8Array {
-	const out = new Uint8Array(5 + payload.length);
-	const view = new DataView(out.buffer);
-	view.setUint8(0, 0);
-	view.setUint32(1, payload.length, false);
-	out.set(payload, 5);
-	return out;
-}
-
 function decodeChatModelUid(body: RequestInit["body"]): string {
-	const framed = new Uint8Array(body as ArrayBuffer);
-	const length = new DataView(framed.buffer, framed.byteOffset, framed.byteLength).getUint32(1, false);
-	const message = framed.subarray(5, 5 + length);
-	return fromBinary(GetChatMessageRequestSchema, framed[0] & 0x01 ? gunzipSync(message) : message).chatModelUid;
+	// The shared decoder refuses a frame shorter than its header announces, so a
+	// truncated request can never decode as a fast-lane uid.
+	const [frame] = [...new ConnectFrameDecoder().decode(new Uint8Array(body as ArrayBuffer))];
+	if (frame === undefined) throw new Error("expected one Connect frame");
+	const payload = frame.flags & CONNECT_COMPRESSED_FLAG ? gunzipSync(frame.payload) : frame.payload;
+	return fromBinary(GetChatMessageRequestSchema, payload).chatModelUid;
 }
 
 describe("pi-native Devin priority lane", () => {
@@ -265,6 +264,69 @@ describe("pi-native Devin priority lane", () => {
 			expect(resolved.models[0]?.priorityLane).toBeUndefined();
 			expect(serviceTierFamily(resolved.models[0]!)).toBeUndefined();
 		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("rekeys the gateway roster when the token behind one environment variable changes", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-native-devin-token-swap-"));
+		const storage = await AuthStorage.create(path.join(dir, "auth.db"));
+		storage.keys.setRuntime("devin", "up");
+		const servedModel = devinModel(true);
+		const router = createAuthGatewayRouter({
+			storage,
+			resolveModel: () => servedModel,
+			listModels: () => [servedModel],
+		});
+		const clients = new AuthGatewayClientTable(storage.sessions, new Set(["ops"]));
+		clients.set([{ name: "ci", tokenSha256: hashAuthGatewayToken("restricted-token") }]);
+		const restricted = clients.authenticate("restricted-token");
+		if (!restricted) throw new Error("expected restricted client");
+		const release = restricted.retain();
+		const envName = "OMP_TEST_PI_NATIVE_GATEWAY_TOKEN";
+		const originalToken = process.env[envName];
+		const baseUrl = "http://gateway.test";
+		const cacheDbPath = path.join(dir, "models.db");
+		const cacheProviderId = () => resolvePiNativeModelCacheProviderId("devin", { baseUrl, apiKey: envName });
+		// One configured env name, two tokens behind it: only an online refresh
+		// writes a row, so the second call must miss the first token's roster.
+		const refresh = async (scoped: boolean) => {
+			const manager = createModelManager({
+				...piNativeModelManagerOptions({
+					providerId: "devin",
+					baseUrl,
+					cacheProviderId: cacheProviderId(),
+					fetch: async input => router.route(new Request(String(input)), "test", scoped ? restricted : undefined),
+				}),
+				cacheDbPath,
+			});
+			return await manager.refresh(scoped ? "online-if-uncached" : "online");
+		};
+
+		try {
+			process.env[envName] = "unrestricted-token";
+			const unrestrictedNamespace = cacheProviderId();
+			const unrestricted = await refresh(false);
+			expect(unrestricted.models[0]?.priorityLane).toBeDefined();
+
+			process.env[envName] = "restricted-token";
+			expect(cacheProviderId()).not.toBe(unrestrictedNamespace);
+
+			// The symptom under a name-keyed namespace: a fresh, authoritative row
+			// for the previous token answers this token's startup refresh.
+			const restrictedModels = await refresh(true);
+			expect(restrictedModels.models[0]?.priorityLane).toBeUndefined();
+			expect(serviceTierFamily(restrictedModels.models[0]!)).toBeUndefined();
+
+			process.env[envName] = "unrestricted-token";
+			const restored = await refresh(false);
+			expect(restored.models[0]?.priorityLane).toBeDefined();
+		} finally {
+			if (originalToken === undefined) delete process.env[envName];
+			else process.env[envName] = originalToken;
+			release();
+			router.close();
+			storage.close();
 			await fs.rm(dir, { recursive: true, force: true });
 		}
 	});
