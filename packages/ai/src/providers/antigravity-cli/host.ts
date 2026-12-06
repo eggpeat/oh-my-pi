@@ -378,6 +378,12 @@ export class AgyHost implements ProviderSessionState {
 		this.#conversation = undefined;
 	}
 
+	/** Stop an idle agy process; the next step starts agy again and reloads the conversation from disk. */
+	suspend(): void {
+		if (this.hasPendingTurn) return;
+		this.#stopProcess();
+	}
+
 	/** Stop first, await process exit, then remove only conversations this host created (never fork sources). */
 	async dispose(): Promise<void> {
 		this.close();

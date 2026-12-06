@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `agy acp` processes piling up under long-running Antigravity CLI sessions: every side request (composer prediction, recap) started its own agy that ran until the session ended. Side requests now stop their agy and delete the conversations they created, and an agy idle for 5 minutes stops until the next request reloads its conversation ([#21757](https://github.com/can1357/oh-my-pi/issues/21757))
+
 ## [19.4.5] - 2026-12-05
 
 ### Added

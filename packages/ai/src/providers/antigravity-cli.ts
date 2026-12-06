@@ -6,12 +6,19 @@
  */
 import * as path from "node:path";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { logger } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
-import type { Context, Model, StreamFunction, StreamOptions } from "../types";
+import type { Context, Model, ProviderSessionState, StreamFunction, StreamOptions } from "../types";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { agyGeminiDir } from "./antigravity-cli/binary";
 import { agyCredentialKey, agyCredentialVersion, stageAgyCredentials } from "./antigravity-cli/credentials";
-import { AgyHost } from "./antigravity-cli/host";
+import {
+	AgyHost,
+	type AgyHostOptions,
+	type AgyScheduler,
+	type AgyStepOptions,
+	type AgyTimer,
+} from "./antigravity-cli/host";
 import { StepWriter } from "./antigravity-cli/step-writer";
 
 /** Per-request settings supported by the ACP transport. */
@@ -28,6 +35,93 @@ interface RetainedHost {
 
 const implicitSessions = new Map<string, RetainedHost>();
 const IDLE_MS = 5 * 60_000;
+
+/** Injectable parts of {@link AgySessionHosts}; production uses the defaults. */
+export interface AgySessionHostsOptions {
+	host?: AgyHostOptions;
+	idleMs?: number;
+	schedule?: AgyScheduler;
+}
+
+interface SessionHost {
+	host: AgyHost;
+	idle?: AgyTimer;
+}
+
+/**
+ * The hosts one omp session runs on one Antigravity account, one per request session id.
+ * Side requests (composer predictions, recaps) each send a fresh session id and release it
+ * once answered, which ends that host's agy process and deletes the conversations it created.
+ * A host idle for {@link IDLE_MS} stops its agy process; its next request starts agy again
+ * and reloads the conversation from disk.
+ */
+export class AgySessionHosts implements ProviderSessionState {
+	readonly #directory: string;
+	readonly #hostOptions: AgyHostOptions | undefined;
+	readonly #idleMs: number;
+	readonly #schedule: AgyScheduler;
+	readonly #hosts = new Map<string, SessionHost>();
+
+	constructor(directory: string, options: AgySessionHostsOptions = {}) {
+		this.#directory = directory;
+		this.#hostOptions = options.host;
+		this.#idleMs = options.idleMs ?? IDLE_MS;
+		this.#schedule = options.schedule ?? scheduleUnref;
+	}
+
+	async step(
+		sessionId: string,
+		model: Model,
+		context: Context,
+		options: AgyStepOptions,
+		writer: StepWriter,
+	): Promise<void> {
+		let entry = this.#hosts.get(sessionId);
+		if (!entry) {
+			entry = { host: new AgyHost(this.#directory, this.#hostOptions) };
+			this.#hosts.set(sessionId, entry);
+		}
+		entry.idle?.cancel();
+		try {
+			await entry.host.step(model, context, options, writer);
+		} finally {
+			if (this.#hosts.get(sessionId) === entry) this.#suspendWhenIdle(entry);
+		}
+	}
+
+	releaseSession(sessionId: string): void {
+		const entry = this.#hosts.get(sessionId);
+		if (!entry) return;
+		this.#hosts.delete(sessionId);
+		entry.idle?.cancel();
+		void entry.host.dispose().catch(error => {
+			logger.debug("Antigravity CLI side session did not dispose cleanly", { error: String(error) });
+		});
+	}
+
+	close(): void {
+		for (const entry of this.#hosts.values()) {
+			entry.idle?.cancel();
+			entry.host.close();
+		}
+		this.#hosts.clear();
+	}
+
+	#suspendWhenIdle(entry: SessionHost): void {
+		entry.idle?.cancel();
+		entry.idle = this.#schedule(this.#idleMs, () => {
+			if (entry.host.hasPendingTurn) this.#suspendWhenIdle(entry);
+			else entry.host.suspend();
+		});
+	}
+}
+
+/** An idle timer must not keep the process alive. */
+function scheduleUnref(delayMs: number, callback: () => void): AgyTimer {
+	const timer = setTimeout(callback, delayMs);
+	timer.unref();
+	return { cancel: () => clearTimeout(timer) };
+}
 
 /** Streams one assistant step while retaining agy's unfinished turn across tool results. */
 export const streamAntigravityCli: StreamFunction<"antigravity-acp"> = (
@@ -68,14 +162,16 @@ async function runStep(
 		credentialVersion: agyCredentialVersion(options.apiKey),
 	};
 	const sessions = options.providerSessionState;
-	const key = `antigravity-acp:${account}:${options.sessionId ?? "default"}`;
+	const sessionId = options.sessionId ?? "default";
 	if (sessions) {
-		const existing = sessions.get(key);
-		const host = existing instanceof AgyHost ? existing : new AgyHost(directory);
-		if (host !== existing) sessions.set(key, host);
-		await host.step(model, context, stepOptions, writer);
+		const hostsKey = `antigravity-acp:${account}`;
+		const existing = sessions.get(hostsKey);
+		const hosts = existing instanceof AgySessionHosts ? existing : new AgySessionHosts(directory);
+		if (hosts !== existing) sessions.set(hostsKey, hosts);
+		await hosts.step(sessionId, model, context, stepOptions, writer);
 		return;
 	}
+	const key = `antigravity-acp:${account}:${sessionId}`;
 
 	// SDK callers may omit a session-state map. A stable session id owns the
 	// host; otherwise the native conversation recorded on the last assistant
