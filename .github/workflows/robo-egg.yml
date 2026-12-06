@@ -327,7 +327,7 @@ jobs:
           persist-credentials: false
 
       - name: Download the native addon built for this commit
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: robo-egg-natives-${{ inputs.sha }}
           path: ${{ runner.temp }}/robo-egg-natives
@@ -390,7 +390,7 @@ jobs:
           persist-credentials: false
 
       - name: Download the native addon built for this commit
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: robo-egg-natives-${{ inputs.sha }}
           path: ${{ runner.temp }}/robo-egg-natives
