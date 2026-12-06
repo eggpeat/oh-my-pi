@@ -30,6 +30,7 @@ import type {
 	ModelRegistryRefreshOptions,
 	ProviderConfigInput,
 } from "../../config/model-registry";
+import { resolveSettings } from "../../config/settings";
 import { declaredTools } from "../../utils/tool-declarations";
 import { type RemoteObject, registerRpcError, rpcSync } from "../rpc";
 import type {
@@ -149,13 +150,14 @@ function generateImageOnMain(generateImage: ProviderImage): MainGenerateImage {
 		generateImage(model, request, fetchOnWorker ? { ...options, fetch: fetchThroughWorker(fetchOnWorker) } : options);
 }
 
-/** Run a provider `webSearch` hook here for a worker, against this thread's `AuthStorage` and `registry`. */
+/** Run a provider `webSearch` hook here for a worker, against this thread's `AuthStorage`, `registry` and settings. */
 function webSearchOnMain(webSearch: ProviderSearch, registry: ModelRegistry): MainWebSearch {
 	return ({ fetchOnWorker, ...params }) =>
 		webSearch({
 			...params,
 			authStorage: registry.authStorage,
 			modelRegistry: registry,
+			settings: resolveSettings(registry.mirrorInputs().settings),
 			fetch: fetchOnWorker ? fetchThroughWorker(fetchOnWorker) : undefined,
 		});
 }
@@ -304,7 +306,7 @@ function proxyGenerateImage(onMain: MainGenerateImage): ProviderImage {
 
 /** Worker side: a provider `webSearch` hook that runs on main; thread-bound services stay here. */
 function proxyWebSearch(onMain: MainWebSearch): ProviderSearch {
-	return ({ authStorage: _authStorage, modelRegistry: _modelRegistry, fetch, ...params }) => {
+	return ({ authStorage: _authStorage, modelRegistry: _modelRegistry, settings: _settings, fetch, ...params }) => {
 		const wire: WireSearchParams = fetch ? { ...params, fetchOnWorker: workerFetch(fetch) } : params;
 		return onMain(wire);
 	};

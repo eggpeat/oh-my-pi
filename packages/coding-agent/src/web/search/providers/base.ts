@@ -1,4 +1,5 @@
 import type { Api, AuthStorage, FetchImpl, Model } from "@oh-my-pi/pi-ai";
+import type { Settings } from "../../../config/settings";
 import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import type { ModelRegistry } from "../../../config/model-registry";
 import type { StructuredQuery } from "../query";
@@ -79,6 +80,14 @@ export interface SearchParams {
 	 * caller's agent session when available; otherwise omit.
 	 */
 	sessionId?: string;
+	/**
+	 * The effective settings of the session the search runs for. Providers MUST
+	 * read configuration through it (falling back with `resolveSettings`) instead
+	 * of the process-global singleton, so a session's own `searxng.*`, `exa.*`
+	 * and provider toggles apply. Absent only outside the search pipeline (direct
+	 * provider calls); `resolveSettings` covers that case.
+	 */
+	settings?: Settings;
 }
 
 /** Base class for web search providers. */
@@ -89,13 +98,15 @@ export abstract class SearchProvider {
 	/**
 	 * Indicates whether this provider has the credentials/config it needs to
 	 * service a request right now. Implementations consult the passed
-	 * {@link AuthStorage} — never a sibling store.
+	 * {@link AuthStorage} — never a sibling store — and read configuration
+	 * from `settings` (the session's own when the pipeline supplies it) rather
+	 * than the process-global singleton.
 	 *
 	 * Drives role-chain admission: providers that return `false` are skipped.
 	 * Explicit selection uses {@link isExplicitlyAvailable} instead. The model
 	 * is supplied for providers whose authentication depends on its transport.
 	 */
-	abstract isAvailable(authStorage: AuthStorage, model?: Model<Api>): Promise<boolean> | boolean;
+	abstract isAvailable(authStorage: AuthStorage, model?: Model<Api>, settings?: Settings): Promise<boolean> | boolean;
 
 	/**
 	 * Returns `true` when this provider should run when the user explicitly
@@ -106,8 +117,12 @@ export abstract class SearchProvider {
 	 *
 	 * Defaults to mirroring {@link isAvailable}.
 	 */
-	isExplicitlyAvailable(authStorage: AuthStorage, model?: Model<Api>): Promise<boolean> | boolean {
-		return this.isAvailable(authStorage, model);
+	isExplicitlyAvailable(
+		authStorage: AuthStorage,
+		model?: Model<Api>,
+		settings?: Settings,
+	): Promise<boolean> | boolean {
+		return this.isAvailable(authStorage, model, settings);
 	}
 
 	/**

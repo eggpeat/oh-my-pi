@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Fixed `web_search` and `runSearchQuery()` throwing `Settings not initialized` for SDK hosts that never initialize global settings, and ignoring the session's own `searxng.*`, `exa.*`, provider toggle, timeout and web-role settings in favor of the process global ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 - Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build
 
 ## [19.4.5] - 2026-12-05

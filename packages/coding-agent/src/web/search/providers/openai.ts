@@ -1,7 +1,7 @@
 import { type Api, type AuthStorage, type Model, withAuth } from "@oh-my-pi/pi-ai";
 import { applySessionHeader } from "@oh-my-pi/pi-ai/providers/inference-headers";
 import { asRecord } from "@oh-my-pi/pi-utils";
-import { isSettingsInitialized, settings } from "../../../config/settings";
+import { resolveSettings } from "../../../config/settings";
 import { cfgProvidersOpenaiExternalWebAccess } from "../../../session/settings";
 import {
 	type SearchCitation,
@@ -37,7 +37,7 @@ function buildRequestBody(params: SearchParams): Record<string, unknown> {
 	const tool: Record<string, unknown> = { type: "web_search" };
 	// Sent only when off, since live access is OpenAI's default. One-shot
 	// callers that run before settings load keep that default.
-	if (isSettingsInitialized() && !cfgProvidersOpenaiExternalWebAccess.get(settings)) {
+	if (!cfgProvidersOpenaiExternalWebAccess.get(resolveSettings(params.settings))) {
 		tool.external_web_access = false;
 	}
 	if (sites.length > 0) {

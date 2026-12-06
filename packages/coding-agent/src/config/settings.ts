@@ -4603,6 +4603,24 @@ export function isSettingsInitialized(): boolean {
 	return globalInstance !== null;
 }
 
+/** Lazily shared fallback of {@link resolveSettings}; one per process so one-shot callers never accumulate instances. */
+let fallbackInstance: Settings | null = null;
+
+/**
+ * The settings a caller's explicit instance, the initialized global singleton, or a
+ * last-resort in-memory instance resolve to, in that order. One-shot entry points
+ * (`runSearchQuery`, SDK hosts embedding with isolated settings) can run without
+ * `Settings.init()`; the fallback reads environment variables and defaults only, so
+ * those callers never meet the throwing {@link settings} proxy. The proxy itself
+ * counts as "no explicit instance": passing it is passing the global.
+ */
+export function resolveSettings(provided?: Settings): Settings {
+	if (provided && provided !== settings) return provided;
+	if (globalInstance) return globalInstance;
+	fallbackInstance ??= Settings.isolated();
+	return fallbackInstance;
+}
+
 /**
  * Resolve the settings visible to a legacy Pi `SettingsManager.create()` call.
  *
@@ -4647,6 +4665,7 @@ export function resetSettingsForTest(): void {
 	}
 	liveSettingsInstances.clear();
 	globalInstance = null;
+	fallbackInstance = null;
 	globalInstancePromise = null;
 	releaseGlobalMirrorEffects = undefined;
 	clearBoundSettingsMethods();
