@@ -46,6 +46,7 @@ import {
 } from "./types";
 
 import { cfgProvidersWebKeyless, cfgProvidersWebSearchTimeoutSeconds } from "../../session/settings";
+import { cfgSearxngEndpoint } from "../settings";
 
 /** Web search tool parameters schema */
 export const webSearchSchema = type({
@@ -149,9 +150,27 @@ const RATE_LIMIT_COOLDOWN_MS = 5 * 60 * 1000;
  * Engines (`provider/id`) that answered HTTP 429, with when the automatic chain may
  * try them again. A keyless engine's free tier (Parallel, Exa) rate-limits for minutes,
  * so retrying it on every call only adds the 429's latency before the fallback answers.
+ * SearXNG runs on a server the caller chooses, so its cooldown is per server address:
+ * one session's rate-limited instance never sidelines another session's healthy one.
  */
 const rateLimitedUntil = new Map<string, number>();
 
+/** The bucket a candidate's 429 cooldown is tracked under. */
+function rateLimitBucket(model: Model<Api>, settings: Settings): string {
+	const engine = `${model.provider}/${model.id}`;
+	if (model.id !== "searxng") return engine;
+	// A fingerprint, not the address: an endpoint may carry credentials or a private link.
+	return `${engine}@${Bun.hash(cfgSearxngEndpoint.get(settings) ?? "")}`;
+}
+
+/** Record a 429 cooldown, dropping expired entries so departed sessions' buckets do not pile up. */
+function rememberRateLimit(bucket: string): void {
+	const now = Date.now();
+	for (const [candidate, until] of rateLimitedUntil) {
+		if (until <= now) rateLimitedUntil.delete(candidate);
+	}
+	rateLimitedUntil.set(bucket, now + RATE_LIMIT_COOLDOWN_MS);
+}
 function hasRenderableSearchContent(response: SearchResponse): boolean {
 	if (response.answer?.trim()) return true;
 	if (response.sources.length > 0) return true;
@@ -331,7 +350,7 @@ async function executeSearch(
 		let provider: SearchProvider | undefined;
 		const candidateMeta = { id: candidate.model.id, label: candidate.model.name };
 		lastProvider = candidateMeta;
-		const engineKey = `${candidate.model.provider}/${candidate.model.id}`;
+		const engineKey = rateLimitBucket(candidate.model, activeSettings);
 		const cooldownEnds = rateLimitedUntil.get(engineKey);
 		if (cooldownEnds !== undefined && !params.model) {
 			if (cooldownEnds > Date.now()) {
@@ -481,7 +500,7 @@ async function executeSearch(
 			failedResponseProvider = provider?.id ?? "none";
 			failures.push({ provider: provider ?? candidateMeta, error });
 			if (error instanceof SearchProviderError && error.status === 429) {
-				rateLimitedUntil.set(engineKey, Date.now() + RATE_LIMIT_COOLDOWN_MS);
+				rememberRateLimit(engineKey);
 			}
 		}
 	}
@@ -542,6 +561,15 @@ export interface RunSearchQueryOptions {
 }
 
 /**
+ * The credential store a search opens when its caller brought none: the caller's own settings and
+ * directory decide the account policy, the usage reserve and which store is opened, so a host's
+ * per-session configuration is not replaced by the process defaults.
+ */
+function discoverAuthStorageFor(settings: Settings | undefined): Promise<AuthStorage> {
+	return discoverAuthStorage(settings?.getAgentDir(), { settings, cwd: settings?.getCwd() });
+}
+
+/**
  * Execute a web search query for CLI/testing workflows.
  *
  * `authStorage` may be omitted; in that case we discover one via the standard
@@ -552,7 +580,8 @@ export async function runSearchQuery(
 	params: SearchQueryParams,
 	options: RunSearchQueryOptions = {},
 ): Promise<{ content: Array<{ type: "text"; text: string }>; details: SearchResultDetails }> {
-	const createdAuthStorage = options.authStorage || options.modelRegistry ? undefined : await discoverAuthStorage();
+	const createdAuthStorage =
+		options.authStorage || options.modelRegistry ? undefined : await discoverAuthStorageFor(options.settings);
 	const authStorage = options.authStorage ?? options.modelRegistry?.authStorage ?? createdAuthStorage;
 	if (!authStorage) {
 		throw new Error("Failed to initialize authentication storage");
@@ -620,7 +649,7 @@ export class WebSearchTool implements AgentTool<typeof webSearchSchema, SearchRe
 		_onUpdate?: AgentToolUpdateCallback<SearchResultDetails>,
 		_context?: AgentToolContext,
 	): Promise<AgentToolResult<SearchResultDetails>> {
-		const authStorage = this.#session.authStorage ?? (await discoverAuthStorage());
+		const authStorage = this.#session.authStorage ?? (await discoverAuthStorageFor(this.#session.settings));
 		const sessionId = this.#session.getSessionId?.() ?? undefined;
 		return executeSearch(_toolCallId, params, {
 			authStorage,
@@ -649,7 +678,7 @@ export const webSearchCustomTool: CustomTool<typeof webSearchSchema, SearchResul
 		ctx: CustomToolContext,
 		signal?: AbortSignal,
 	) {
-		const authStorage = ctx.modelRegistry?.authStorage ?? (await discoverAuthStorage());
+		const authStorage = ctx.modelRegistry?.authStorage ?? (await discoverAuthStorageFor(ctx.settings));
 		const sessionId = ctx.sessionManager.getSessionId();
 		return executeSearch(toolCallId, params, {
 			authStorage,

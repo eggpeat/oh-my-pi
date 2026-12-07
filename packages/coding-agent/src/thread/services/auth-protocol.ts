@@ -97,6 +97,7 @@ import type {
 import type { UsageLimitState } from "../../session/usage-limit";
 import type { SearchParams } from "../../web/search/providers/base";
 import type { SearchResponse } from "../../web/search/types";
+import type { OverlayLayers, Settings, SettingsMirrorState } from "../../config/settings";
 import type { RpcMethod } from "../rpc";
 
 /** Exported-class kind of `AuthStorage`. */
@@ -352,12 +353,31 @@ export type MainGenerateImage = (
 ) => Promise<ImageGenerationResult>;
 
 /**
+ * The calling session's settings for a main-side `webSearch` hook. A settings instance never
+ * crosses as itself from a worker: main owns the ones a worker mirrors, so those travel as a
+ * reference (`base`); a worker-local overlay travels as its own layers over the nearest mirrored
+ * ancestor (`layers`, base-most first); a worker-local root travels as a snapshot (`state`) main
+ * rebuilds. See {@link Settings.detached}.
+ */
+export interface WireCallerSettings {
+	/** Nearest main-backed ancestor of the caller's settings; absent for a worker-local root. */
+	readonly base?: Settings;
+	/** Own layers of every worker-local level above `base` (or above the root in `state`), base-most first. */
+	readonly layers?: readonly OverlayLayers[];
+	/** Own layers and scope of a worker-local root with no main-backed ancestor. */
+	readonly state?: SettingsMirrorState;
+}
+
+/**
  * Search parameters as a main-side `webSearch` hook receives them: main
- * supplies its own `AuthStorage`, registry and settings (thread-bound like
- * the other two); `fetch` crosses as {@link WorkerFetch}.
+ * supplies its own `AuthStorage` and registry (thread-bound like the other
+ * services) and rebuilds the caller's settings from {@link WireCallerSettings};
+ * `fetch` crosses as {@link WorkerFetch}.
  */
 export interface WireSearchParams extends Omit<SearchParams, "authStorage" | "modelRegistry" | "fetch" | "settings"> {
 	fetchOnWorker?: WorkerFetch;
+	/** The calling session's settings; absent when the caller had none. */
+	callerSettings?: WireCallerSettings;
 }
 
 /** A provider `webSearch` hook run on main for a worker. */

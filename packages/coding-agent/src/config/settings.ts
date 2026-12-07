@@ -1012,6 +1012,39 @@ export class Settings {
 	}
 
 	/**
+	 * In-memory instance that reads nothing but the schema defaults and environment variables, for
+	 * a caller with no settings of its own and no global singleton to read. A projection: it stays
+	 * out of the live-instance registry, so a directory lookup never resolves to it, and every call
+	 * gets its own, so a write through one never reaches the next caller's defaults.
+	 */
+	static defaults(): Settings {
+		const instance = new Settings({ inMemory: true }, { projection: true });
+		instance.#storage = null;
+		instance.#rebuildMerged();
+		return instance;
+	}
+
+	/**
+	 * In-memory instance seeded with the own layers and scope of `state` and nothing behind it:
+	 * reads see that state, writes stay inside this instance. Lets a thread hand over a settings
+	 * view it cannot export (a worker-local instance) to code running on the other side of a link.
+	 * A projection, like {@link defaults}.
+	 */
+	static detached(state: SettingsMirrorState): Settings {
+		const instance = new Settings({ inMemory: true, cwd: state.cwd, agentDir: state.agentDir }, { projection: true });
+		instance.#configFiles = [...state.configFiles];
+		instance.#global = structuredClone(state.global);
+		instance.#project = structuredClone(state.project);
+		instance.#configOverlay = structuredClone(state.configOverlay);
+		instance.#overrides = structuredClone(state.overrides);
+		instance.#derived = state.derived;
+		instance.#projectShellPathSource = state.projectShellPathSource;
+		instance.#overlayShellPathSource = state.overlayShellPathSource;
+		instance.#rebuildMerged();
+		return instance;
+	}
+
+	/**
 	 * The operator or SDK host's authority for model grants: a read-only view of the global,
 	 * `--config` and runtime layers (an overlay's own over its parent's) without any project layer,
 	 * because repository settings files are writable by the agent. Only subagent-derived overlays
@@ -1057,8 +1090,14 @@ export class Settings {
 	 *
 	 * @throws Error when `overrides` names an unknown setting or a value its definition rejects.
 	 */
-	overlay(overrides: Readonly<Record<string, unknown>> = {}, options: { derived?: boolean } = {}): Settings {
-		const child = new Settings({ inMemory: true, cwd: this.#cwd, agentDir: this.#agentDir, overrides });
+	overlay(
+		overrides: Readonly<Record<string, unknown>> = {},
+		options: { derived?: boolean; projection?: boolean } = {},
+	): Settings {
+		const child = new Settings(
+			{ inMemory: true, cwd: this.#cwd, agentDir: this.#agentDir, overrides },
+			{ projection: options.projection ?? false },
+		);
 		child.#storage = this.#storage;
 		child.#parent = this;
 		child.#derived = options.derived ?? false;
@@ -1088,9 +1127,13 @@ export class Settings {
 		return structuredClone({ global: this.#global, overrides: this.#overrides, derived: this.#derived });
 	}
 
-	/** {@link overlay} of this instance whose own layers are `layers` (from {@link overlayLayers}). */
-	restoreOverlay(layers: OverlayLayers): Settings {
-		const child = this.overlay({}, { derived: layers.derived });
+	/**
+	 * {@link overlay} of this instance whose own layers are `layers` (from {@link overlayLayers}).
+	 * `projection: true` rebuilds a throwaway view instead of a session: it stays out of the
+	 * live-instance registry, so directory lookups never resolve to it.
+	 */
+	restoreOverlay(layers: OverlayLayers, options: { projection?: boolean } = {}): Settings {
+		const child = this.overlay({}, { derived: layers.derived, projection: options.projection });
 		child.#global = structuredClone(layers.global);
 		child.#overrides = structuredClone(layers.overrides);
 		child.#rebuildMerged();
@@ -4603,12 +4646,9 @@ export function isSettingsInitialized(): boolean {
 	return globalInstance !== null;
 }
 
-/** Lazily shared fallback of {@link resolveSettings}; one per process so one-shot callers never accumulate instances. */
-let fallbackInstance: Settings | null = null;
-
 /**
  * The settings a caller's explicit instance, the initialized global singleton, or a
- * last-resort in-memory instance resolve to, in that order. One-shot entry points
+ * last-resort defaults-only instance resolve to, in that order. One-shot entry points
  * (`runSearchQuery`, SDK hosts embedding with isolated settings) can run without
  * `Settings.init()`; the fallback reads environment variables and defaults only, so
  * those callers never meet the throwing {@link settings} proxy. The proxy itself
@@ -4617,8 +4657,7 @@ let fallbackInstance: Settings | null = null;
 export function resolveSettings(provided?: Settings): Settings {
 	if (provided && provided !== settings) return provided;
 	if (globalInstance) return globalInstance;
-	fallbackInstance ??= Settings.isolated();
-	return fallbackInstance;
+	return Settings.defaults();
 }
 
 /**
@@ -4665,7 +4704,7 @@ export function resetSettingsForTest(): void {
 	}
 	liveSettingsInstances.clear();
 	globalInstance = null;
-	fallbackInstance = null;
+
 	globalInstancePromise = null;
 	releaseGlobalMirrorEffects = undefined;
 	clearBoundSettingsMethods();

@@ -34,9 +34,10 @@
  */
 
 import type { Api, AuthStorage, FetchImpl, Model } from "@oh-my-pi/pi-ai";
+import { logger } from "@oh-my-pi/pi-utils";
 
 import type { Setting } from "../../../config/registry";
-import { resolveSettings, type Settings } from "../../../config/settings";
+import { resolveSettings, type SettingProvenance, type Settings } from "../../../config/settings";
 import type { SearchResponse, SearchSource } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
 import type { StructuredQuery } from "../query";
@@ -103,8 +104,68 @@ interface SearXNGConfig {
 }
 
 /** SearXNG connection value as the session's settings resolve it; environment and defaults only before settings load. */
-function findSetting(handle: Setting<string | undefined>, provided?: Settings): string | null {
-	return handle.get(resolveSettings(provided)) ?? null;
+function findSetting(handle: Setting<string | undefined>, resolved: Settings): string | null {
+	return handle.get(resolved) ?? null;
+}
+
+/**
+ * How broad the scope a setting value came from is, broadest first. A login belongs to the scope
+ * that configured it: the process environment and the user's own config are the operator's, a
+ * repository config is the project's, and a `--config` file or session override is the caller's.
+ */
+const SCOPE_BREADTH = { operator: 2, project: 1, caller: 0 } as const;
+type ScopeBreadth = keyof typeof SCOPE_BREADTH;
+
+function scopeBreadth(provenance: SettingProvenance): ScopeBreadth {
+	switch (provenance) {
+		case "env":
+		case "global":
+			return "operator";
+		case "project":
+			return "project";
+		default:
+			return "caller";
+	}
+}
+
+/** `searxng.endpoint` as one layer's raw settings hold it. */
+function endpointOfLayer(layer: unknown): string | undefined {
+	const endpoint = (layer as { searxng?: { endpoint?: unknown } } | undefined)?.searxng?.endpoint;
+	return typeof endpoint === "string" && endpoint !== "" ? endpoint : undefined;
+}
+
+/**
+ * The server address a login configured in `scope` was written for: what that scope's own layers
+ * (and the broader ones it reads through to) resolve `searxng.endpoint` to, ignoring every
+ * narrower layer. `undefined` when the scope names no server at all.
+ */
+function trustedEndpoint(scope: ScopeBreadth, resolved: Settings): string | undefined {
+	if (scope === "caller") return findSetting(cfgSearxngEndpoint, resolved) ?? undefined;
+	// The endpoint's env var is a fallback: configured layers win over it (see its registration).
+	const fromEnv = cfgSearxngEndpoint.envValue();
+	if (scope === "operator") return endpointOfLayer(resolved.getGlobalSettings()) ?? fromEnv;
+	return endpointOfLayer(resolved.getProjectSettings()) ?? endpointOfLayer(resolved.getGlobalSettings()) ?? fromEnv;
+}
+
+/**
+ * Whether a login configured by `handle`'s layer may be sent to `endpoint`. A narrower scope that
+ * re-points `searxng.endpoint` — a project config, a `--config` file, a session override — must not
+ * receive a login its own scope never named, so a broader login travels only while the address its
+ * scope configured is the one in effect.
+ */
+function loginTrustsEndpoint(handle: Setting<string | undefined>, resolved: Settings, endpoint: string): boolean {
+	const scope = scopeBreadth(handle.provenance(resolved));
+	if (SCOPE_BREADTH[scope] <= SCOPE_BREADTH[scopeBreadth(cfgSearxngEndpoint.provenance(resolved))]) return true;
+	return trustedEndpoint(scope, resolved) === endpoint;
+}
+
+/** Note a withheld login without naming any value or address. */
+function warnWithheldLogin(setting: string, loginLayer: SettingProvenance, resolved: Settings): void {
+	logger.warn("SearXNG login withheld: it is configured for another server than this session's searxng.endpoint", {
+		setting,
+		loginLayer,
+		endpointLayer: cfgSearxngEndpoint.provenance(resolved),
+	});
 }
 
 /** Build the RFC 7617 Basic auth credential using UTF-8 bytes. */
@@ -117,10 +178,13 @@ function hasControlCharacters(value: string): boolean {
 	return /[\u0000-\u001F\u007F-\u009F]/u.test(value);
 }
 
-/** Find SearXNG authentication from settings or environment. Basic auth takes precedence over bearer tokens. */
-function findAuth(provided?: Settings): SearXNGAuth | null {
-	const basicUsername = findSetting(cfgSearxngBasicUsername, provided);
-	const basicPassword = findSetting(cfgSearxngBasicPassword, provided);
+/**
+ * Find SearXNG authentication from settings or environment, for the server at `endpoint`. Basic
+ * auth takes precedence; a login configured for another server is withheld.
+ */
+function findAuth(endpoint: string, resolved: Settings): SearXNGAuth | null {
+	const basicUsername = findSetting(cfgSearxngBasicUsername, resolved);
+	const basicPassword = findSetting(cfgSearxngBasicPassword, resolved);
 	if (basicUsername !== null || basicPassword !== null) {
 		if (basicUsername === null || basicPassword === null) {
 			throw new Error(
@@ -133,16 +197,34 @@ function findAuth(provided?: Settings): SearXNGAuth | null {
 		if (hasControlCharacters(basicUsername) || hasControlCharacters(basicPassword)) {
 			throw new Error("SearXNG Basic auth credentials must not contain RFC 7617 control characters.");
 		}
+		// Both halves of the pair must belong to this server: a username inherited from the user's
+		// config next to a project credential would otherwise pair two scopes' values.
+		const usernameTrusted = loginTrustsEndpoint(cfgSearxngBasicUsername, resolved, endpoint);
+		const passwordTrusted = loginTrustsEndpoint(cfgSearxngBasicPassword, resolved, endpoint);
+		if (!usernameTrusted || !passwordTrusted) {
+			const untrusted = usernameTrusted ? cfgSearxngBasicPassword : cfgSearxngBasicUsername;
+			warnWithheldLogin(
+				`${cfgSearxngBasicUsername.id}/${cfgSearxngBasicPassword.id}`,
+				untrusted.provenance(resolved),
+				resolved,
+			);
+			return null;
+		}
 		return { type: "basic", value: buildBasicAuthValue(basicUsername, basicPassword) };
 	}
 
-	const token = findSetting(cfgSearxngToken, provided);
-	return token ? { type: "bearer", value: token } : null;
+	const credential = findSetting(cfgSearxngToken, resolved);
+	if (!credential) return null;
+	if (!loginTrustsEndpoint(cfgSearxngToken, resolved, endpoint)) {
+		warnWithheldLogin(cfgSearxngToken.id, cfgSearxngToken.provenance(resolved), resolved);
+		return null;
+	}
+	return { type: "bearer", value: credential };
 }
 
 /** Find configured engine names/shortcuts from settings. */
-function findEngines(provided?: Settings): string | null {
-	return cfgSearxngEngines.get(resolveSettings(provided)) || null;
+function findEngines(resolved: Settings): string | null {
+	return cfgSearxngEngines.get(resolved) || null;
 }
 
 /** Build request headers including authentication. */
@@ -393,16 +475,16 @@ export async function searchSearXNG(params: {
 }): Promise<SearchResponse> {
 	const numResults = clampNumResults(params.num_results, DEFAULT_NUM_RESULTS, MAX_NUM_RESULTS);
 
-	const endpoint = findSetting(cfgSearxngEndpoint, params.settings);
+	const resolved = resolveSettings(params.settings);
+	const endpoint = findSetting(cfgSearxngEndpoint, resolved);
 	if (!endpoint) {
 		throw new Error(
 			"SearXNG endpoint not configured. Set searxng.endpoint in settings or SEARXNG_ENDPOINT in environment.",
 		);
 	}
 
-	const auth = findAuth(params.settings);
+	const auth = findAuth(endpoint, resolved);
 
-	const resolved = resolveSettings(params.settings);
 	const categories = cfgSearxngCategories.get(resolved) ?? undefined;
 	let language = cfgSearxngLanguage.get(resolved) ?? undefined;
 	const configuredSafesearch = cfgSearxngSafesearch.get(resolved);
@@ -415,7 +497,7 @@ export async function searchSearXNG(params: {
 		throw new Error("searxng.safesearch must be 0 (off), 1 (moderate), or 2 (strict).");
 	}
 	const safesearch = configuredSafesearch;
-	const configuredEngines = findEngines(params.settings);
+	const configuredEngines = findEngines(resolved);
 
 	// SearXNG forwards `q` to downstream engines, so build it with the shared
 	// scraper formatter: operators are canonicalized and scraper-hostile ones
@@ -485,7 +567,7 @@ export class SearXNGProvider extends SearchProvider {
 	readonly label = "SearXNG";
 
 	isAvailable(_authStorage: AuthStorage, _model?: Model<Api>, provided?: Settings): boolean {
-		return !!findSetting(cfgSearxngEndpoint, provided);
+		return !!findSetting(cfgSearxngEndpoint, resolveSettings(provided));
 	}
 
 	search(params: SearchParams): Promise<SearchResponse> {

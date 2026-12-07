@@ -30,7 +30,7 @@ import type {
 	ModelRegistryRefreshOptions,
 	ProviderConfigInput,
 } from "../../config/model-registry";
-import { resolveSettings } from "../../config/settings";
+import { resolveSettings, Settings } from "../../config/settings";
 import { declaredTools } from "../../utils/tool-declarations";
 import { type RemoteObject, registerRpcError, rpcSync } from "../rpc";
 import type {
@@ -43,6 +43,7 @@ import type {
 	WireMirrorBatch,
 	WireMirrorChange,
 	WireProviderConfig,
+	WireCallerSettings,
 	WireSearchParams,
 	WireStreamOptions,
 	WorkerFetch,
@@ -150,16 +151,30 @@ function generateImageOnMain(generateImage: ProviderImage): MainGenerateImage {
 		generateImage(model, request, fetchOnWorker ? { ...options, fetch: fetchThroughWorker(fetchOnWorker) } : options);
 }
 
-/** Run a provider `webSearch` hook here for a worker, against this thread's `AuthStorage`, `registry` and settings. */
+/** Run a provider `webSearch` hook here for a worker, against this thread's `AuthStorage`, `registry` and the caller's settings. */
 function webSearchOnMain(webSearch: ProviderSearch, registry: ModelRegistry): MainWebSearch {
-	return ({ fetchOnWorker, ...params }) =>
+	return ({ fetchOnWorker, callerSettings, ...params }) =>
 		webSearch({
 			...params,
 			authStorage: registry.authStorage,
 			modelRegistry: registry,
-			settings: resolveSettings(registry.mirrorInputs().settings),
+			settings: callerSettingsOnMain(callerSettings) ?? resolveSettings(registry.mirrorInputs().settings),
 			fetch: fetchOnWorker ? fetchThroughWorker(fetchOnWorker) : undefined,
 		});
+}
+
+/**
+ * Rebuild the calling session's settings from what the worker could send: a main-owned ancestor
+ * (or a detached snapshot of a worker-local root) with the worker's own overlay layers replayed
+ * over it as projections, so a rebuilt view never shadows a live session in directory lookups.
+ * `undefined` when the caller had no settings at all.
+ */
+function callerSettingsOnMain(wire: WireCallerSettings | undefined): Settings | undefined {
+	if (!wire) return undefined;
+	let view = wire.base ?? (wire.state ? Settings.detached(wire.state) : undefined);
+	if (!view) return undefined;
+	for (const layers of wire.layers ?? []) view = view.restoreOverlay(layers, { projection: true });
+	return view;
 }
 
 function toWireProviderConfig(config: ProviderConfigInput, registry: ModelRegistry): WireProviderConfig {
@@ -304,11 +319,40 @@ function proxyGenerateImage(onMain: MainGenerateImage): ProviderImage {
 	};
 }
 
-/** Worker side: a provider `webSearch` hook that runs on main; thread-bound services stay here. */
+/**
+ * Worker side: a provider `webSearch` hook that runs on main; thread-bound services stay here.
+ * The caller's settings reach main as {@link WireCallerSettings}: this thread's own instance can
+ * never cross, so main rebuilds an equivalent view instead of substituting its own.
+ */
 function proxyWebSearch(onMain: MainWebSearch): ProviderSearch {
-	return ({ authStorage: _authStorage, modelRegistry: _modelRegistry, settings: _settings, fetch, ...params }) => {
-		const wire: WireSearchParams = fetch ? { ...params, fetchOnWorker: workerFetch(fetch) } : params;
+	return ({ authStorage: _authStorage, modelRegistry: _modelRegistry, settings, fetch, ...params }) => {
+		const callerSettings = wireCallerSettings(settings);
+		const wire: WireSearchParams = {
+			...params,
+			...(callerSettings ? { callerSettings } : {}),
+			...(fetch ? { fetchOnWorker: workerFetch(fetch) } : {}),
+		};
 		return onMain(wire);
+	};
+}
+
+/** The caller's settings in the form main can rebuild: a reference to what main owns, else layers or a snapshot. */
+function wireCallerSettings(settings: Settings | undefined): WireCallerSettings | undefined {
+	if (!settings) return undefined;
+	const levels: Settings[] = [];
+	let current: Settings | undefined = settings;
+	while (current && !current.isMirror) {
+		levels.push(current);
+		current = current.overlayParent();
+	}
+	if (current) {
+		return { base: current, layers: levels.map(level => level.overlayLayers()).reverse() };
+	}
+	const root = levels[levels.length - 1] ?? settings;
+	const aboveRoot = levels.slice(0, -1);
+	return {
+		state: root.mirrorState(),
+		layers: aboveRoot.map(level => level.overlayLayers()).reverse(),
 	};
 }
 

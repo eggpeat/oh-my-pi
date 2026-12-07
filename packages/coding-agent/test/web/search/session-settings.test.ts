@@ -1,9 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { existsSync } from "node:fs";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import {
+	findScopedSettings,
+	resolveSettings,
+	resetSettingsForTest,
+	Settings,
+} from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CustomToolContext } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import { runSearchQuery, webSearchCustomTool } from "@oh-my-pi/pi-coding-agent/web/search";
 import * as provider from "@oh-my-pi/pi-coding-agent/web/search/provider";
@@ -15,6 +24,8 @@ import {
 } from "@oh-my-pi/pi-coding-agent/web/search/providers/exa";
 import { OpenAIProvider } from "@oh-my-pi/pi-coding-agent/web/search/providers/openai";
 import type { SearchResponse } from "@oh-my-pi/pi-coding-agent/web/search/types";
+import { cfgExaSearchDelayMs } from "@oh-my-pi/pi-coding-agent/web/settings";
+import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
 
 const ENV_KEYS = [
@@ -224,5 +235,121 @@ describe("webSearchCustomTool", () => {
 		const result = await webSearchCustomTool.execute("call-1", { query: "context settings" }, undefined, ctx);
 		expect(result.details?.error).toBeUndefined();
 		expect(attempted).toEqual(["web/tavily"]);
+	});
+});
+
+describe("one-shot defaults never leak between callers", () => {
+	it("gives each one-shot caller its own defaults and keeps them out of directory lookups", () => {
+		const session = Settings.isolated();
+		const first = resolveSettings(undefined);
+		const second = resolveSettings(undefined);
+		expect(second).not.toBe(first);
+		// A write through one caller's defaults stays there.
+		cfgExaSearchDelayMs.override(first, 5_000);
+		expect(cfgExaSearchDelayMs.get(first)).toBe(5_000);
+		expect(cfgExaSearchDelayMs.get(second)).toBe(cfgExaSearchDelayMs.default);
+		// …and a directory lookup still resolves to the real session, not to throwaway defaults
+		// constructed after it.
+		expect(findScopedSettings(session.getCwd(), session.getAgentDir())).toBe(session);
+	});
+});
+
+describe("credential store of a caller that brought only settings", () => {
+	let agentDir = "";
+	afterEach(async () => {
+		if (agentDir) await removeWithRetries(agentDir);
+		agentDir = "";
+	});
+
+	it("opens in the caller's own agent directory", async () => {
+		agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-search-store-"));
+		// In memory: this instance never opens agent.db itself, so only the search can create it.
+		const settings = await Settings.loadIsolated({ inMemory: true, agentDir });
+		expect(existsSync(path.join(agentDir, "agent.db"))).toBe(false);
+
+		const attempted: string[] = [];
+		vi.spyOn(provider, "getSearchProvider").mockResolvedValue(scriptedEngine(attempted, reply));
+		vi.spyOn(provider, "getGroundedSearchProvider").mockResolvedValue(scriptedEngine(attempted, reply));
+		const result = await runSearchQuery({ query: "store" }, { settings });
+		expect(result.details.error).toBeUndefined();
+		expect(existsSync(path.join(agentDir, "agent.db"))).toBe(true);
+	});
+});
+
+describe("SearXNG rate limits are per server", () => {
+	it("keeps one session's 429 from sidelining another session's healthy server", async () => {
+		const requested: string[] = [];
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			Object.assign(
+				async (input: string | Request | URL): Promise<Response> => {
+					const url = String(input instanceof Request ? input.url : input);
+					requested.push(url);
+					return url.startsWith("https://searx-a.example")
+						? new Response("rate limited", { status: 429 })
+						: Response.json({ results: [] });
+				},
+				{ preconnect: fetch.preconnect },
+			),
+		);
+		const session = (endpoint: string) =>
+			Settings.isolated({
+				modelRoles: { web: "web/searxng" },
+				"retry.fallbackChains": { web: [] },
+				"searxng.endpoint": endpoint,
+			});
+		const storage = authStorage();
+		const limited = session("https://searx-a.example");
+		const healthy = session("https://searx-b.example");
+
+		const first = await runSearchQuery({ query: "q" }, { authStorage: storage, settings: limited });
+		expect(first.details.failures?.length ?? 0).toBeGreaterThan(0);
+		expect(requested.filter(url => url.startsWith("https://searx-a.example"))).toHaveLength(1);
+
+		// The rate-limited server stays skipped for the cooldown…
+		await runSearchQuery({ query: "q" }, { authStorage: storage, settings: limited });
+		expect(requested.filter(url => url.startsWith("https://searx-a.example"))).toHaveLength(1);
+
+		// …while the other session's own server is still searched.
+		await runSearchQuery({ query: "q" }, { authStorage: storage, settings: healthy });
+		expect(requested.some(url => url.startsWith("https://searx-b.example"))).toBe(true);
+	});
+});
+
+describe("Exa pacing is per account", () => {
+	it("starts two accounts at once and spaces one account's own requests", async () => {
+		const session = Settings.isolated({ "exa.searchDelayMs": 60_000 });
+		const started: string[] = [];
+		const fetchImpl: FetchImpl = async (_input, init) => {
+			started.push((JSON.parse(String(init?.body)) as { query?: string }).query ?? "");
+			return Response.json({ requestId: "req-1", results: [] });
+		};
+		const accountA = authStorage();
+		accountA.keys.setRuntime("exa", "alpha");
+		const accountB = authStorage();
+		accountB.keys.setRuntime("exa", "beta");
+
+		const first = searchExa({ query: "a1", fetch: fetchImpl, settings: session, authStorage: accountA });
+		const second = searchExa({ query: "b1", fetch: fetchImpl, settings: session, authStorage: accountB });
+		await Bun.sleep(0);
+		expect(started).toEqual(["a1", "b1"]);
+		await Promise.all([first, second]);
+
+		// Within one account the second request still waits for the first's slot.
+		resetExaSearchThrottleForTest();
+		started.length = 0;
+		const controller = new AbortController();
+		const spaced = searchExa({ query: "a2", fetch: fetchImpl, settings: session, authStorage: accountA });
+		const queued = searchExa({
+			query: "a3",
+			fetch: fetchImpl,
+			settings: session,
+			authStorage: accountA,
+			signal: controller.signal,
+		});
+		await Bun.sleep(0);
+		expect(started).toEqual(["a2"]);
+		controller.abort(new Error("test done"));
+		await expect(queued).rejects.toThrow();
+		await spaced;
 	});
 });

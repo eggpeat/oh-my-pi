@@ -34,8 +34,39 @@ const EXA_MCP_URL = "https://mcp.exa.ai/mcp";
 const EXA_MCP_SOURCE = "oh-my-pi";
 const MAX_EXA_SNIPPET_CHARS = 500;
 
-let nextExaSearchRequestAt = 0;
-let exaSearchThrottle = Promise.resolve();
+/**
+ * Request pacing of one Exa account: when its next request may start, and the chain that spaces
+ * its requests. Independent accounts pace independently, so a session that configured a long
+ * delay never makes another account wait behind it.
+ */
+interface ExaPace {
+	nextRequestAt: number;
+	queue: Promise<void>;
+	/** Requests currently chained on `queue`; an entry with none and a past slot is prunable. */
+	pending: number;
+}
+
+/** Pacing state per account: its credential's fingerprint, or one bucket for the keyless public MCP. */
+const exaPace = new Map<string, ExaPace>();
+const MAX_EXA_PACE_ENTRIES = 256;
+
+function paceKeyOf(apiKey: string | undefined): string {
+	return apiKey ? `key:${Bun.hash(apiKey)}` : "public-mcp";
+}
+
+function paceFor(key: string): ExaPace {
+	const existing = exaPace.get(key);
+	if (existing) return existing;
+	if (exaPace.size >= MAX_EXA_PACE_ENTRIES) {
+		const now = Date.now();
+		for (const [candidate, pace] of exaPace) {
+			if (pace.pending === 0 && pace.nextRequestAt <= now) exaPace.delete(candidate);
+		}
+	}
+	const pace: ExaPace = { nextRequestAt: 0, queue: Promise.resolve(), pending: 0 };
+	exaPace.set(key, pace);
+	return pace;
+}
 
 function configuredExaSearchDelayMs(provided?: Settings): number {
 	const delayMs = cfgExaSearchDelayMs.get(resolveSettings(provided));
@@ -87,28 +118,41 @@ function waitUntilDoneOrAborted<T>(promise: Promise<T>, signal: AbortSignal | un
 	});
 }
 
-async function waitForExaSearchSlot(signal: AbortSignal | undefined, provided?: Settings): Promise<void> {
+/**
+ * Wait for this account's next request slot. Requests of one account stay `exa.searchDelayMs`
+ * apart; accounts never wait on each other.
+ */
+async function waitForExaSearchSlot(
+	apiKey: string | undefined,
+	signal: AbortSignal | undefined,
+	provided?: Settings,
+): Promise<void> {
 	const delayMs = configuredExaSearchDelayMs(provided);
 	if (delayMs <= 0) return;
 
-	const prior = exaSearchThrottle.catch(() => {});
+	const pace = paceFor(paceKeyOf(apiKey));
+	pace.pending++;
+	const prior = pace.queue.catch(() => {});
 	const queued = prior.then(async () => {
-		signal?.throwIfAborted();
-		const waitMs = Math.max(0, nextExaSearchRequestAt - Date.now());
-		if (waitMs > 0) {
-			await abortableSleep(waitMs, signal);
+		try {
+			signal?.throwIfAborted();
+			const waitMs = Math.max(0, pace.nextRequestAt - Date.now());
+			if (waitMs > 0) {
+				await abortableSleep(waitMs, signal);
+			}
+			signal?.throwIfAborted();
+			pace.nextRequestAt = Date.now() + delayMs;
+		} finally {
+			pace.pending--;
 		}
-		signal?.throwIfAborted();
-		nextExaSearchRequestAt = Date.now() + delayMs;
 	});
-	exaSearchThrottle = queued.catch(() => {});
+	pace.queue = queued.catch(() => {});
 	await waitUntilDoneOrAborted(queued, signal);
 }
 
 /** Reset Exa request pacing state for isolated provider tests. */
 export function resetExaSearchThrottleForTest(): void {
-	nextExaSearchRequestAt = 0;
-	exaSearchThrottle = Promise.resolve();
+	exaPace.clear();
 }
 
 type ExaSearchType = "neural" | "fast" | "auto" | "deep";
@@ -281,7 +325,7 @@ async function callExaSearch(apiKey: string, params: ExaSearchParams): Promise<E
 	const body = buildExaRequestBody(params);
 
 	const fetchImpl = params.fetch ?? fetch;
-	await waitForExaSearchSlot(params.signal, params.settings);
+	await waitForExaSearchSlot(apiKey, params.signal, params.settings);
 	const response = await fetchImpl(EXA_API_URL, {
 		method: "POST",
 		headers: {
@@ -325,7 +369,7 @@ async function callExaMcpSearch(params: ExaSearchParams): Promise<ExaSearchRespo
 	if (apiKey) query.set("exaApiKey", apiKey);
 	query.set("tools", "web_search_exa");
 	const fetchImpl = params.fetch ?? fetch;
-	await waitForExaSearchSlot(params.signal, params.settings);
+	await waitForExaSearchSlot(apiKey, params.signal, params.settings);
 	const requestId = Math.random().toString(36).slice(2);
 	const signal = withHardTimeout(params.signal, params.timeoutMs);
 	const response = await fetchImpl(`${EXA_MCP_URL}?${query.toString()}`, {
