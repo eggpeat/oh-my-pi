@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The status line's clock now follows the segments actually shown (including Full and Nerd), starts at startup, on session switches and on mode changes, reads the current time as soon as it restarts, and keeps the full response in the time shown when a run ends off screen instead of stopping at when that response started ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+
 ## [19.4.8] - 2026-12-07
 
 ### Added
