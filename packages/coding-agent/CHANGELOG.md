@@ -6,6 +6,7 @@
 
 - Fixed `web_search` and `runSearchQuery()` throwing `Settings not initialized` for SDK hosts that never initialize global settings, and ignoring the session's own `searxng.*`, `exa.*`, provider toggle, timeout and web-role settings in favor of the process global ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 - Fixed a project or session that changes only the SearXNG server address being sent the login saved for the previous server; a login now stays with the server it was configured for ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- Fixed a login from a --config file or a session setting being sent to a search server that only the project named ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 - Fixed one session's rate-limited SearXNG server sidelining another session's own server for five minutes, and one Exa account's request pacing making another account wait ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 - Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build
 

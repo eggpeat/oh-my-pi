@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -18,13 +18,28 @@ const ENV_VALUE = "gamma";
 const USER_NAME = "alice";
 const USER_WORD = "delta";
 const PROJECT_WORD = "epsilon";
+const SESSION_VALUE = "zeta";
+const CONFIG_VALUE = "eta";
 
 let agentDir: string | undefined;
 let projectDir: string | undefined;
+const savedEnv = new Map<string, string | undefined>();
+
+beforeEach(() => {
+	// A developer's own SearXNG variables must not steer these cases, and the run must put them back.
+	for (const key of ENV_KEYS) {
+		savedEnv.set(key, process.env[key]);
+		delete process.env[key];
+	}
+});
 
 afterEach(async () => {
 	resetSettingsForTest();
-	for (const key of ENV_KEYS) delete process.env[key];
+	for (const [key, value] of savedEnv) {
+		if (value === undefined) delete process.env[key];
+		else process.env[key] = value;
+	}
+	savedEnv.clear();
 	AgentStorage.close();
 	if (agentDir) await removeWithRetries(agentDir);
 	if (projectDir) await removeWithRetries(projectDir);
@@ -50,6 +65,23 @@ async function layered(operator: string[], project: Record<string, unknown> = {}
 	return await Settings.loadIsolated({
 		agentDir,
 		cwd: projectDir,
+		overrides: { disabledProviders: [] },
+	});
+}
+
+/** A settings instance whose SearXNG source is a `--config` overlay file, plus an optional project file. */
+async function withConfigFile(lines: string[], project: Record<string, unknown> = {}): Promise<Settings> {
+	agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "searxng-operator-"));
+	projectDir = await fs.mkdtemp(path.join(os.tmpdir(), "searxng-project-"));
+	if (Object.keys(project).length > 0) {
+		await Bun.write(path.join(getProjectAgentDir(projectDir), "settings.json"), JSON.stringify({ searxng: project }));
+	}
+	const configFile = path.join(agentDir, "overlay.yml");
+	await Bun.write(configFile, ["searxng:", ...lines.map(line => `  ${line}`), ""].join("\n"));
+	return await Settings.loadIsolated({
+		agentDir,
+		cwd: projectDir,
+		configFiles: [configFile],
 		overrides: { disabledProviders: [] },
 	});
 }
@@ -139,6 +171,57 @@ describe("SearXNG login stays with the server it was configured for", () => {
 			token: PROJECT_VALUE,
 		});
 		expect(credentialOf((await search(forProjectServer)).headers.get("Authorization"))).toBe(PROJECT_VALUE);
+	});
+
+	it("withholds a session credential from a server only the project named", async () => {
+		const settings = (await layered([], { endpoint: "https://searx-project.example.org" })).overlay({
+			"searxng.token": SESSION_VALUE,
+		});
+		const request = await search(settings);
+		expect(request.url.origin).toBe("https://searx-project.example.org");
+		expect(request.headers.get("Authorization")).toBeNull();
+	});
+
+	it("withholds a --config file's credential from a server only the project named", async () => {
+		const settings = await withConfigFile([`token: ${CONFIG_VALUE}`], {
+			endpoint: "https://searx-project.example.org",
+		});
+		const request = await search(settings);
+		expect(request.url.origin).toBe("https://searx-project.example.org");
+		expect(request.headers.get("Authorization")).toBeNull();
+	});
+
+	it("sends a session credential to the server that same session named", async () => {
+		const settings = (await layered([])).overlay({
+			"searxng.endpoint": "https://searx-session.example.org",
+			"searxng.token": SESSION_VALUE,
+		});
+		const request = await search(settings);
+		expect(request.url.origin).toBe("https://searx-session.example.org");
+		expect(credentialOf(request.headers.get("Authorization"))).toBe(SESSION_VALUE);
+	});
+
+	it("sends a --config file's credential to the server that same file named", async () => {
+		const request = await search(
+			await withConfigFile(["endpoint: https://searx-config.example.org", `token: ${CONFIG_VALUE}`]),
+		);
+		expect(request.url.origin).toBe("https://searx-config.example.org");
+		expect(credentialOf(request.headers.get("Authorization"))).toBe(CONFIG_VALUE);
+	});
+
+	it("keeps a session credential when the project names the address already set outside it", async () => {
+		const settings = (
+			await layered(["endpoint: https://searx-shared.example.org"], { endpoint: "https://searx-shared.example.org" })
+		).overlay({ "searxng.token": SESSION_VALUE });
+		expect(credentialOf((await search(settings)).headers.get("Authorization"))).toBe(SESSION_VALUE);
+	});
+
+	it("keeps a session credential when the environment already names the project's server", async () => {
+		process.env.SEARXNG_ENDPOINT = "https://searx-shared.example.org";
+		const settings = (await layered([], { endpoint: "https://searx-shared.example.org" })).overlay({
+			"searxng.token": SESSION_VALUE,
+		});
+		expect(credentialOf((await search(settings)).headers.get("Authorization"))).toBe(SESSION_VALUE);
 	});
 
 	it("keeps the user's credential when a project re-points to the same address", async () => {

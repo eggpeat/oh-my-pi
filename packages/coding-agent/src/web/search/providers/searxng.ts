@@ -148,14 +148,26 @@ function trustedEndpoint(scope: ScopeBreadth, resolved: Settings): string | unde
 }
 
 /**
+ * `searxng.endpoint` as the layers outside the project resolve it: the environment, the user's
+ * config, a `--config` file and a session override. A project file cannot name this address.
+ */
+function endpointOutsideProject(resolved: Settings): string | undefined {
+	return findSetting(cfgSearxngEndpoint, resolved.grantAuthority()) ?? undefined;
+}
+
+/**
  * Whether a login configured by `handle`'s layer may be sent to `endpoint`. A narrower scope that
- * re-points `searxng.endpoint` — a project config, a `--config` file, a session override — must not
- * receive a login its own scope never named, so a broader login travels only while the address its
- * scope configured is the one in effect.
+ * re-points `searxng.endpoint` must not receive a login its own scope never named, so a broader
+ * login travels only while the address its scope configured is the one in effect. A login from a
+ * `--config` file or a session override is not trusted for a server only the project named: the
+ * project file is writable by the agent, so that login is checked against the address already set
+ * outside the project layer.
  */
 function loginTrustsEndpoint(handle: Setting<string | undefined>, resolved: Settings, endpoint: string): boolean {
 	const scope = scopeBreadth(handle.provenance(resolved));
-	if (SCOPE_BREADTH[scope] <= SCOPE_BREADTH[scopeBreadth(cfgSearxngEndpoint.provenance(resolved))]) return true;
+	const endpointScope = scopeBreadth(cfgSearxngEndpoint.provenance(resolved));
+	if (scope === "caller" && endpointScope === "project") return endpointOutsideProject(resolved) === endpoint;
+	if (SCOPE_BREADTH[scope] <= SCOPE_BREADTH[endpointScope]) return true;
 	return trustedEndpoint(scope, resolved) === endpoint;
 }
 

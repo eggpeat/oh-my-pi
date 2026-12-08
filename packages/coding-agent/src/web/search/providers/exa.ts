@@ -513,6 +513,9 @@ export class ExaProvider extends SearchProvider {
 	}
 
 	search(params: SearchParams): Promise<SearchResponse> {
+		// Named `settings` so a merge with the search-mode line (`cfgExaSearchMode.get(settings)`)
+		// still reads the caller's settings, not an unbound global.
+		const settings = resolveSettings(params.settings);
 		const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
 		return searchExa({
 			...directiveParams(parsed),
@@ -522,7 +525,7 @@ export class ExaProvider extends SearchProvider {
 			authStorage: params.authStorage,
 			sessionId: params.sessionId,
 			fetch: params.fetch,
-			settings: params.settings,
+			settings,
 		});
 	}
 }
