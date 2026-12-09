@@ -38,16 +38,16 @@ import type { DialogVim } from "../ui/composer/vim-editor";
 import type { MCPManager } from "../mcp";
 import type { PlanApprovalDetails } from "../plan-mode/approved-plan";
 import type { AgentSession } from "../session/agent-session";
+import type { RequestTrace } from "../session/request-trace";
 import type { AgentViewSession } from "../session/agent-session-handle";
 import type { DroppedPrompt, PromptFollowUp } from "../session/agent-session-types";
-import type { CompactMode } from "../session/compact-modes";
+import type { CompactMode, ShakeMode } from "../session/compaction";
 import type { ToolActivityMode } from "./settings";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
 import type { HistoryStorage } from "../session/history-storage";
 import type { SessionContext } from "../session/session-context";
 import type { SessionContinuation } from "../session/session-listing";
 import type { SessionManager } from "../session/session-manager";
-import type { ShakeMode } from "../session/shake-types";
 import type { CacheInvalidation } from "../session/transcript/cache-invalidation-marker";
 import type { BashExecutionMessage, PythonExecutionMessage } from "../session/transcript/messages";
 import type { ServedModelMismatch, ServedModelTracker } from "../session/transcript/served-model-marker";
@@ -86,7 +86,7 @@ import type { ReadGroup } from "../ui/transcript/read-group";
 import type { ToolCall, ToolCallResult } from "../ui/transcript/tool-block";
 import type { EventBus } from "../utils/event-bus";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
-import type { BlockedKind } from "../utils/run-status";
+import type { DialogKind } from "../utils/run-status";
 import type { TokenRateReading } from "../utils/token-rate";
 import type { TranscriptReplica } from "./interactive/transcript-replica";
 import type { EventController } from "./controllers/event-controller";
@@ -279,6 +279,8 @@ export interface AssistantView {
 	readonly errorPinned: Signal<boolean>;
 	/** Show the whole turn-ending error. */
 	readonly errorExpanded: Signal<boolean>;
+	/** The provider request the reply streams from, while the connection line follows it. */
+	readonly request: Signal<RequestTrace | undefined>;
 }
 
 /** A shown `!`/`$` run's presentation. */
@@ -375,7 +377,7 @@ export interface InteractiveModeInitOptions {
 }
 
 export type InteractiveSelectorDialogOptions = ExtensionUIDialogOptions &
-	Pick<HookSelectorProps, "disabledIndices" | "inline">;
+	Pick<HookSelectorProps, "disabledIndices" | "inline" | "searchable">;
 
 /** How {@link InteractiveModeContext.handleResumeSession} picks the file it opens. */
 export interface ResumeSessionOptions {
@@ -413,6 +415,11 @@ export interface RenderInitialMessagesOptions {
 	preserveExistingChat?: boolean;
 	clearTerminalHistory?: boolean;
 	/**
+	 * The transcript is another chat (another agent's): Tern starts the view at its end instead of
+	 * holding the old reading position.
+	 */
+	renew?: boolean;
+	/**
 	 * Called synchronously, once, with the session context the committed transcript was built from.
 	 * Not called when a newer replay supersedes this one.
 	 */
@@ -448,6 +455,8 @@ export interface AgentHubOpenOptions {
 	initialSection?: "agents" | "activity";
 	/** The agents-hub key: on a native host showing tray cards, focus moves into the tray instead. */
 	trayFirst?: boolean;
+	/** Open this agent's transcript viewer over the hub (an agent with no local session to focus). */
+	transcript?: string;
 }
 
 export interface InteractiveModeContext {
@@ -614,8 +623,9 @@ export interface InteractiveModeContext {
 	 */
 	refreshTranscriptPresentation(ids?: ReadonlySet<string>): void;
 	/** Clear working rows, transient HUD/pending slots, streaming state, and pending tools. `viewOnly`
-	 *  (focus switch, main session unchanged) keeps the main session's compaction queues. */
-	clearTransientSessionUi(options?: { viewOnly?: boolean }): void;
+	 *  (focus switch, main session unchanged) keeps the main session's compaction queues;
+	 *  `sessionReplaced` (the main session is a different one now) also drops the old run's status and progress. */
+	clearTransientSessionUi(options?: { viewOnly?: boolean; sessionReplaced?: boolean }): void;
 	settings: Settings;
 	keybindings: KeybindingsManager;
 	agent: AgentSession["agent"];
@@ -1089,6 +1099,8 @@ export interface InteractiveModeContext {
 	showProviderSetup(): Promise<void>;
 	showHookConfirm(title: string, message: string, dialogOptions?: InteractiveSelectorDialogOptions): Promise<boolean>;
 	showDebugSelector(): Promise<void>;
+	/** Run debug tool `id` directly (`/debug <tool>`); warns when no tool has that id. */
+	runDebugTool(id: string): Promise<void>;
 	showAgentHub(options?: AgentHubOpenOptions): void;
 	resetObserverRegistry(): void;
 
@@ -1223,13 +1235,14 @@ export interface InteractiveModeContext {
 		title: string,
 		options: ExtensionUISelectItem[],
 		dialogOptions?: InteractiveSelectorDialogOptions,
-		extra?: { kind?: BlockedKind },
+		extra?: { kind?: DialogKind },
 	): Promise<string | undefined>;
 	hideHookSelector(): void;
 	showHookInput(
 		title: string,
 		placeholder?: string,
 		dialogOptions?: ExtensionUIDialogOptions,
+		extra?: { kind?: DialogKind },
 	): Promise<string | undefined>;
 	invalidateSecretsAutocomplete(): void;
 	hideHookInput(): void;
@@ -1237,7 +1250,7 @@ export interface InteractiveModeContext {
 		title: string,
 		prefill?: string,
 		dialogOptions?: ExtensionUIDialogOptions,
-		editorOptions?: { promptStyle?: boolean },
+		extra?: { promptStyle?: boolean; kind?: DialogKind },
 	): Promise<string | undefined>;
 	hideHookEditor(): void;
 	showHookNotify(message: string, type?: "info" | "warning" | "error"): void;

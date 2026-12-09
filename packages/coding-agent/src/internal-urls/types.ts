@@ -23,6 +23,7 @@ import type { LocalProtocolOptions } from "./local-protocol";
 import type { MCPElicitHandler } from "../mcp/types";
 import type { SessionEntry } from "../session/session-entries";
 import type { ToolSession } from "../tools";
+import type { ParsedSelector } from "../tools/read-selector";
 import type { CoordinationDetails } from "../tools/details/wait";
 import type { ProcReadDetails, ProcWriteDetails } from "../tools/details/proc-render";
 import type { CfgReadDetails, CfgWriteDetails } from "../tools/details/cfg-render";
@@ -183,6 +184,8 @@ export interface SchemeHost {
 	subagent: boolean;
 	/** `agent://` writes (messages) reach other agents; false hides the messaging guidance. Default: true. */
 	agentMessaging?: boolean;
+	/** The session may read MCP resources; false (an agent with `mcp: none`) hides `mcp://`. Default: true. */
+	mcpUriAccess?: boolean;
 }
 
 /**
@@ -214,6 +217,8 @@ export interface InternalResource<Content extends string | Buffer = string> {
 	sourcePath?: string;
 	/** First source-file line of an excerpt; selectors remain relative to `content`. */
 	sourceStartLine?: number;
+	/** A handler applied the requested selector to a live, absolute line address space. */
+	linePage?: { totalLines: number };
 	/** Additional notes about resolution */
 	notes?: string[];
 	/** Structured snapshots used only for transcript rendering. */
@@ -296,6 +301,8 @@ export interface InternalUrl extends URL {
  * happens to be registered first in the global `AgentRegistry`.
  */
 export interface ResolveContext {
+	/** A line-indexed device can page at the source instead of materializing its entire contents. */
+	linePage?: { selector: ParsedSelector; maxLines: number; numbered: boolean };
 	/** Working directory of the calling session. */
 	cwd?: string;
 	/**
