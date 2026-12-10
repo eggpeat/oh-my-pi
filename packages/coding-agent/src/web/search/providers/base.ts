@@ -1,4 +1,5 @@
 import type { Api, AuthStorage, FetchImpl, Model } from "@oh-my-pi/pi-ai";
+import type { Settings } from "../../../config/settings";
 import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import type { ModelRegistry } from "../../../config/model-registry";
 import type { StructuredQuery } from "../query";
@@ -95,7 +96,11 @@ export abstract class SearchProvider {
 	 * Explicit selection uses {@link isExplicitlyAvailable} instead. The model
 	 * is supplied for providers whose authentication depends on its transport.
 	 */
-	abstract isAvailable(authStorage: AuthStorage, model?: Model<Api>): Promise<boolean> | boolean;
+	abstract isAvailable(
+		authStorage: AuthStorage,
+		model?: Model<Api>,
+		activeSettings?: Settings,
+	): Promise<boolean> | boolean;
 
 	/**
 	 * Returns `true` when this provider should run when the user explicitly
@@ -104,10 +109,15 @@ export abstract class SearchProvider {
 	 * chain (e.g. Perplexity's anonymous ask endpoint) override this so explicit
 	 * selection still routes through it rather than failing.
 	 *
-	 * Defaults to mirroring {@link isAvailable}.
+	 * Defaults to mirroring {@link isAvailable}. `activeSettings` is the session
+	 * switch, so a session opt-out is not replaced by the process-wide one.
 	 */
-	isExplicitlyAvailable(authStorage: AuthStorage, model?: Model<Api>): Promise<boolean> | boolean {
-		return this.isAvailable(authStorage, model);
+	isExplicitlyAvailable(
+		authStorage: AuthStorage,
+		model?: Model<Api>,
+		activeSettings?: Settings,
+	): Promise<boolean> | boolean {
+		return this.isAvailable(authStorage, model, activeSettings);
 	}
 
 	/**

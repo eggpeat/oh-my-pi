@@ -69,7 +69,13 @@ test("keeps Exa servers and their credentials in MCP when keyless web services a
 
 	expect(result.configs).toEqual(configs);
 	expect(result.sources).toEqual(sources);
-	expect(result.exaApiKeys).toEqual([]);
+	const saved = "env" in configs.exa ? configs.exa.env?.EXA_API_KEY : undefined;
+	if (saved === undefined) throw new Error("fixture lost its saved value");
+	expect(result.exaApiKeys).toEqual([saved]);
+
+	const disabled = filterExaMCPServers(configs, sources, Settings.isolated({ "exa.enabled": false }));
+	expect(disabled.configs).toEqual(configs);
+	expect(disabled.exaApiKeys).toEqual([]);
 });
 
 test("filters a keyless exa server when native keyless search is enabled", () => {

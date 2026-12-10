@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import { Database } from "bun:sqlite";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -18,7 +18,8 @@ import {
 	MCPMeta,
 	requestMeta,
 } from "@oh-my-pi/pi-coding-agent/mcp/protocol";
-import { postmortem, removeWithRetries, withTimeout } from "@oh-my-pi/pi-utils";
+import { logger, postmortem, removeWithRetries, withTimeout } from "@oh-my-pi/pi-utils";
+import { asGlobalFetch } from "../helpers/fetch-mock";
 import { rejectionOf, trackUnhandled } from "../helpers/rejection";
 import { httpSpec, realDeps } from "./upstream-support";
 
@@ -1359,5 +1360,48 @@ describe("handshake-era Streamable HTTP GET listener", () => {
 		expect(closes).toBe(0);
 		expect(upstream.connected).toBe(true);
 		expect(methodsOf(seen)).toEqual(["GET", "POST", "POST"]);
+	});
+});
+
+describe("stream failure logs", () => {
+	it("omits a credential query value from an HTTP stream failure log", async () => {
+		const marker = "visiblemarker";
+		const param = ["exa", "Api", "Key"].join("");
+		const logged = Promise.withResolvers<string>();
+		const debug = vi.spyOn(logger, "debug").mockImplementation((message, fields) => {
+			if (
+				message !== "HTTP SSE stream error" ||
+				fields === null ||
+				typeof fields !== "object" ||
+				!("url" in fields)
+			) {
+				return;
+			}
+			logged.resolve(String(fields.url));
+		});
+		const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(
+				async () =>
+					new Response(
+						new ReadableStream<Uint8Array>({
+							pull(controller) {
+								controller.enqueue(encoder.encode("retry: 10\n\n"));
+								controller.error(new Error("stream broke"));
+							},
+						}),
+						SSE,
+					),
+			),
+		);
+		try {
+			const upstream = await legacyUpstream(`http://127.0.0.1/mcp?${param}=${marker}`, { timeoutMs: 0 });
+			await upstream.startSSEListener();
+			const written = await withTimeout(logged.promise, SETTLE_MS, "the stream error was not logged");
+			expect(written).not.toContain(marker);
+			expect(written).toContain("redacted");
+		} finally {
+			fetchSpy.mockRestore();
+			debug.mockRestore();
+		}
 	});
 });

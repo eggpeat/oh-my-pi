@@ -6,9 +6,17 @@
  * Requests per-result summaries via `contents.summary` and synthesizes
  * them into a combined `answer` string on the SearchResponse.
  */
-import { type ApiKey, type AuthStorage, type FetchImpl, getEnvApiKey, withAuth } from "@oh-my-pi/pi-ai";
+import {
+	type Api,
+	type ApiKey,
+	type AuthStorage,
+	type FetchImpl,
+	getEnvApiKey,
+	type Model,
+	withAuth,
+} from "@oh-my-pi/pi-ai";
 import { $env, asRecord } from "@oh-my-pi/pi-utils";
-import { settings } from "../../../config/settings";
+import { settings, type Settings } from "../../../config/settings";
 import { normalizeMcpToolPayload } from "../../../exa/mcp-client";
 import { readMcpJsonRpcResponse } from "../../../mcp/json-rpc";
 import type { SearchResponse, SearchSource } from "../types";
@@ -455,9 +463,9 @@ export class ExaProvider extends SearchProvider {
 	 * Available unless disabled in settings: without a credential, search runs
 	 * through Exa's unauthenticated public MCP.
 	 */
-	isAvailable(_authStorage: AuthStorage): boolean {
+	isAvailable(_authStorage: AuthStorage, _model?: Model<Api>, activeSettings?: Settings): boolean {
 		try {
-			if (cfgExaEnabled.get(settings) === false) {
+			if (cfgExaEnabled.get(activeSettings ?? settings) === false) {
 				return false;
 			}
 		} catch {

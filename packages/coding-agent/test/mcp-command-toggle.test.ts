@@ -2,12 +2,13 @@ import { describe, expect, test, vi } from "bun:test";
 import * as path from "node:path";
 import type { MCPServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import type { MCPDroppedServer } from "@oh-my-pi/pi-coding-agent/mcp/transforms";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { MCPCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/mcp-command-controller";
 import { getMCPConfigPath } from "@oh-my-pi/pi-utils";
 import { readMcpConfig, useMcpTestEnv, userConfigPath, writeMcpConfig } from "./helpers/halve-mcp-command";
 import { createInteractiveModeContext, createMcpManagerStub } from "./helpers/interactive-mode-context";
 
-function createController(builtinDrops = new Map<string, MCPDroppedServer>()) {
+function createController(builtinDrops = new Map<string, MCPDroppedServer>(), settings?: Settings) {
 	const refreshMCPTools = vi.fn(async () => {});
 	const connectServers = vi.fn(async (_configs: Record<string, MCPServerConfig>) => ({
 		errors: new Map<string, string>(),
@@ -16,7 +17,7 @@ function createController(builtinDrops = new Map<string, MCPDroppedServer>()) {
 		exaApiKeys: [],
 	}));
 	const mcpManager = createMcpManagerStub({ connectServers, getBuiltinDrops: () => builtinDrops });
-	const ctx = createInteractiveModeContext({ session: { refreshMCPTools }, mcpManager });
+	const ctx = createInteractiveModeContext({ session: { refreshMCPTools }, mcpManager, settings });
 	return { controller: new MCPCommandController(ctx), mcpManager, refreshMCPTools, connectServers };
 }
 
@@ -96,5 +97,27 @@ describe("/mcp enable and disable", () => {
 
 		expect((await readMcpConfig(userConfigPath(env.projectDir))).enabledServers).toBeUndefined();
 		expect(mcpManager.disconnectServer).toHaveBeenCalledWith("windbg");
+	});
+
+	test("enable with project config off connects the user server, not a same-named project server", async () => {
+		await writeProject({ notes: { type: "stdio", command: "project-notes" } });
+		await writeMcpConfig(userConfigPath(env.projectDir), {
+			mcpServers: { notes: { type: "stdio", command: "user-notes", enabled: false } },
+		});
+		const { controller, connectServers } = createController(
+			new Map(),
+			Settings.isolated({ "mcp.enableProjectConfig": false }),
+		);
+
+		await controller.handle("/mcp enable notes");
+
+		expect(connectServers).toHaveBeenCalledTimes(1);
+		expect(connectServers.mock.calls[0]![0]).toEqual({
+			notes: { type: "stdio", command: "user-notes", enabled: true },
+		});
+		expect((await readMcpConfig(getMCPConfigPath("project", env.projectDir))).mcpServers?.notes).toEqual({
+			type: "stdio",
+			command: "project-notes",
+		});
 	});
 });

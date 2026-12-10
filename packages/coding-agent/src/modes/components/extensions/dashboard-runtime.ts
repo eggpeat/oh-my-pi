@@ -56,6 +56,7 @@ export function createExtensionDashboardRuntime(options: {
 					filterExa: true,
 					settings,
 					filterBrowser: browserMcpFilterEnabled?.() ?? false,
+					extensionRoots: extensionRoots?.(),
 					allowedServers: cfgMcpAllowedServers.get(settings),
 				},
 				onStatus: event => eventBus?.emit(MCP_CONNECTION_STATUS_EVENT_CHANNEL, event),

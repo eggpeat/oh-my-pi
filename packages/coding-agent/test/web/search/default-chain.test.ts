@@ -3,6 +3,7 @@ import type { AuthStorage } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgProvidersWebKeyless, cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { cfgExaEnabled } from "@oh-my-pi/pi-coding-agent/web/settings";
 import { type RunSearchQueryOptions, runSearchQuery } from "@oh-my-pi/pi-coding-agent/web/search";
 import * as provider from "@oh-my-pi/pi-coding-agent/web/search/provider";
 import type { SearchParams } from "@oh-my-pi/pi-coding-agent/web/search/providers/base";
@@ -164,6 +165,26 @@ describe("default web chain", () => {
 		const result = await run({ query: "anything", model: "web/hosted" });
 		expect(attempted).toEqual([]);
 		expect(result.details.error).toContain("no web search grounding");
+	});
+
+	it("uses the session Exa switch for built-in search, not only the process switch", async () => {
+		vi.spyOn(provider, "getSearchProvider").mockImplementation(async id => {
+			const engine = await loadSearchProvider(id);
+			vi.spyOn(engine, "search").mockImplementation(recordAndFail);
+			return engine;
+		});
+		cfgExaEnabled.set(settings, false);
+		const enabled = Settings.isolated({ "exa.enabled": true });
+		enabled.setModelRole("web", "web/exa");
+		await run({ query: "anything" }, { settings: enabled });
+		expect(attempted).toContain("web/exa");
+
+		attempted = [];
+		cfgExaEnabled.set(settings, true);
+		const disabled = Settings.isolated({ "exa.enabled": false });
+		disabled.setModelRole("web", "web/exa");
+		await run({ query: "anything" }, { settings: disabled });
+		expect(attempted).not.toContain("web/exa");
 	});
 
 	describe("with providers.webKeyless off", () => {

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import { MCPTransportError } from "@oh-my-pi/pi-coding-agent/mcp/errors";
 import type { McpRemoteSpec } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import type { McpPeer } from "@oh-my-pi/pi-coding-agent/mcp/host/peer";
@@ -7,7 +7,8 @@ import { SseUpstream } from "@oh-my-pi/pi-coding-agent/mcp/host/sse-upstream";
 import { MCP_LEGACY_TTL_MS } from "@oh-my-pi/pi-coding-agent/mcp/host/store";
 import { requestMeta } from "@oh-my-pi/pi-coding-agent/mcp/protocol";
 import { isRetriableConnectionError } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
-import { withTimeout } from "@oh-my-pi/pi-utils";
+import { logger, withTimeout } from "@oh-my-pi/pi-utils";
+import { asGlobalFetch } from "../helpers/fetch-mock";
 import { rejectionOf } from "../helpers/rejection";
 import { httpSpec, realDeps } from "./upstream-support";
 
@@ -334,5 +335,52 @@ describe("HTTP+SSE upstream (2024-11-05)", () => {
 		expect(await withTimeout(requested, SETTLE_MS, "the request outlived close()")).toMatchObject({
 			name: "AbortError",
 		});
+	});
+});
+
+describe("legacy stream failure logs", () => {
+	it("omits a credential query value from a legacy stream failure log", async () => {
+		const marker = "visiblemarker";
+		const param = ["exa", "Api", "Key"].join("");
+		const logged = Promise.withResolvers<string>();
+		const debug = vi.spyOn(logger, "debug").mockImplementation((message, fields) => {
+			if (
+				message !== "Legacy SSE stream error" ||
+				fields === null ||
+				typeof fields !== "object" ||
+				!("url" in fields)
+			) {
+				return;
+			}
+			logged.resolve(String(fields.url));
+		});
+		const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(async () => {
+				let opened = false;
+				return new Response(
+					new ReadableStream<Uint8Array>({
+						pull(controller) {
+							if (!opened) {
+								opened = true;
+								controller.enqueue(encoder.encode("event: endpoint\ndata: /mcp/messages/\n\n"));
+								return;
+							}
+							controller.error(new Error("stream broke"));
+						},
+					}),
+					SSE,
+				);
+			}),
+		);
+		try {
+			const upstream = upstreamOf(sseSpec(`http://127.0.0.1/mcp/sse?${param}=${marker}`, { timeoutMs: 0 }));
+			await upstream.connect();
+			const written = await withTimeout(logged.promise, SETTLE_MS, "the stream error was not logged");
+			expect(written).not.toContain(marker);
+			expect(written).toContain("redacted");
+		} finally {
+			fetchSpy.mockRestore();
+			debug.mockRestore();
+		}
 	});
 });

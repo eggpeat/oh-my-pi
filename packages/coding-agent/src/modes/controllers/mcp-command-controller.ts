@@ -1073,6 +1073,7 @@ export class MCPCommandController {
 		if (!manager) return;
 		const { configs, sources } = await loadAllMCPConfigs(getProjectDir(), {
 			extensionRoots: this.#ctx.session.effectiveExtensionRoots,
+			enableProjectConfig: cfgMcpEnableProjectConfig.get(this.#ctx.settings),
 			settings: this.#ctx.settings,
 			allowedServers: cfgMcpAllowedServers.get(this.#ctx.settings),
 		});

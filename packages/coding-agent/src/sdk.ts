@@ -1364,10 +1364,18 @@ export async function discoverCustomTSCommands(cwd?: string, agentDir?: string):
 /**
  * Discover MCP servers from .mcp.json files.
  * Returns the manager and loaded tools.
+ *
+ * Uses the caller's settings when a session already has them. Otherwise loads the effective
+ * settings for the requested directory, so a project that turns native Exa off keeps its server.
  */
-export async function discoverMCPServers(cwd?: string): Promise<MCPToolsLoadResult> {
+export async function discoverMCPServers(cwd?: string, options?: { settings?: Settings }): Promise<MCPToolsLoadResult> {
 	const resolvedCwd = cwd ?? getProjectDir();
-	return discoverAndLoadMCPTools(resolvedCwd);
+	const effectiveSettings = options?.settings ?? (await Settings.loadReadOnly({ cwd: resolvedCwd }));
+	return discoverAndLoadMCPTools(resolvedCwd, {
+		settings: effectiveSettings,
+		enableProjectConfig: cfgMcpEnableProjectConfig.get(effectiveSettings),
+		filterExa: true,
+	});
 }
 
 // API Key Helpers

@@ -29,6 +29,7 @@ import type { JsonRpcError, JsonRpcMessage, MCPRequestOptions, MCPTransport } fr
 import type { McpRemoteSpec } from "./contract";
 import { type MCPFetchInit, mcpFetch, withoutHeader } from "./header-policy";
 import { answerServerRequest, jsonRpcErrorOf } from "./stdio-upstream";
+import { redactUrlForLog } from "../../utils/redact-url";
 
 /** Which Streamable HTTP binding an {@link HttpUpstream} speaks. */
 export type HttpUpstreamMode = "modern" | "legacy";
@@ -222,7 +223,7 @@ export class HttpUpstream implements MCPTransport {
 		const handled = drain.catch(error => {
 			if (error instanceof Error && error.name === "AbortError") return;
 			logger.debug("MCP HTTP background drain failed", {
-				url: this.#spec.url,
+				url: redactUrlForLog(this.#spec.url),
 				error: error instanceof Error ? error.message : String(error),
 			});
 		});
@@ -331,7 +332,7 @@ export class HttpUpstream implements MCPTransport {
 			}
 		} catch (error) {
 			if (error instanceof Error && error.name !== "AbortError") {
-				logger.debug("HTTP SSE stream error", { url: this.#spec.url, error: error.message });
+				logger.debug("HTTP SSE stream error", { url: redactUrlForLog(this.#spec.url), error: error.message });
 				this.onError?.(error);
 			}
 		}
@@ -363,7 +364,7 @@ export class HttpUpstream implements MCPTransport {
 			} catch (error) {
 				if (signal.aborted) return;
 				logger.debug("HTTP SSE stream error", {
-					url: this.#spec.url,
+					url: redactUrlForLog(this.#spec.url),
 					error: error instanceof Error ? error.message : String(error),
 				});
 			}
@@ -377,7 +378,7 @@ export class HttpUpstream implements MCPTransport {
 				} catch (error) {
 					if (signal.aborted) return;
 					logger.debug("HTTP SSE listener reconnect failed", {
-						url: this.#spec.url,
+						url: redactUrlForLog(this.#spec.url),
 						error: error instanceof Error ? error.message : String(error),
 					});
 				}
@@ -750,7 +751,7 @@ export class HttpUpstream implements MCPTransport {
 						if (captured) return;
 						if (signal.aborted || resume.lastEventId === null) throw error;
 						logger.debug("MCP SSE response stream dropped; resuming", {
-							url: this.#spec.url,
+							url: redactUrlForLog(this.#spec.url),
 							error: error instanceof Error ? error.message : String(error),
 						});
 					}
@@ -931,7 +932,7 @@ export class HttpUpstream implements MCPTransport {
 			onClose?.();
 		} catch (error) {
 			logger.debug("MCP HTTP onClose callback failed during teardown", {
-				url: this.#spec.url,
+				url: redactUrlForLog(this.#spec.url),
 				error: error instanceof Error ? error.message : String(error),
 			});
 		}

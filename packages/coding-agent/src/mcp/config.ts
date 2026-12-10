@@ -394,13 +394,13 @@ export function filterExaMCPServers(
 	sources: Record<string, SourceMeta>,
 	settings?: Settings,
 ): ExaFilterResult {
-	// Filtering is safe only while native Exa can replace every configured entry.
-	// With native Exa off there is no replacement. With keyless web services off,
-	// reload and enable paths do not install extracted keys, so folding even a
-	// keyed entry can remove the only Exa connection that path can serve.
-	if (settings && (!cfgExaEnabled.get(settings) || !cfgProvidersWebKeyless.get(settings))) {
+	// Native Exa off: the MCP server is the only Exa connection, and built-in search will not run.
+	if (settings && !cfgExaEnabled.get(settings)) {
 		return { configs, exaApiKeys: [], sources };
 	}
+	// Keyless services off: reload and enable cannot install an extracted value, so keep the server.
+	// Startup still returns that value when native Exa is on.
+	const keepCoveredServers = settings !== undefined && !cfgProvidersWebKeyless.get(settings);
 
 	const filtered: Record<string, MCPServerConfig> = {};
 	const filteredSources: Record<string, SourceMeta> = {};
@@ -416,7 +416,7 @@ export function filterExaMCPServers(
 			}
 			const requested = getRequestedExaMcpTools(config);
 			const hasExtraTools = requested?.some(tool => !NATIVE_EXA_MCP_TOOLS[tool.toLowerCase()]) ?? false;
-			if (!hasExtraTools) {
+			if (!keepCoveredServers && !hasExtraTools) {
 				continue;
 			}
 		}

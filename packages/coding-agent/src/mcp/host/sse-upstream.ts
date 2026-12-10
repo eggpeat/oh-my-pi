@@ -12,6 +12,7 @@ import type { MCPRequestOptions, MCPTransport } from "../types";
 import type { McpRemoteSpec } from "./contract";
 import { mcpFetch } from "./header-policy";
 import { answerServerRequest, settleJsonRpcResponse } from "./stdio-upstream";
+import { redactUrlForLog } from "../../utils/redact-url";
 
 interface PendingRequest {
 	resolve(value: unknown): void;
@@ -193,7 +194,7 @@ export class SseUpstream implements MCPTransport {
 				const failure = nonRetryableMCPTransportError(
 					normalizeMCPTransportError(error, { transport: "http", stage: "receive" }),
 				);
-				logger.debug("Legacy SSE stream error", { url: this.#spec.url, error: failure.message });
+				logger.debug("Legacy SSE stream error", { url: redactUrlForLog(this.#spec.url), error: failure.message });
 				this.onError?.(failure);
 				this.#rejectPending(failure);
 			}
