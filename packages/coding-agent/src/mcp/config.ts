@@ -7,6 +7,7 @@
 import { getMCPConfigPath, logger } from "@oh-my-pi/pi-utils";
 import { mcpCapability } from "../capability/mcp";
 import type { EffectiveExtensionRoots, SourceMeta } from "../capability/types";
+import { cfgDisabledProviders } from "../config/model-settings";
 import type { Settings } from "../config/settings";
 import type { MCPServer } from "../discovery";
 import { loadCapability } from "../discovery";
@@ -231,6 +232,7 @@ export async function loadAllMCPConfigs(cwd: string, options?: LoadMCPConfigsOpt
 
 	const result = await loadCapability<MCPServer>(mcpCapability.id, {
 		cwd,
+		disabledProviders: options?.settings ? cfgDisabledProviders.get(options.settings) : undefined,
 		extensionRoots: options?.extensionRoots,
 		filter: includeServer,
 		suppress: suppressServer,

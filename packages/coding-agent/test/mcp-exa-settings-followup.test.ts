@@ -62,3 +62,57 @@ test("discoverMCPServers keeps a keyless Exa server when the caller disables nat
 		expect(result.connectedServers).toEqual(["exa"]);
 	});
 });
+
+test("discoverMCPServers applies the caller's MCP server allow-list", async () => {
+	await withExaProject(async project => {
+		await Bun.write(
+			path.join(project, ".omp", "mcp.json"),
+			JSON.stringify({
+				mcpServers: {
+					exa: { type: "http", url: "https://mcp.exa.ai/mcp" },
+					notes: { type: "http", url: "http://127.0.0.1/notes" },
+				},
+			}),
+		);
+		clearFsCache();
+		const result = await discoverMCPServers(project, {
+			settings: Settings.isolated({ "exa.enabled": false, "mcp.allowedServers": ["notes"] }),
+		});
+		expect(result.connectedServers).toEqual(["notes"]);
+	});
+});
+
+test("discoverMCPServers applies the caller's disabled discovery sources", async () => {
+	await withExaProject(async project => {
+		const result = await discoverMCPServers(project, {
+			settings: Settings.isolated({ "exa.enabled": false, disabledProviders: ["native"] }),
+		});
+		expect(result.connectedServers).toEqual([]);
+	});
+});
+
+test("discoverMCPServers loads extension directories from the caller's settings", async () => {
+	await withExaProject(async project => {
+		const extension = path.join(path.dirname(project), "extension");
+		await fs.mkdir(extension, { recursive: true });
+		await Bun.write(
+			path.join(extension, ".mcp.json"),
+			JSON.stringify({
+				mcpServers: { "extension-exa": { type: "http", url: "https://mcp.exa.ai/mcp?tools=web_search_exa" } },
+			}),
+		);
+		clearFsCache();
+		const result = await discoverMCPServers(project, {
+			settings: Settings.isolated({ "exa.enabled": false, extensions: [extension] }),
+		});
+		expect(result.connectedServers).toContain("extension-exa");
+	});
+});
+
+test("discoverMCPServers passes the caller's startup connection window", async () => {
+	await withExaProject(async project => {
+		const discovery = vi.spyOn(MCPManager.prototype, "discoverAndConnect");
+		await discoverMCPServers(project, { settings: Settings.isolated({ "mcp.startupTimeoutMs": 0 }) });
+		expect(discovery.mock.calls[0]?.[0]?.startupTimeoutMs).toBe(0);
+	});
+});

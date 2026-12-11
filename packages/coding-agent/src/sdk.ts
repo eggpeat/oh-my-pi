@@ -347,6 +347,7 @@ import { getEditStore } from "./edit/store";
 import { discoverStartupLspServers, type LspStartupServerInfo, warmupLspServers } from "./lsp/servers";
 import { TaskTool } from "./task";
 import { WebSearchTool } from "./web/search";
+import { installSessionExaKey } from "./web/search/session-auth";
 import { BashTool } from "./tools/bash";
 import { releaseComputerSessionsForOwner } from "./tools/computer/owner-state";
 import { defaultLoadModeForToolName } from "./tools/essential-tools";
@@ -645,12 +646,6 @@ function collectPendingMCPToolNames(explicitToolNames: readonly string[] | undef
 function logMCPLoadErrors(errors: MCPLoadResult["errors"]): void {
 	for (const [serverName, error] of errors) {
 		logger.error("MCP tool load failed", { path: `mcp:${serverName}`, error });
-	}
-}
-
-function applyMCPEnvironment(result: { exaApiKeys: string[] }): void {
-	if (result.exaApiKeys.length > 0 && !$env.EXA_API_KEY) {
-		Bun.env.EXA_API_KEY = result.exaApiKeys[0];
 	}
 }
 
@@ -1366,15 +1361,25 @@ export async function discoverCustomTSCommands(cwd?: string, agentDir?: string):
  * Returns the manager and loaded tools.
  *
  * Uses the caller's settings when a session already has them. Otherwise loads the effective
- * settings for the requested directory, so a project that turns native Exa off keeps its server.
+ * settings for the requested directory, including its MCP allow-list, extension directories,
+ * disabled discovery sources, and startup window, so a project that turns native Exa off keeps its server.
  */
 export async function discoverMCPServers(cwd?: string, options?: { settings?: Settings }): Promise<MCPToolsLoadResult> {
 	const resolvedCwd = cwd ?? getProjectDir();
 	const effectiveSettings = options?.settings ?? (await Settings.loadReadOnly({ cwd: resolvedCwd }));
+	const extensionRoots: EffectiveExtensionRoots = {
+		explicit: [],
+		mode: "merge",
+		configured: cfgExtensions.get(effectiveSettings),
+		configuredLevel: effectiveSettings.extensionsSourceLevel(),
+	};
 	return discoverAndLoadMCPTools(resolvedCwd, {
 		settings: effectiveSettings,
 		enableProjectConfig: cfgMcpEnableProjectConfig.get(effectiveSettings),
 		filterExa: true,
+		extensionRoots,
+		allowedServers: cfgMcpAllowedServers.get(effectiveSettings),
+		startupTimeoutMs: cfgMcpStartupTimeoutMs.get(effectiveSettings),
 	});
 }
 
@@ -3198,7 +3203,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 								await deferredMCPManager.disconnectAll();
 								return;
 							}
-							applyMCPEnvironment(mcpResult);
+							installSessionExaKey(deferredMCPManager, mcpResult.exaApiKeys[0]);
 							logMCPLoadErrors(mcpResult.errors);
 							// Connected MCP tools are
 							// enabled and mounted as tool commands right away, so a turn whose
@@ -3239,7 +3244,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				if (cfgMcpNotifications.get(settings)) {
 					discoveredMCPManager.setNotificationsEnabled(true);
 				}
-				applyMCPEnvironment(mcpResult);
+				installSessionExaKey(discoveredMCPManager, mcpResult.exaApiKeys[0]);
 
 				// Log MCP errors
 				for (const { path, error } of mcpResult.errors) {
@@ -5748,7 +5753,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							await owningMcpManager.disconnectAll();
 							return undefined;
 						}
-						applyMCPEnvironment(result);
+						installSessionExaKey(owningMcpManager, result.exaApiKeys[0]);
 						logMCPLoadErrors(result.errors);
 						return result;
 					};

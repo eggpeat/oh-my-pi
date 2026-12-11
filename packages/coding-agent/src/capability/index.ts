@@ -111,8 +111,9 @@ export function boundSettings(): Settings | undefined {
 	return settingsHolds.at(-1)?.settings ?? inheritedBoundSettings;
 }
 
-/** Disabled provider IDs in effect: the bound settings' live value, else the unbound set. */
-function disabledProviders(): ReadonlySet<string> {
+/** Disabled provider IDs in effect: an explicit load override, else the bound settings, else the unbound set. */
+function disabledProviders(override?: readonly string[]): ReadonlySet<string> {
+	if (override) return override.length ? new Set(override) : emptyProviderSet;
 	const settings = boundSettings();
 	return settings ? cfgDisabledProviderSet.get(settings) : unboundDisabledProviders;
 }
@@ -340,7 +341,7 @@ async function loadImpl<T>(
  * Filter providers based on options and disabled state.
  */
 function filterProviders<T>(capability: Capability<T>, options: LoadOptions<T>): Provider<T>[] {
-	const disabled = options.includeDisabledProviders ? null : disabledProviders();
+	const disabled = options.includeDisabledProviders ? null : disabledProviders(options.disabledProviders);
 	let providers = capability.providers as Provider<T>[];
 	if (disabled) {
 		// Snapshot even when all are enabled: a provider may register another during load.

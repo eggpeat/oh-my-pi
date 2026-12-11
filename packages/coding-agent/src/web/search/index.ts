@@ -6,6 +6,7 @@
  */
 
 import { type } from "@oh-my-pi/omptype";
+import { authStorageWithSessionKeyFallback, sessionExaApiKey } from "./session-auth";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import { type Api, type AssistantMessage, type AuthStorage, type Model, tokenUsage } from "@oh-my-pi/pi-ai";
 import type { FileTouchingTool } from "../../tools/earlier-calls";
@@ -623,9 +624,18 @@ export class WebSearchTool implements AgentTool<typeof webSearchSchema, SearchRe
 		_context?: AgentToolContext,
 	): Promise<AgentToolResult<SearchResultDetails>> {
 		const authStorage = this.#session.authStorage ?? (await discoverAuthStorage());
+		const mcpManager = this.#session.mcpManager;
+		const searchAuthStorage = mcpManager
+			? authStorageWithSessionKeyFallback(
+					authStorage,
+					"exa",
+					() => sessionExaApiKey(mcpManager),
+					"session MCP configuration key",
+				)
+			: authStorage;
 		const sessionId = this.#session.getSessionId?.() ?? undefined;
 		return executeSearch(_toolCallId, params, {
-			authStorage,
+			authStorage: searchAuthStorage,
 			modelRegistry: this.#session.modelRegistry,
 			sessionId,
 			sessionModel: this.#session.getActiveModel?.(),

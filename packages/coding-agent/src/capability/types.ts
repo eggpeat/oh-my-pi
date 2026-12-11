@@ -99,6 +99,8 @@ export interface LoadOptions<T = unknown> {
 	excludeProviders?: string[];
 	/** Read providers regardless of their switch; settings discovery resolves switches from the discovered items. */
 	includeDisabledProviders?: boolean;
+	/** Provider IDs to skip for this load; defaults to the bound settings' disabled set. */
+	disabledProviders?: readonly string[];
 	/** Custom cwd. Default: getProjectDir() */
 	cwd?: string;
 	/** Native user config dir, forwarded to {@link LoadContext.agentDir}. Default: getAgentDir() */

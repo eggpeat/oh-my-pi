@@ -1377,7 +1377,7 @@ describe("stream failure logs", () => {
 			) {
 				return;
 			}
-			logged.resolve(String(fields.url));
+			logged.resolve(JSON.stringify({ message, fields }));
 		});
 		const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
 			asGlobalFetch(
@@ -1401,6 +1401,32 @@ describe("stream failure logs", () => {
 			expect(written).toContain("redacted");
 		} finally {
 			fetchSpy.mockRestore();
+			debug.mockRestore();
+		}
+	});
+	it("omits a credential query value from a reconnect redirect-limit log", async () => {
+		const marker = "visiblemarker";
+		const param = ["exa", "Api", "Key"].join("");
+		const logged = Promise.withResolvers<string>();
+		const debug = vi.spyOn(logger, "debug").mockImplementation((message, fields) => {
+			if (message === "HTTP SSE listener reconnect failed") logged.resolve(JSON.stringify({ message, fields }));
+		});
+		let gets = 0;
+		const server = serve(() => {
+			gets++;
+			if (gets === 1) return new Response("retry: 1\n\n", SSE);
+			return new Response(null, { status: 307, headers: { Location: `/mcp?${param}=${marker}` } });
+		});
+		try {
+			const upstream = await legacyUpstream(`${server.url}?${param}=${marker}`, {
+				timeoutMs: 0,
+				headerPolicy: "origin-locked",
+			});
+			await upstream.startSSEListener();
+			const written = await withTimeout(logged.promise, SETTLE_MS, "the reconnect error was not logged");
+			expect(written).toContain("Too many redirects");
+			expect(written).not.toContain(marker);
+		} finally {
 			debug.mockRestore();
 		}
 	});
