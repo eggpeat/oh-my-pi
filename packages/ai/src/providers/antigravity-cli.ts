@@ -20,26 +20,7 @@ export interface AntigravityCliOptions extends StreamOptions {
 	reasoning?: StandardEffort;
 }
 
-type AgyHostFactory = (directory: string, options: AgyHostOptions) => AgyHost;
-
-/**
- * Construction seam for lifecycle tests. A per-request setting would stick to the
- * first host and ignore the transport and timers of every later request.
- */
-let hostFactory: AgyHostFactory | undefined;
-
-/** Install how the next hosts are built. Returns a restore function. */
-export function setAgyHostFactory(factory: AgyHostFactory | undefined): () => void {
-	const previous = hostFactory;
-	hostFactory = factory;
-	return () => {
-		hostFactory = previous;
-	};
-}
-
-function openHost(directory: string, options: AgyHostOptions = {}): AgyHost {
-	return hostFactory ? hostFactory(directory, options) : new AgyHost(directory, options);
-}
+type AgyHostFactory = (directory: string, options?: AgyHostOptions) => AgyHost;
 
 interface RetainedHost {
 	host: AgyHost;
@@ -49,7 +30,6 @@ interface RetainedHost {
 	idleSince?: number;
 }
 
-const implicitSessions = new Map<string, RetainedHost>();
 const IDLE_MS = 5 * 60_000;
 // Abandoned tool boundaries otherwise reschedule retirement forever.
 const MAX_PENDING_MS = 30 * 60_000;
@@ -89,117 +69,125 @@ export function antigravityCliReplayedDigests(
 	return undefined;
 }
 
-/** Streams one assistant step while retaining agy's unfinished turn across tool results. */
-export const streamAntigravityCli: StreamFunction<"antigravity-acp"> = (
-	model: Model<"antigravity-acp">,
-	context: Context,
-	options: AntigravityCliOptions,
-): AssistantMessageEventStream => {
-	const stream = new AssistantMessageEventStream();
-	const writer = new StepWriter(model, stream);
-	void runStep(model, context, options, writer).catch(async error => {
-		writer.fail(
-			await AIError.finalize(error, {
-				api: model.api,
-				provider: model.provider,
-				model: model.id,
-				signal: options.signal,
-			}),
-		);
-	});
-	return stream;
-};
+/**
+ * A stream with its own parked turns and host builder. Production uses the real
+ * host; a test passes its own builder so another session in this process is untouched.
+ */
+export function createAntigravityCliStream(
+	openHost: AgyHostFactory = (directory, options) => new AgyHost(directory, options),
+): StreamFunction<"antigravity-acp"> {
+	const implicitSessions = new Map<string, RetainedHost>();
 
-async function runStep(
-	model: Model<"antigravity-acp">,
-	context: Context,
-	options: AntigravityCliOptions,
-	writer: StepWriter,
-): Promise<void> {
-	options.signal?.throwIfAborted();
-	if (!options.apiKey) throw new Error("Antigravity CLI requires sign-in. Run /login antigravity-cli.");
-	const account = agyCredentialKey(options.apiKey);
-	const directory = path.join(agyGeminiDir(), account);
-	await stageAgyCredentials(options.apiKey, directory);
-	const stepOptions = {
-		cwd: options.cwd,
-		reasoning: options.reasoning,
-		signal: options.signal,
-		credentialVersion: agyCredentialVersion(options.apiKey),
-	};
-	const { parentSessionId, providerSessionState: sessions, sessionId } = options;
-	const key = sessionKey(account, sessionId ?? "default");
-	if (sessions) {
-		const existing = sessions.get(key);
-		let host = existing instanceof AgyHost ? existing : undefined;
-		if (!host) {
-			// A distinct parent marks a side request without relying on the routing id's format.
-			const sideSession =
-				sessionId !== undefined && parentSessionId !== undefined && sessionId !== parentSessionId
-					? { id: sessionId, key, states: sessions }
-					: undefined;
-			host = openHost(directory, { sideSession });
-			sessions.set(key, host);
-		}
-		// Account rotation or a helper stream must not leave the previous account's
-		// ACP process resident for this session; close() kills the process but keeps
-		// the main session's on-disk history forkable for a later restore, while a
-		// side request's host also drops the forks it created on the old account.
-		for (const [candidate, state] of sessions) {
-			if (candidate !== key && isSessionKey(candidate, sessionId ?? "default") && state instanceof AgyHost) {
-				sessions.delete(candidate);
-				state.close();
+	function retireWhenIdle(key: string, entry: RetainedHost): void {
+		const idleSince = (entry.idleSince ??= Date.now());
+		entry.idle = setTimeout(() => {
+			if (implicitSessions.get(key) !== entry) return;
+			if (entry.host.hasPendingTurn && Date.now() - idleSince < MAX_PENDING_MS) {
+				retireWhenIdle(key, entry);
+				return;
 			}
-		}
-		await host.step(model, context, stepOptions, writer);
-		return;
+			entry.host.close();
+			implicitSessions.delete(key);
+		}, IDLE_MS);
+		entry.idle.unref();
 	}
 
-	// SDK callers may omit a session-state map. A stable session id owns the
-	// host; otherwise the native conversation recorded on the last assistant
-	// step identifies the parked turn. This never requires a caller-visible key.
-	const latest = context.messages.findLast(message => message.role === "assistant");
-	const payload = latest?.role === "assistant" ? latest.providerPayload : undefined;
-	let implicitKey = options.sessionId ? key : undefined;
-	if (!implicitKey && payload?.type === "antigravityCli") {
-		for (const [candidate, entry] of implicitSessions) {
-			if (entry.account === account && entry.host.conversationId === payload.conversationId) {
-				implicitKey = candidate;
-				break;
+	async function runStep(
+		model: Model<"antigravity-acp">,
+		context: Context,
+		options: AntigravityCliOptions,
+		writer: StepWriter,
+	): Promise<void> {
+		options.signal?.throwIfAborted();
+		if (!options.apiKey) throw new Error("Antigravity CLI requires sign-in. Run /login antigravity-cli.");
+		const account = agyCredentialKey(options.apiKey);
+		const directory = path.join(agyGeminiDir(), account);
+		await stageAgyCredentials(options.apiKey, directory);
+		const stepOptions = {
+			cwd: options.cwd,
+			reasoning: options.reasoning,
+			signal: options.signal,
+			credentialVersion: agyCredentialVersion(options.apiKey),
+		};
+		const { parentSessionId, providerSessionState: sessions, sessionId } = options;
+		const key = sessionKey(account, sessionId ?? "default");
+		if (sessions) {
+			const existing = sessions.get(key);
+			let host = existing instanceof AgyHost ? existing : undefined;
+			if (!host) {
+				// A distinct parent marks a side request without relying on the routing id's format.
+				const sideSession =
+					sessionId !== undefined && parentSessionId !== undefined && sessionId !== parentSessionId
+						? { id: sessionId, key, states: sessions }
+						: undefined;
+				host = openHost(directory, { sideSession });
+				sessions.set(key, host);
 			}
-		}
-	}
-	implicitKey ??= `${account}:request:${crypto.randomUUID()}`;
-	const retained = implicitSessions.get(implicitKey);
-	clearTimeout(retained?.idle);
-	delete retained?.idleSince;
-	const host = retained?.host ?? openHost(directory);
-	const entry = retained ?? { host, account };
-	// Register before publishing any terminal event: callers can immediately
-	// start the next stream when toolUse resolves, before our finally runs.
-	implicitSessions.set(implicitKey, entry);
-	try {
-		await host.step(model, context, stepOptions, writer);
-	} finally {
-		if (host.hasPendingTurn || options.sessionId) {
-			retireWhenIdle(implicitKey, entry);
-		} else {
-			implicitSessions.delete(implicitKey);
-			await host.dispose();
-		}
-	}
-}
-
-function retireWhenIdle(key: string, entry: RetainedHost): void {
-	const idleSince = (entry.idleSince ??= Date.now());
-	entry.idle = setTimeout(() => {
-		if (implicitSessions.get(key) !== entry) return;
-		if (entry.host.hasPendingTurn && Date.now() - idleSince < MAX_PENDING_MS) {
-			retireWhenIdle(key, entry);
+			// Account rotation or a helper stream must not leave the previous account's
+			// ACP process resident for this session; close() kills the process but keeps
+			// the main session's on-disk history forkable for a later restore, while a
+			// side request's host also drops the forks it created on the old account.
+			for (const [candidate, state] of sessions) {
+				if (candidate !== key && isSessionKey(candidate, sessionId ?? "default") && state instanceof AgyHost) {
+					sessions.delete(candidate);
+					state.close();
+				}
+			}
+			await host.step(model, context, stepOptions, writer);
 			return;
 		}
-		entry.host.close();
-		implicitSessions.delete(key);
-	}, IDLE_MS);
-	entry.idle.unref();
+
+		// SDK callers may omit a session-state map. A stable session id owns the
+		// host; otherwise the native conversation recorded on the last assistant
+		// step identifies the parked turn. This never requires a caller-visible key.
+		const latest = context.messages.findLast(message => message.role === "assistant");
+		const payload = latest?.role === "assistant" ? latest.providerPayload : undefined;
+		let implicitKey = options.sessionId ? key : undefined;
+		if (!implicitKey && payload?.type === "antigravityCli") {
+			for (const [candidate, entry] of implicitSessions) {
+				if (entry.account === account && entry.host.conversationId === payload.conversationId) {
+					implicitKey = candidate;
+					break;
+				}
+			}
+		}
+		implicitKey ??= `${account}:request:${crypto.randomUUID()}`;
+		const retained = implicitSessions.get(implicitKey);
+		clearTimeout(retained?.idle);
+		delete retained?.idleSince;
+		const host = retained?.host ?? openHost(directory);
+		const entry = retained ?? { host, account };
+		// Register before publishing any terminal event: callers can immediately
+		// start the next stream when toolUse resolves, before our finally runs.
+		implicitSessions.set(implicitKey, entry);
+		try {
+			await host.step(model, context, stepOptions, writer);
+		} finally {
+			if (host.hasPendingTurn || options.sessionId) {
+				retireWhenIdle(implicitKey, entry);
+			} else {
+				implicitSessions.delete(implicitKey);
+				await host.dispose();
+			}
+		}
+	}
+
+	return (model, context, options) => {
+		const stream = new AssistantMessageEventStream();
+		const writer = new StepWriter(model, stream);
+		void runStep(model, context, options, writer).catch(async error => {
+			writer.fail(
+				await AIError.finalize(error, {
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+					signal: options.signal,
+				}),
+			);
+		});
+		return stream;
+	};
 }
+
+/** Streams one assistant step while retaining agy's unfinished turn across tool results. */
+export const streamAntigravityCli = createAntigravityCliStream();

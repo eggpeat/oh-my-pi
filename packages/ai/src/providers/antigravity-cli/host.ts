@@ -427,10 +427,13 @@ export class AgyHost implements ProviderSessionState {
 		return this.#callerWait(this.#deleteOwnedConversations());
 	}
 
-	/** Stop first, await process exit, then remove only conversations this host created (never fork sources). */
+	/**
+	 * Stop first, then remove conversations this host created. The caller waits at most the
+	 * cancel deadline; if agy has not exited, deletion continues and quit or restart waits for it.
+	 */
 	async dispose(): Promise<void> {
 		this.close();
-		await this.#deleteOwnedConversations();
+		await this.#callerWait(this.#deleteOwnedConversations());
 	}
 
 	/**
@@ -456,7 +459,9 @@ export class AgyHost implements ProviderSessionState {
 			"Antigravity CLI did not exit",
 			this.#options.schedule,
 		).catch(error => {
-			logger.debug("Antigravity CLI side session cleanup is still finishing", { error: String(error) });
+			// A deletion failure is logged by the tracker, including after this wait has already ended.
+			if (!(error instanceof Error) || error.message !== "Antigravity CLI did not exit") return;
+			logger.debug("Antigravity CLI side session cleanup is still finishing", { error: error.message });
 		});
 	}
 
@@ -1140,8 +1145,8 @@ export async function drainAgySideCleanups(): Promise<void> {
 function trackSideCleanup(pending: Promise<void>): Promise<void> {
 	// Add before registering: a registration made while exit cleanup runs must find this work pending.
 	pendingSideCleanups.add(pending);
+	// Not exit-only: /restart runs a keep-alive cleanup, then replaces the process on Unix.
 	cancelSideCleanupDrain ??= postmortem.register("antigravity-cli-side-cleanup", () => drainAgySideCleanups(), {
-		exitOnly: true,
 		deadlineMs: SIDE_CLEANUP_SHUTDOWN_WAIT_MS,
 		waitMessage: "Waiting for a side chat to finish closing",
 	});
@@ -1152,6 +1157,9 @@ function trackSideCleanup(pending: Promise<void>): Promise<void> {
 			cancelSideCleanupDrain = undefined;
 		}
 	};
-	void pending.then(settled, settled);
+	void pending.then(settled, error => {
+		logger.error("Antigravity CLI did not delete a side chat's copied conversation", { error: String(error) });
+		settled();
+	});
 	return pending;
 }
