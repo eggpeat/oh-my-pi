@@ -257,6 +257,7 @@ import {
 } from "./session/date-cwd-reminder";
 import { createInterruptedToolResults, createInterruptedTurnAbortMessage } from "./session/exit-diagnostics";
 import { recoverInlineSloppyEdit } from "./session/inline-edit-recovery";
+import { PersistentThinking } from "./session/persistent-thinking";
 import {
 	type CustomMessage,
 	convertToLlm,
@@ -283,6 +284,7 @@ import { kUsageLimitRequestProvider } from "./session/turn-recovery";
 import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
 import { completionRecord, journalCompletion } from "./session/model-usage-journal";
 import { SessionManager } from "./session/session-manager";
+import { customSessionStorage } from "./session/session-storage";
 import { cfgOffline } from "./config/auxiliary-model-policy";
 import { SHAPE_RULE } from "./spotlight/shape";
 import { buildCallContext } from "./spotlight/context";
@@ -413,6 +415,7 @@ import { EventBus, emitSubagentFrame } from "./utils/event-bus";
 import { normalizeProviderContextImagesForModel } from "./utils/image-loading";
 import { ImageDescriptions, shouldDescribeImagesForTextModel } from "./utils/image-vision-fallback";
 import { formatLocalCalendarDate } from "./utils/local-date";
+import { persistSessionMediaFile } from "./utils/media-file";
 import { normalizePromptPath } from "./utils/prompt-path";
 import { buildNamedToolChoice } from "./utils/tool-choice";
 import { VibeSessionRegistry } from "./vibe/runtime";
@@ -1155,6 +1158,8 @@ export interface CreateAgentSessionOptions {
 	tuiTranscript?: boolean;
 	/** Host policy for observing and cleaning up background processes. Defaults to externalHost. */
 	backgroundLifecycle?: ToolSession["backgroundLifecycle"];
+	/** External host only: shell jobs with a finite `timeout` hold the run until they finish. Default: false. */
+	waitShellJobs?: boolean;
 	strictJobScope?: boolean;
 	/**
 	 * A one-shot print run (`-p`, `--mode json`) whose reply is read as plain text: the system prompt
@@ -2435,7 +2440,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		options.appendSystemPrompt !== undefined ||
 		options.toolNames !== undefined ||
 		options.customTools !== undefined ||
-		options.mcpTools !== undefined;
+		options.mcpTools !== undefined ||
+		options.requireYieldTool === true;
 	const inheritedPromptCacheKey =
 		forkCacheShapeChanged || taskPromptCacheKey !== undefined
 			? undefined
@@ -2749,6 +2755,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			advisorConfigsPromise,
 		]);
 	let contextFiles = initialContextFiles;
+	let toolRepoContext = initialActiveRepoContext;
 
 	let agent: Agent;
 	const effectiveGetApiKey =
@@ -2884,6 +2891,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			get cwd() {
 				return sessionManager.getCwd();
 			},
+			getActiveRepoRoot: () =>
+				toolRepoContext && toolRepoContext.cwd === path.resolve(sessionManager.getCwd())
+					? toolRepoContext.repoRoot
+					: undefined,
 			effectiveExtensionRoots: buildSessionExtensionRoots,
 			get costGate() {
 				return currentCostGate();
@@ -2899,6 +2910,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			tuiTranscript,
 			timedPromotion: options.timedPromotion ?? (options.printMode !== true || cfgAsyncPrintWake.get(settings)),
 			backgroundLifecycle: options.backgroundLifecycle ?? "externalHost",
+			waitShellJobs: options.waitShellJobs,
 			strictJobScope:
 				options.strictJobScope ??
 				(isSubagentSession && (!options.parentAgentId || cfgTaskPendingJobs.get(settings) === "block")),
@@ -3006,6 +3018,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getActiveModel: () => agent?.state.model ?? model,
 			getServiceTierByFamily: () => session?.serviceTierByFamily,
 			getImageAttachments: () => session?.getImageAttachments() ?? [],
+			resolveVideoAttachment: videoId => session?.resolveVideoAttachment(videoId),
+			getVideoInlineMediaBytes: () => session?.getVideoInlineMediaBytes() ?? 0,
+			keepMediaFile: (absolutePath, kind) => persistSessionMediaFile(absolutePath, kind, sessionManager),
 			getPlanModeState: () => session?.getPlanModeState(),
 			getPlanReferencePath: () => session?.getPlanReferencePath() ?? "local://PLAN.md",
 			getGoalModeState: () => session?.getGoalModeState(),
@@ -3195,6 +3210,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		toolSession.agentOutputManager = new AgentOutputManager(getArtifactsDir, {
 			settings,
 			parentPrefix: options.parentTaskPrefix,
+			sessionStorage: sessionManager.getStorage(),
 			// A subagent's artifacts dir is its root's; its own children are written beside its session file.
 			getSessionFile: () => sessionManager.getSessionFile(),
 		});
@@ -4256,7 +4272,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			toolName: string,
 		): Record<string, unknown> {
 			if (
-				!obfuscator?.obfuscates() ||
+				!obfuscator?.hasSecrets() ||
 				NON_DEOBFUSCATED_TOOLS.has(toolName) ||
 				(toolName === "write" && typeof args.path === "string" && args.path.startsWith("out://"))
 			)
@@ -4272,12 +4288,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 		const toolSecretBoundary = (): ToolSecretBoundary | undefined => {
 			const obfuscator = secrets.obfuscator;
-			if (!obfuscator?.obfuscates()) return undefined;
+			if (!obfuscator?.hasSecrets()) return undefined;
+			let redactOutput = obfuscator.obfuscates();
 			return {
-				prepareArguments: (args, toolName) => prepareSecretArguments(obfuscator, args, toolName),
+				prepareArguments: (args, toolName) => {
+					const prepared = prepareSecretArguments(obfuscator, args, toolName);
+					if (prepared !== args) redactOutput = true;
+					return prepared;
+				},
 				sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
-				transformResult: result => obfuscator.withOutputRedaction(() => obfuscateToolResult(obfuscator, result)),
-				sanitizeText: text => obfuscator.withOutputRedaction(() => obfuscator.obfuscate(text)),
+				transformResult: result =>
+					redactOutput ? obfuscator.withOutputRedaction(() => obfuscateToolResult(obfuscator, result)) : result,
+				sanitizeText: text =>
+					redactOutput ? obfuscator.withOutputRedaction(() => obfuscator.obfuscate(text)) : text,
 			};
 		};
 		const getSessionContext = () => ({
@@ -4767,6 +4790,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							.then(result => result.items),
 				]);
 				activeRepoContext = repoContext;
+				toolRepoContext = repoContext;
 				if (refreshedContextFiles !== undefined) {
 					contextFiles = contextFileFilter(refreshedContextFiles);
 					toolSession.contextFiles = contextFiles;
@@ -4996,17 +5020,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			});
 
 			if (typeof options.systemPrompt !== "function") {
-				setPruneToolDescriptions(defaultPrompt.inlinedToolInventory !== undefined);
+				setPruneToolDescriptions(inlineToolDescriptors && defaultPrompt.toolCatalog !== undefined);
 				return defaultPrompt;
 			}
 			const customPrompt = options.systemPrompt(defaultPrompt.systemPrompt);
 			const promptBlocks = typeof customPrompt === "string" ? [customPrompt] : customPrompt;
-			const inventory = defaultPrompt.inlinedToolInventory;
-			setPruneToolDescriptions(inventory !== undefined && promptBlocks.some(block => block.includes(inventory)));
+			const catalog = defaultPrompt.toolCatalog;
+			const toolCatalog = catalog && promptBlocks.some(block => block.includes(catalog.text)) ? catalog : undefined;
+			setPruneToolDescriptions(inlineToolDescriptors && toolCatalog !== undefined);
 			return {
 				systemPrompt: promptBlocks,
 				// The viewer attributes only default blocks the callback left unchanged.
 				sources: defaultPrompt.sources,
+				toolCatalog,
 			};
 		};
 
@@ -5102,6 +5128,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			history: options.rootSessionId === undefined ? undefined : { rootSessionId: options.rootSessionId },
 			session: null,
 			sessionFile: sessionManager.getSessionFile() ?? null,
+			// Storage cannot cross threads: only a custom backend's session is pinned to the registry's thread.
+			sessionStorage: sessionManager.getSessionFile()
+				? customSessionStorage(sessionManager.getStorage())
+				: undefined,
 			status: "running" as const,
 		};
 		registeredAgentRef =
@@ -5166,7 +5196,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 
 		setSessionActiveToolNames(initialToolNames);
-		const { systemPrompt, sources: systemPromptSources } = await logger.time(
+		const {
+			systemPrompt,
+			sources: systemPromptSources,
+			toolCatalog: systemPromptToolCatalog,
+		} = await logger.time(
 			"buildSystemPrompt",
 			rebuildSystemPrompt,
 			initialToolNames,
@@ -5450,6 +5484,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				kimiApiFormat: streamOptions?.kimiApiFormat ?? (kimiApiFormat === "auto" ? undefined : kimiApiFormat),
 			});
 		};
+		const persistentThinking = new PersistentThinking({ root: !isSubagentSession, deadline: options.deadline });
 		// Prompt-cache warmer for the main agent loop only: refreshes the last
 		// request through the same primary wrapper just before the entry would
 		// expire, so long tool calls and idle gaps do not force a full-prefix
@@ -5564,12 +5599,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				mainRequestProvider = streamModel.provider;
 				// The transcript's connection line follows the request from here to its reply's message_end.
 				const request = session.requests.begin(streamModel);
-				const stream = primaryStreamFn(streamModel, context, {
+				const requestContext = persistentThinking.transform(context, streamModel, merged, session.runStartedAt);
+				const stream = primaryStreamFn(streamModel, requestContext, {
 					...merged,
 					...request.instrument(merged),
 					...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
 					onPayload: (payload, payloadModel, signal) => {
-						session.markPromptCacheDispatched(context);
+						session.markPromptCacheDispatched(requestContext);
 						return onPayload?.(payload, payloadModel, signal);
 					},
 				});
@@ -5583,7 +5619,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// loop (side-channel, advisor, and maintenance requests use
 				// dedicated wrappers), so it owns the warmer. The replay omits the
 				// one-shot fallback-credit redemption.
-				session.startCacheWarming(streamModel, context, merged);
+				session.startCacheWarming(streamModel, requestContext, merged);
 				return stream;
 			},
 			cursorExecHandlers,
@@ -5996,6 +6032,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						return tools.filter((tool): tool is AgentTool => tool !== null);
 					},
 			createThinkTool: async () => (await HIDDEN_TOOLS.think(toolSession)) ?? null,
+			createVideoReadTool: restrictToolNames
+				? undefined
+				: async () => (await HIDDEN_TOOLS.video_read(toolSession)) ?? null,
 			createVibeTools:
 				(options.taskDepth ?? 0) === 0 && !options.parentTaskPrefix
 					? () => {
@@ -6008,6 +6047,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			mcpManagerToolNames: initialMcpManagerToolNames,
 			transformContext,
 			transformProviderContext,
+			persistentThinking,
 			createAdvisorTransformProviderContext: () => createTransformProviderContext(),
 			imageDescriptions,
 			onPayload,
@@ -6017,6 +6057,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			convertToLlm: convertToLlmFinal,
 			rebuildSystemPrompt,
 			systemPromptSources,
+			systemPromptToolCatalog,
 			getToolCommandEntries: () => (toolSession.toolCommands ? toolCommandEntries(toolSession.toolCommands) : []),
 			toolCommands: toolSession.toolCommands,
 			presentationPinnedToolNames,
@@ -6140,6 +6181,27 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// A judge rejecting the account withdraws `find` (and its hints) once no native judge is left.
 			session.addDisposer(onJudgeRejection(modelRegistry, () => void reconcileGatedTools({ refreshPrompt: false })));
 		}
+		// Any setting can reshape a tool the prompt's catalog renders (`task.steps` swaps the
+		// task parameter, `tools.maxTimeout` rewrites bash's `timeout`, `eval.js` drops a
+		// language even where the roster stays fixed); the session rebuilds only when a
+		// rendered tool's description or parameters actually changed. Registered last, so the
+		// prompt-input refresh and tool-gate reconcile above settle the same change first.
+		// Coalesced per microtask, so a bulk reload touching many settings refreshes once.
+		let toolCatalogRefreshQueued = false;
+		session.addDisposer(
+			settings.onAnyEffectiveChange(() => {
+				if (toolCatalogRefreshQueued) return;
+				toolCatalogRefreshQueued = true;
+				queueMicrotask(async () => {
+					toolCatalogRefreshQueued = false;
+					try {
+						await session.refreshToolCatalog();
+					} catch (error) {
+						session.emitNotice("error", `Failed to rebuild the system prompt after a settings change: ${error}`);
+					}
+				});
+			}),
+		);
 		// Backfill the resumed advisor spend without blocking startup: the scan
 		// runs after the session is live, so `--resume` no longer scales with the
 		// advisor transcript size (issue #9553).
@@ -6267,7 +6329,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// `disabledProviders` gates provider sources.
 			cfgSkillsAndCommandsDiscovery.listen(session, () => session.refreshSkillsAndCommands());
 			// Project scope: extensions and file custom tools follow the session cwd (`/move`,
-			// cross-project resume) and the live `extensions` / `disabledExtensions` settings.
+			// cross-project resume) and the live `extensions` / `disabledExtensions` / `enabledExtensions` settings.
 			// A governed extension whose source leaves the rediscovered set is suspended
 			// (handlers, commands, tools, renderers, shortcuts, file fallbacks), a returning
 			// source resumes, and a newly enabled source is imported and joins the live runner.
