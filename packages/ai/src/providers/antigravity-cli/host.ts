@@ -4,7 +4,7 @@
  * prompt before releasing its MCP response; the actual late result is sent
  * only in a subsequent prompt. Failed drains kill the process and reseed.
  */
-import { $which, isRecord, logger, stableStringifyJson } from "@oh-my-pi/pi-utils";
+import { $which, isRecord, logger, postmortem, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import {
 	type ContentBlock,
 	type ClientSideConnection,
@@ -59,6 +59,8 @@ const ANNOUNCEMENT_TIMEOUT_MS = 2_000;
 // Leave enough time to force-stop a process that never acknowledges cancellation.
 const HOLD_LIMIT_MS = 165_000;
 const CANCEL_TIMEOUT_MS = 5_000;
+/** Matches the host's own bound: cancellation must finish before the 180s MCP deadline. */
+const SIDE_CLEANUP_SHUTDOWN_WAIT_MS = 180_000;
 // An idle, turn-free ACP process can always be relaunched and reload its disk history.
 const IDLE_STOP_MS = 10 * 60_000;
 const MCP_TOOL_NAME = /\bmcp_ide-tools_(\S+)/;
@@ -400,30 +402,29 @@ export class AgyHost implements ProviderSessionState {
 		}
 	}
 
-	/** Forget this side route immediately and remove its native history after agy exits. */
+	/**
+	 * Forget this side route immediately. File removal continues after agy exits;
+	 * the returned promise stops waiting at the cancel deadline, and shutdown waits for the files.
+	 */
 	releaseSession(sessionId: string): Promise<void> | undefined {
 		const session = this.#sideSession;
 		if (!session || session.id !== sessionId || session.states.get(session.key) !== this) return;
 		session.states.delete(session.key);
-		return this.dispose().catch(error => {
-			logger.debug("Antigravity CLI side session did not dispose cleanly", { error: String(error) });
-		});
+		return this.close();
 	}
 
 	/**
 	 * Immediately stop all work and settle promises/timers; a main session's retained disk
-	 * history can still be forked. A side request can also be dropped this way (session reset,
-	 * account rotation) before its release arrives, so its own forks are removed too; the
-	 * returned promise settles once they are gone.
+	 * history can still be forked. A side request dropped this way (session reset, account
+	 * rotation) also removes its own forks once agy exits. The returned promise stops waiting
+	 * at the cancel deadline; shutdown waits for the files.
 	 */
 	close(): Promise<void> | undefined {
 		this.#cancelIdleStop();
 		this.#fail(new Error("Antigravity CLI session closed"));
 		this.#conversation = undefined;
 		if (!this.#sideSession) return undefined;
-		return this.#deleteOwnedConversations().catch(error => {
-			logger.debug("Antigravity CLI side session did not clean up cleanly", { error: String(error) });
-		});
+		return this.#callerWait(this.#deleteOwnedConversations());
 	}
 
 	/** Stop first, await process exit, then remove only conversations this host created (never fork sources). */
@@ -432,19 +433,31 @@ export class AgyHost implements ProviderSessionState {
 		await this.#deleteOwnedConversations();
 	}
 
-	/** Delete this host's own conversations once agy exits, at most once; fork sources stay on disk. */
+	/**
+	 * Delete this host's own conversations once agy actually exits, at most once.
+	 * The caller's wait is bounded separately; a late exit still deletes, and shutdown waits for it.
+	 */
 	#deleteOwnedConversations(): Promise<void> {
-		this.#ownedCleanup ??= (async () => {
-			await withTimeout(
-				Promise.all(this.#exits),
-				this.#options.cancelTimeoutMs,
-				"Antigravity CLI did not exit",
-				this.#options.schedule,
-			);
-			await Promise.all([...this.#ownedConversations].map(id => deleteConversation(this.#geminiDir, id)));
-			this.#ownedConversations.clear();
-		})();
+		this.#ownedCleanup ??= trackSideCleanup(
+			(async () => {
+				await Promise.all(this.#exits);
+				await Promise.all([...this.#ownedConversations].map(id => deleteConversation(this.#geminiDir, id)));
+				this.#ownedConversations.clear();
+			})(),
+		);
 		return this.#ownedCleanup;
+	}
+
+	/** Give up waiting for the caller, without cancelling the cleanup itself. */
+	#callerWait(cleanup: Promise<void>): Promise<void> {
+		return withTimeout(
+			cleanup,
+			this.#options.cancelTimeoutMs,
+			"Antigravity CLI did not exit",
+			this.#options.schedule,
+		).catch(error => {
+			logger.debug("Antigravity CLI side session cleanup is still finishing", { error: String(error) });
+		});
 	}
 
 	async #setup<T>(operation: Promise<T>): Promise<T> {
@@ -1114,4 +1127,31 @@ async function withTimeout<T>(operation: Promise<T>, ms: number, message: string
 	} finally {
 		timer.cancel();
 	}
+}
+
+const pendingSideCleanups = new Set<Promise<void>>();
+let cancelSideCleanupDrain: (() => void) | undefined;
+
+/** Wait for side-request file removal already started. Shutdown uses the same wait. */
+export async function drainAgySideCleanups(): Promise<void> {
+	while (pendingSideCleanups.size > 0) await Promise.allSettled(pendingSideCleanups);
+}
+
+function trackSideCleanup(pending: Promise<void>): Promise<void> {
+	// Add before registering: a registration made while exit cleanup runs must find this work pending.
+	pendingSideCleanups.add(pending);
+	cancelSideCleanupDrain ??= postmortem.register("antigravity-cli-side-cleanup", () => drainAgySideCleanups(), {
+		exitOnly: true,
+		deadlineMs: SIDE_CLEANUP_SHUTDOWN_WAIT_MS,
+		waitMessage: "Waiting for a side chat to finish closing",
+	});
+	const settled = () => {
+		pendingSideCleanups.delete(pending);
+		if (pendingSideCleanups.size === 0) {
+			cancelSideCleanupDrain?.();
+			cancelSideCleanupDrain = undefined;
+		}
+	};
+	void pending.then(settled, settled);
+	return pending;
 }

@@ -13,7 +13,7 @@
 
 ### Fixed
 
-- Fixed `antigravity-cli` side requests (composer predictions, recaps) keeping an `agy` process, a session entry and a forked conversation on disk after they finished, after a session reset or after an account rotation ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- Fixed `antigravity-cli` side requests (composer predictions, recaps) leaving an `agy` process, a session entry, or a copied conversation on disk after they finish, after a reset, after switching accounts, or if the app quits before that copy is removed; a shorter session name no longer deletes another request's copy ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 - Fixed the OpenAI-compatible Responses gateway ignoring `reasoning.summary` levels and `reasoning.effort: "none"`; requests that only set or hide the summary keep the model's default effort instead of forcing `medium`.
 - Fixed the OpenAI-compatible Responses gateway's `response.completed` output using different item IDs than the streamed `response.output_item.done` events.
 - Fixed OpenRouter side requests (composer predictions, idle recaps) missing the conversation's prompt cache: they now send the parent conversation's `session_id`, so sticky routing reaches the cache-warm provider ([#22582](https://github.com/can1357/oh-my-pi/pull/22582) by [@serverinspector](https://github.com/serverinspector)).

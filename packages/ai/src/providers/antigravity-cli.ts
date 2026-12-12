@@ -18,8 +18,27 @@ import { StepWriter } from "./antigravity-cli/step-writer";
 export interface AntigravityCliOptions extends StreamOptions {
 	/** Selected model's native `thought_level`. */
 	reasoning?: StandardEffort;
-	/** Host lifecycle seams (transport, timers) for provider-level lifecycle tests. */
-	host?: Omit<AgyHostOptions, "sideSession">;
+}
+
+type AgyHostFactory = (directory: string, options: AgyHostOptions) => AgyHost;
+
+/**
+ * Construction seam for lifecycle tests. A per-request setting would stick to the
+ * first host and ignore the transport and timers of every later request.
+ */
+let hostFactory: AgyHostFactory | undefined;
+
+/** Install how the next hosts are built. Returns a restore function. */
+export function setAgyHostFactory(factory: AgyHostFactory | undefined): () => void {
+	const previous = hostFactory;
+	hostFactory = factory;
+	return () => {
+		hostFactory = previous;
+	};
+}
+
+function openHost(directory: string, options: AgyHostOptions = {}): AgyHost {
+	return hostFactory ? hostFactory(directory, options) : new AgyHost(directory, options);
 }
 
 interface RetainedHost {
@@ -35,8 +54,26 @@ const IDLE_MS = 5 * 60_000;
 // Abandoned tool boundaries otherwise reschedule retirement forever.
 const MAX_PENDING_MS = 30 * 60_000;
 
+const SESSION_KEY_PREFIX = "antigravity-acp:";
+
+function sessionKey(account: string, sessionId: string): string {
+	return `${SESSION_KEY_PREFIX}${account}:${sessionId}`;
+}
+
+/**
+ * Account ids are colon-free digests, so the session id is everything after the
+ * first colon. A suffix check would treat `side:1` as the same session as `main:side:1`.
+ */
+function sessionIdOf(key: string): string | undefined {
+	if (!key.startsWith(SESSION_KEY_PREFIX)) return undefined;
+	const rest = key.slice(SESSION_KEY_PREFIX.length);
+	const split = rest.indexOf(":");
+	if (split <= 0) return undefined;
+	return rest.slice(split + 1);
+}
+
 function isSessionKey(key: string, sessionId: string): boolean {
-	return key.startsWith("antigravity-acp:") && key.endsWith(`:${sessionId}`);
+	return sessionIdOf(key) === sessionId;
 }
 
 /** Fingerprints of messages already held by this session's active Antigravity conversation. */
@@ -91,7 +128,7 @@ async function runStep(
 		credentialVersion: agyCredentialVersion(options.apiKey),
 	};
 	const { parentSessionId, providerSessionState: sessions, sessionId } = options;
-	const key = `antigravity-acp:${account}:${sessionId ?? "default"}`;
+	const key = sessionKey(account, sessionId ?? "default");
 	if (sessions) {
 		const existing = sessions.get(key);
 		let host = existing instanceof AgyHost ? existing : undefined;
@@ -101,7 +138,7 @@ async function runStep(
 				sessionId !== undefined && parentSessionId !== undefined && sessionId !== parentSessionId
 					? { id: sessionId, key, states: sessions }
 					: undefined;
-			host = new AgyHost(directory, { ...options.host, sideSession });
+			host = openHost(directory, { sideSession });
 			sessions.set(key, host);
 		}
 		// Account rotation or a helper stream must not leave the previous account's
@@ -136,7 +173,7 @@ async function runStep(
 	const retained = implicitSessions.get(implicitKey);
 	clearTimeout(retained?.idle);
 	delete retained?.idleSince;
-	const host = retained?.host ?? new AgyHost(directory, options.host);
+	const host = retained?.host ?? openHost(directory);
 	const entry = retained ?? { host, account };
 	// Register before publishing any terminal event: callers can immediately
 	// start the next stream when toolUse resolves, before our finally runs.

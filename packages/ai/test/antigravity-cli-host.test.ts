@@ -3,9 +3,11 @@ import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { streamAntigravityCli } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
+import { setAgyHostFactory, streamAntigravityCli } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
 import * as agyBinary from "@oh-my-pi/pi-ai/providers/antigravity-cli/binary";
 import * as agyCredentials from "@oh-my-pi/pi-ai/providers/antigravity-cli/credentials";
+import { drainAgySideCleanups } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
+import { postmortem } from "@oh-my-pi/pi-utils";
 import {
 	conversationStorePath,
 	readConversationCheckpoint,
@@ -13,6 +15,7 @@ import {
 import {
 	AgyHost,
 	type AgyConnection,
+	type AgyHostOptions,
 	type AgyTransport,
 	type AgyTransportOptions,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
@@ -42,6 +45,8 @@ class FakeTransport implements AgyTransport {
 	readonly #exit = Promise.withResolvers<number>();
 	readonly exited = this.#exit.promise;
 	closed = false;
+	/** When set, close() stops the process but leaves exit pending until finishExit(). */
+	holdExit = false;
 
 	constructor(connection: AgyConnection) {
 		this.connection = connection;
@@ -49,6 +54,10 @@ class FakeTransport implements AgyTransport {
 
 	close(): void {
 		this.closed = true;
+		if (!this.holdExit) this.#exit.resolve(0);
+	}
+
+	finishExit(): void {
 		this.#exit.resolve(0);
 	}
 }
@@ -60,6 +69,7 @@ class Harness {
 	readonly loadSessions: string[] = [];
 	readonly sessions: string[] = [];
 	readonly geminiDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-host-test-"));
+	delayExit = false;
 
 	schedule = (delayMs: number, callback: () => void): FakeTimer => {
 		const timer: FakeTimer = { delayMs, callback, cancelled: false, cancel: () => (timer.cancelled = true) };
@@ -91,6 +101,7 @@ class Harness {
 			cancel: async () => ({}),
 		} as unknown as AgyConnection;
 		const transport = new FakeTransport(connection);
+		transport.holdExit = this.delayExit;
 		this.transports.push(transport);
 		return Promise.resolve(transport);
 	};
@@ -153,15 +164,28 @@ interface SideTurn {
 
 describe("antigravity-cli side-request release", () => {
 	/** Point the provider at the harness directory and skip on-disk account setup. */
-	function providerHarness(): { harness: Harness; restore(): void } {
+	function providerHarness(overrides?: {
+		startTransport?: AgyHostOptions["startTransport"];
+		cancelTimeoutMs?: number;
+	}): { harness: Harness; restore(): void } {
 		const harness = new Harness();
 		const directory = vi.spyOn(agyBinary, "agyGeminiDir").mockReturnValue(harness.geminiDir);
 		const account = vi.spyOn(agyCredentials, "agyCredentialKey").mockImplementation(value => value);
 		const version = vi.spyOn(agyCredentials, "agyCredentialVersion").mockReturnValue("1");
 		const stage = vi.spyOn(agyCredentials, "stageAgyCredentials").mockResolvedValue(undefined);
+		const restoreFactory = setAgyHostFactory(
+			(dir, options) =>
+				new AgyHost(dir, {
+					...options,
+					startTransport: overrides?.startTransport ?? harness.startTransport,
+					schedule: harness.schedule,
+					...(overrides?.cancelTimeoutMs !== undefined ? { cancelTimeoutMs: overrides.cancelTimeoutMs } : {}),
+				}),
+		);
 		return {
 			harness,
 			restore() {
+				restoreFactory();
 				directory.mockRestore();
 				account.mockRestore();
 				version.mockRestore();
@@ -183,7 +207,6 @@ describe("antigravity-cli side-request release", () => {
 			sessionId,
 			parentSessionId,
 			providerSessionState: states,
-			host: { startTransport: harness.startTransport, schedule: harness.schedule },
 			[field]: account,
 		}).result();
 	}
@@ -268,14 +291,15 @@ describe("antigravity-cli side-request release", () => {
 		const { harness, restore } = providerHarness();
 		const states = new Map<string, ProviderSessionState>();
 		try {
-			const { history, mainStore, sideHost, forkStore } = await runMainAndSide(harness, states);
+			const { history, mainStore, forkStore } = await runMainAndSide(harness, states);
 			await streamRequest(harness, states, [...history, user("predict my next message")], SECOND, SIDE_ID, MAIN_ID);
 			expect(states.has(sessionKey(FIRST, SIDE_ID))).toBe(false);
 			const rotatedHost = states.get(sessionKey(SECOND, SIDE_ID));
 			if (!(rotatedHost instanceof AgyHost)) throw new Error("The retry did not retain its side-request host");
 			expect(harness.transports.map(transport => transport.closed)).toEqual([false, true, false]);
 
-			await sideHost.close();
+			// The switch already started cleanup. Waiting here must not ask for it again.
+			await drainAgySideCleanups();
 			expect(fs.existsSync(forkStore)).toBe(false);
 			expect(fs.existsSync(`${forkStore}.checkpoints`)).toBe(false);
 			expect(fs.existsSync(mainStore)).toBe(true);
@@ -307,6 +331,67 @@ describe("antigravity-cli side-request release", () => {
 			expect(fs.existsSync(mainStore)).toBe(true);
 			expect(fs.existsSync(`${mainStore}.checkpoints`)).toBe(true);
 		} finally {
+			await closeHosts(states);
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+			restore();
+		}
+	});
+
+	it("does not close a longer session id that only shares the ending", async () => {
+		const { harness, restore } = providerHarness();
+		const states = new Map<string, ProviderSessionState>();
+		const shorter = "side:1";
+		try {
+			const { forkStore, sideHost } = await runMainAndSide(harness, states);
+			await streamRequest(harness, states, [user("other request")], FIRST, shorter, "other-parent");
+			expect(states.get(sessionKey(FIRST, SIDE_ID))).toBe(sideHost);
+			expect(harness.transports[1]?.closed).toBe(false);
+			expect(fs.existsSync(forkStore)).toBe(true);
+			expect(states.has(sessionKey(FIRST, shorter))).toBe(true);
+
+			await streamRequest(harness, states, [user("other request")], SECOND, shorter, "other-parent");
+			expect(states.has(sessionKey(FIRST, shorter))).toBe(false);
+			expect(states.get(sessionKey(FIRST, SIDE_ID))).toBe(sideHost);
+			expect(fs.existsSync(forkStore)).toBe(true);
+		} finally {
+			await closeHosts(states);
+			await drainAgySideCleanups();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+			restore();
+		}
+	});
+
+	it("still removes the copy when agy exits after the caller has stopped waiting", async () => {
+		const cancelTimeoutMs = 40;
+		const { harness, restore } = providerHarness({ cancelTimeoutMs });
+		harness.delayExit = true;
+		const states = new Map<string, ProviderSessionState>();
+		const registered = vi.spyOn(postmortem, "register");
+		try {
+			const { forkStore, mainStore, sideHost } = await runMainAndSide(harness, states);
+			expect(fs.existsSync(forkStore)).toBe(true);
+
+			// The app drops the returned promise, the same way a finished side request does.
+			for (const state of states.values()) state.releaseSession?.(SIDE_ID);
+			expect(states.has(sessionKey(FIRST, SIDE_ID))).toBe(false);
+			expect(fs.existsSync(forkStore)).toBe(true);
+			const shutdown = registered.mock.calls.find(call => call[0] === "antigravity-cli-side-cleanup")?.[1];
+			if (!shutdown) throw new Error("Side-request cleanup was not registered for shutdown");
+
+			harness.timers.find(timer => timer.delayMs === cancelTimeoutMs && !timer.cancelled)?.callback();
+			expect(fs.existsSync(forkStore)).toBe(true);
+
+			// A second close must not replace the still-running removal with a failed wait.
+			sideHost.close();
+			for (const transport of harness.transports) transport.finishExit();
+			await shutdown(postmortem.Reason.EXIT);
+			expect(fs.existsSync(forkStore)).toBe(false);
+			expect(fs.existsSync(`${forkStore}.checkpoints`)).toBe(false);
+			expect(fs.existsSync(mainStore)).toBe(true);
+		} finally {
+			for (const transport of harness.transports) transport.finishExit();
+			await drainAgySideCleanups();
+			registered.mockRestore();
 			await closeHosts(states);
 			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
 			restore();
