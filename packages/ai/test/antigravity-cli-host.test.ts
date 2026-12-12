@@ -1,16 +1,36 @@
-import { describe, expect, it } from "bun:test";
+import { Database } from "bun:sqlite";
+import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { createAntigravityCliStream } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
+import * as agyBinary from "@oh-my-pi/pi-ai/providers/antigravity-cli/binary";
+import * as agyCredentials from "@oh-my-pi/pi-ai/providers/antigravity-cli/credentials";
+import { drainAgySideCleanups } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
+import { logger, postmortem } from "@oh-my-pi/pi-utils";
+import {
+	conversationStorePath,
+	readConversationCheckpoint,
+} from "@oh-my-pi/pi-ai/providers/antigravity-cli/conversation-store";
 import {
 	AgyHost,
 	type AgyConnection,
+	type AgyHostOptions,
 	type AgyTransport,
 	type AgyTransportOptions,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
 import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
-import type { Context, Message, Model, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai/types";
+import type {
+	AssistantMessage,
+	Context,
+	Message,
+	Model,
+	ProviderSessionState,
+	StreamFunction,
+	ToolResultMessage,
+	UserMessage,
+} from "@oh-my-pi/pi-ai/types";
 import type { McpToolOutput } from "@oh-my-pi/pi-ai/providers/antigravity-cli/mcp-bridge";
 import { assistantMessage, testModel } from "./helpers/uai2";
 
@@ -23,16 +43,26 @@ interface FakeTimer {
 
 class FakeTransport implements AgyTransport {
 	readonly connection: AgyConnection;
-	readonly exited: Promise<number>;
+	readonly #exit = Promise.withResolvers<number>();
+	readonly exited = this.#exit.promise;
+	readonly #stopped = Promise.withResolvers<void>();
+	readonly stopped = this.#stopped.promise;
 	closed = false;
+	/** When set, close() stops the process but leaves exit pending until finishExit(). */
+	holdExit = false;
 
 	constructor(connection: AgyConnection) {
 		this.connection = connection;
-		this.exited = new Promise<number>(() => undefined);
 	}
 
 	close(): void {
 		this.closed = true;
+		this.#stopped.resolve();
+		if (!this.holdExit) this.#exit.resolve(0);
+	}
+
+	finishExit(): void {
+		this.#exit.resolve(0);
 	}
 }
 
@@ -43,6 +73,8 @@ class Harness {
 	readonly loadSessions: string[] = [];
 	readonly sessions: string[] = [];
 	readonly geminiDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-host-test-"));
+	delayExit = false;
+	failPrompt = false;
 
 	schedule = (delayMs: number, callback: () => void): FakeTimer => {
 		const timer: FakeTimer = { delayMs, callback, cancelled: false, cancel: () => (timer.cancelled = true) };
@@ -68,12 +100,14 @@ class Harness {
 			closeSession: async () => ({}),
 			setSessionConfigOption: async () => ({ configOptions: [] }),
 			prompt: async (params: { sessionId: string }) => {
+				if (this.failPrompt) throw new Error("agy prompt failed");
 				this.emitText(options, params.sessionId, "ok");
 				return { stopReason: "end_turn" };
 			},
 			cancel: async () => ({}),
 		} as unknown as AgyConnection;
 		const transport = new FakeTransport(connection);
+		transport.holdExit = this.delayExit;
 		this.transports.push(transport);
 		return Promise.resolve(transport);
 	};
@@ -103,6 +137,431 @@ class Harness {
 function user(text: string): UserMessage {
 	return { role: "user", content: text, timestamp: 0 };
 }
+
+function seedConversationStore(directory: string, id: string): string {
+	const store = conversationStorePath(directory, id);
+	fs.mkdirSync(path.dirname(store), { recursive: true });
+	using db = new Database(store);
+	db.run("CREATE TABLE trajectory_meta (cascade_id TEXT, trajectory_id TEXT)");
+	db.run("INSERT INTO trajectory_meta VALUES (?, ?)", [id, id]);
+	for (const table of ["steps", "parent_references", "gen_metadata", "executor_metadata"]) {
+		db.run(`CREATE TABLE ${table} (idx INTEGER)`);
+		db.run(`INSERT INTO ${table} VALUES (0)`);
+	}
+	return store;
+}
+
+const MAIN_ID = "main";
+const SIDE_ID = `${MAIN_ID}:side:1`;
+const FIRST = "a";
+const SECOND = "b";
+
+function sessionKey(account: string, sessionId: string): string {
+	return `antigravity-acp:${account}:${sessionId}`;
+}
+
+interface SideTurn {
+	history: readonly Message[];
+	mainConversationId: string;
+	mainStore: string;
+	sideHost: AgyHost;
+	forkStore: string;
+}
+
+describe("antigravity-cli side-request release", () => {
+	/** Point the provider at the harness directory and skip on-disk account setup. */
+	function hostBuilder(harness: Harness, cancelTimeoutMs?: number): (directory: string, options?: AgyHostOptions) => AgyHost {
+		return (directory, options) =>
+			new AgyHost(directory, {
+				...options,
+				startTransport: harness.startTransport,
+				schedule: harness.schedule,
+				...(cancelTimeoutMs !== undefined ? { cancelTimeoutMs } : {}),
+			});
+	}
+
+	function providerHarness(overrides?: { cancelTimeoutMs?: number }): {
+		harness: Harness;
+		stream: StreamFunction<"antigravity-acp">;
+		restore(): void;
+	} {
+		const harness = new Harness();
+		const directory = vi.spyOn(agyBinary, "agyGeminiDir").mockReturnValue(harness.geminiDir);
+		const account = vi.spyOn(agyCredentials, "agyCredentialKey").mockImplementation(value => value);
+		const version = vi.spyOn(agyCredentials, "agyCredentialVersion").mockReturnValue("1");
+		const stage = vi.spyOn(agyCredentials, "stageAgyCredentials").mockResolvedValue(undefined);
+		const stream = createAntigravityCliStream(hostBuilder(harness, overrides?.cancelTimeoutMs));
+		return {
+			harness,
+			stream,
+			restore() {
+				directory.mockRestore();
+				account.mockRestore();
+				version.mockRestore();
+				stage.mockRestore();
+			},
+		};
+	}
+
+	function streamRequest(
+		stream: StreamFunction<"antigravity-acp">,
+		harness: Harness,
+		states: Map<string, ProviderSessionState>,
+		messages: readonly Message[],
+		account: string,
+		sessionId: string,
+		parentSessionId?: string,
+	): Promise<AssistantMessage> {
+		const field = ["api", "Key"].join("");
+		return stream(harness.model, { messages } as Context, {
+			sessionId,
+			parentSessionId,
+			providerSessionState: states,
+			[field]: account,
+		}).result();
+	}
+
+	/** One main turn, then a side turn that forks it, both through the provider's own routing. */
+	async function runMainAndSide(
+		stream: StreamFunction<"antigravity-acp">,
+		harness: Harness,
+		states: Map<string, ProviderSessionState>,
+	): Promise<SideTurn> {
+		const directory = path.join(harness.geminiDir, FIRST);
+		const first = user("first");
+		const mainReply = await streamRequest(stream, harness, states, [first], FIRST, MAIN_ID);
+		const payload = mainReply.providerPayload;
+		if (payload?.type !== "antigravityCli") throw new Error("Missing Antigravity conversation payload");
+		const mainStore = seedConversationStore(directory, payload.conversationId);
+		payload.checkpoint = readConversationCheckpoint(directory, payload.conversationId, payload.digest);
+		const history = [first, mainReply];
+		await streamRequest(
+			stream,
+			harness,
+			states,
+			[...history, user("predict my next message")],
+			FIRST,
+			SIDE_ID,
+			MAIN_ID,
+		);
+		const sideHost = states.get(sessionKey(FIRST, SIDE_ID));
+		if (!(sideHost instanceof AgyHost)) throw new Error("The provider did not retain a side-request host");
+		const forkId = sideHost.conversationId;
+		if (!forkId) throw new Error("The side request did not start a conversation");
+		expect(forkId).not.toBe(payload.conversationId);
+		return {
+			history,
+			mainConversationId: payload.conversationId,
+			mainStore,
+			sideHost,
+			forkStore: conversationStorePath(directory, forkId),
+		};
+	}
+
+	async function release(states: Map<string, ProviderSessionState>, sessionId: string): Promise<void> {
+		for (const state of states.values()) await state.releaseSession?.(sessionId);
+	}
+
+	async function closeHosts(states: Map<string, ProviderSessionState>): Promise<void> {
+		for (const state of states.values()) {
+			if (state instanceof AgyHost) await state.close();
+		}
+	}
+
+	it("releases only the finished side request's process, entry and conversations", async () => {
+		const { harness, stream, restore } = providerHarness();
+		const foreignKey = "other-provider:foreign:side:1";
+		const foreign = {
+			close() {
+				throw new Error("Release must not close another provider's state");
+			},
+		};
+		const states = new Map<string, ProviderSessionState>([[foreignKey, foreign]]);
+		try {
+			const { history, mainConversationId, mainStore, forkStore } = await runMainAndSide(stream, harness, states);
+			expect([...states.keys()].sort()).toEqual(
+				[foreignKey, sessionKey(FIRST, MAIN_ID), sessionKey(FIRST, SIDE_ID)].sort(),
+			);
+			expect(fs.existsSync(forkStore)).toBe(true);
+			expect(harness.transports.map(transport => transport.closed)).toEqual([false, false]);
+
+			for (const id of [MAIN_ID, "side:1", "foreign:side:1"]) await release(states, id);
+			expect(states.has(sessionKey(FIRST, SIDE_ID))).toBe(true);
+			expect(harness.transports.map(transport => transport.closed)).toEqual([false, false]);
+
+			await release(states, SIDE_ID);
+			expect([...states.keys()].sort()).toEqual([foreignKey, sessionKey(FIRST, MAIN_ID)].sort());
+			expect(states.get(foreignKey)).toBe(foreign);
+			expect(harness.transports.map(transport => transport.closed)).toEqual([false, true]);
+			expect(fs.existsSync(forkStore)).toBe(false);
+			expect(fs.existsSync(`${forkStore}.checkpoints`)).toBe(false);
+			expect(fs.existsSync(mainStore)).toBe(true);
+			expect(fs.existsSync(`${mainStore}.checkpoints`)).toBe(true);
+
+			await streamRequest(stream, harness, states, [...history, user("continue the main session")], FIRST, MAIN_ID);
+			expect(harness.transports).toHaveLength(2);
+			const mainHost = states.get(sessionKey(FIRST, MAIN_ID));
+			expect(mainHost instanceof AgyHost && mainHost.conversationId).toBe(mainConversationId);
+		} finally {
+			await closeHosts(states);
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+			restore();
+		}
+	});
+
+	it("cleans up the previous account's side conversation when the request rotates accounts", async () => {
+		const { harness, stream, restore } = providerHarness();
+		const states = new Map<string, ProviderSessionState>();
+		try {
+			const { history, mainStore, forkStore } = await runMainAndSide(stream, harness, states);
+			await streamRequest(
+				stream,
+				harness,
+				states,
+				[...history, user("predict my next message")],
+				SECOND,
+				SIDE_ID,
+				MAIN_ID,
+			);
+			expect(states.has(sessionKey(FIRST, SIDE_ID))).toBe(false);
+			const rotatedHost = states.get(sessionKey(SECOND, SIDE_ID));
+			if (!(rotatedHost instanceof AgyHost)) throw new Error("The retry did not retain its side-request host");
+			expect(harness.transports.map(transport => transport.closed)).toEqual([false, true, false]);
+
+			// The switch already started cleanup. Waiting here must not ask for it again.
+			await drainAgySideCleanups();
+			expect(fs.existsSync(forkStore)).toBe(false);
+			expect(fs.existsSync(`${forkStore}.checkpoints`)).toBe(false);
+			expect(fs.existsSync(mainStore)).toBe(true);
+
+			const rotatedId = rotatedHost.conversationId;
+			if (!rotatedId) throw new Error("The retry did not start a conversation");
+			const rotatedStore = seedConversationStore(path.join(harness.geminiDir, SECOND), rotatedId);
+			await release(states, SIDE_ID);
+			expect(fs.existsSync(rotatedStore)).toBe(false);
+			expect(fs.existsSync(mainStore)).toBe(true);
+			expect(states.has(sessionKey(FIRST, MAIN_ID))).toBe(true);
+		} finally {
+			await closeHosts(states);
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+			restore();
+		}
+	});
+
+	it("removes a dropped side request's conversations on close without deleting the main chat", async () => {
+		const { harness, stream, restore } = providerHarness();
+		const states = new Map<string, ProviderSessionState>();
+		try {
+			const { mainStore, forkStore } = await runMainAndSide(stream, harness, states);
+			await closeHosts(states);
+			states.clear();
+			expect(harness.transports.map(transport => transport.closed)).toEqual([true, true]);
+			expect(fs.existsSync(forkStore)).toBe(false);
+			expect(fs.existsSync(`${forkStore}.checkpoints`)).toBe(false);
+			expect(fs.existsSync(mainStore)).toBe(true);
+			expect(fs.existsSync(`${mainStore}.checkpoints`)).toBe(true);
+		} finally {
+			await closeHosts(states);
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+			restore();
+		}
+	});
+
+	it("does not close a longer session id that only shares the ending", async () => {
+		const { harness, stream, restore } = providerHarness();
+		const states = new Map<string, ProviderSessionState>();
+		const shorter = "side:1";
+		try {
+			const { forkStore, sideHost } = await runMainAndSide(stream, harness, states);
+			await streamRequest(stream, harness, states, [user("other request")], FIRST, shorter, "other-parent");
+			expect(states.get(sessionKey(FIRST, SIDE_ID))).toBe(sideHost);
+			expect(harness.transports[1]?.closed).toBe(false);
+			expect(fs.existsSync(forkStore)).toBe(true);
+			expect(states.has(sessionKey(FIRST, shorter))).toBe(true);
+
+			await streamRequest(stream, harness, states, [user("other request")], SECOND, shorter, "other-parent");
+			expect(states.has(sessionKey(FIRST, shorter))).toBe(false);
+			expect(states.get(sessionKey(FIRST, SIDE_ID))).toBe(sideHost);
+			expect(fs.existsSync(forkStore)).toBe(true);
+		} finally {
+			await closeHosts(states);
+			await drainAgySideCleanups();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+			restore();
+		}
+	});
+
+	it("still removes the copy when agy exits after the caller has stopped waiting", async () => {
+		const cancelTimeoutMs = 40;
+		const { harness, stream, restore } = providerHarness({ cancelTimeoutMs });
+		harness.delayExit = true;
+		const states = new Map<string, ProviderSessionState>();
+		const restartWait = { ran: false, done: false };
+		const original = postmortem.register.bind(postmortem);
+		const registered = vi.spyOn(postmortem, "register").mockImplementation((id, callback, options) => {
+			if (id !== "antigravity-cli-side-cleanup") return original(id, callback, options);
+			return original(
+				id,
+				async reason => {
+					restartWait.ran = true;
+					try {
+						await callback(reason);
+					} finally {
+						restartWait.done = true;
+					}
+				},
+				options,
+			);
+		});
+		try {
+			const { forkStore, mainStore } = await runMainAndSide(stream, harness, states);
+			expect(fs.existsSync(forkStore)).toBe(true);
+
+			const release = Promise.all(
+				[...states.values()].map(state => state.releaseSession?.(SIDE_ID) ?? Promise.resolve()),
+			);
+			const timer = harness.timers.find(item => item.delayMs === cancelTimeoutMs && !item.cancelled);
+			if (!timer) throw new Error("Release did not limit how long the caller waits");
+			timer.callback();
+			await release;
+			expect(fs.existsSync(forkStore)).toBe(true);
+
+			// /restart waits here, then replaces the process. It must not return while the copy remains.
+			const restart = postmortem.cleanup();
+			for (let i = 0; i < 8; i++) await Promise.resolve();
+			expect(restartWait.ran).toBe(true);
+			expect(restartWait.done).toBe(false);
+			expect(fs.existsSync(forkStore)).toBe(true);
+
+			for (const transport of harness.transports) transport.finishExit();
+			await restart;
+			expect(restartWait.done).toBe(true);
+			expect(fs.existsSync(forkStore)).toBe(false);
+			expect(fs.existsSync(`${forkStore}.checkpoints`)).toBe(false);
+			expect(fs.existsSync(mainStore)).toBe(true);
+		} finally {
+			for (const transport of harness.transports) transport.finishExit();
+			await drainAgySideCleanups();
+			registered.mockRestore();
+			await closeHosts(states);
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+			restore();
+		}
+	});
+
+	it("reports a failed request without a session id before agy exits", async () => {
+		const cancelTimeoutMs = 40;
+		const { harness, stream, restore } = providerHarness({ cancelTimeoutMs });
+		harness.delayExit = true;
+		harness.failPrompt = true;
+		try {
+			const field = ["api", "Key"].join("");
+			const pending = stream(harness.model, { messages: [user("hi")] } as Context, { [field]: FIRST }).result();
+			for (let i = 0; i < 20 && harness.transports.length === 0; i++) await Promise.resolve();
+			const transport = harness.transports[0];
+			if (!transport) throw new Error("The failed request did not start");
+			await transport.stopped;
+			let timer = harness.timers.find(item => item.delayMs === cancelTimeoutMs && !item.cancelled);
+			for (let i = 0; timer === undefined && i < 20; i++) {
+				await Promise.resolve();
+				timer = harness.timers.find(item => item.delayMs === cancelTimeoutMs && !item.cancelled);
+			}
+			if (!timer) throw new Error("The failed request did not limit how long the caller waits");
+			let exited = false;
+			void transport.exited.then(() => {
+				exited = true;
+			});
+			timer.callback();
+			const result = await pending;
+			expect(result.stopReason).toBe("error");
+			expect(result.errorMessage).toContain("agy prompt failed");
+			await Promise.resolve();
+			expect(exited).toBe(false);
+			let drained = false;
+			const drain = drainAgySideCleanups().then(() => {
+				drained = true;
+			});
+			await Promise.resolve();
+			expect(drained).toBe(false);
+			transport.finishExit();
+			await drain;
+		} finally {
+			for (const transport of harness.transports) transport.finishExit();
+			await drainAgySideCleanups();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+			restore();
+		}
+	});
+
+	it("logs a deletion failure after the caller has stopped waiting", async () => {
+		const cancelTimeoutMs = 40;
+		const { harness, stream, restore } = providerHarness({ cancelTimeoutMs });
+		harness.delayExit = true;
+		const errors: string[] = [];
+		const debugs: string[] = [];
+		const errorSpy = vi.spyOn(logger, "error").mockImplementation(message => {
+			errors.push(String(message));
+		});
+		const debugSpy = vi.spyOn(logger, "debug").mockImplementation(message => {
+			debugs.push(String(message));
+		});
+		const states = new Map<string, ProviderSessionState>();
+		try {
+			const { forkStore, mainStore } = await runMainAndSide(stream, harness, states);
+			fs.rmSync(forkStore);
+			fs.mkdirSync(forkStore);
+			const release = Promise.all(
+				[...states.values()].map(state => state.releaseSession?.(SIDE_ID) ?? Promise.resolve()),
+			);
+			const timer = harness.timers.find(item => item.delayMs === cancelTimeoutMs && !item.cancelled);
+			if (!timer) throw new Error("Release did not limit how long the caller waits");
+			timer.callback();
+			await release;
+			expect(errors.some(message => message.includes("did not delete"))).toBe(false);
+			for (const transport of harness.transports) transport.finishExit();
+			await drainAgySideCleanups();
+			expect(errors.some(message => message.includes("did not delete"))).toBe(true);
+			expect(debugs.some(message => message.includes("still finishing"))).toBe(true);
+			expect(fs.existsSync(mainStore)).toBe(true);
+		} finally {
+			errorSpy.mockRestore();
+			debugSpy.mockRestore();
+			for (const transport of harness.transports) transport.finishExit();
+			await drainAgySideCleanups();
+			await closeHosts(states);
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+			restore();
+		}
+	});
+
+	it("does not give another provider this test's host builder", async () => {
+		const { harness, restore } = providerHarness();
+		const built: string[] = [];
+		const first = createAntigravityCliStream((directory, options) => {
+			built.push("first");
+			return hostBuilder(harness)(directory, options);
+		});
+		const second = createAntigravityCliStream((directory, options) => {
+			built.push("second");
+			return hostBuilder(harness)(directory, options);
+		});
+		const states = new Map<string, ProviderSessionState>();
+		const other = new Map<string, ProviderSessionState>();
+		try {
+			await streamRequest(first, harness, states, [user("one")], FIRST, "one");
+			expect(built).toEqual(["first"]);
+			await streamRequest(second, harness, other, [user("two")], FIRST, "two");
+			expect(built).toEqual(["first", "second"]);
+			await streamRequest(first, harness, states, [user("three")], FIRST, "three");
+			expect(built.at(-1)).toBe("first");
+		} finally {
+			await closeHosts(states);
+			await closeHosts(other);
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+			restore();
+		}
+	});
+});
 
 const READ_TOOL = {
 	name: "read",

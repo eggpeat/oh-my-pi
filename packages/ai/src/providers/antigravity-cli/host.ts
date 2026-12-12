@@ -4,7 +4,7 @@
  * prompt before releasing its MCP response; the actual late result is sent
  * only in a subsequent prompt. Failed drains kill the process and reseed.
  */
-import { $which, isRecord, logger, stableStringifyJson } from "@oh-my-pi/pi-utils";
+import { $which, isRecord, logger, postmortem, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import {
 	type ContentBlock,
 	type ClientSideConnection,
@@ -59,6 +59,8 @@ const ANNOUNCEMENT_TIMEOUT_MS = 2_000;
 // Leave enough time to force-stop a process that never acknowledges cancellation.
 const HOLD_LIMIT_MS = 165_000;
 const CANCEL_TIMEOUT_MS = 5_000;
+/** Matches the host's own bound: cancellation must finish before the 180s MCP deadline. */
+const SIDE_CLEANUP_SHUTDOWN_WAIT_MS = 180_000;
 // An idle, turn-free ACP process can always be relaunched and reload its disk history.
 const IDLE_STOP_MS = 10 * 60_000;
 const MCP_TOOL_NAME = /\bmcp_ide-tools_(\S+)/;
@@ -117,7 +119,7 @@ export interface AgyTimer {
 /** Clock seam keeps lifecycle tests isolated from global timers. */
 export type AgyScheduler = (delayMs: number, callback: () => void) => AgyTimer;
 
-/** Dependency seam for deterministic ACP lifecycle tests, not an alternative inference API. */
+/** Lifecycle settings and injectable dependencies for one host. */
 export interface AgyHostOptions {
 	startTransport?: (options: AgyTransportOptions) => Promise<AgyTransport>;
 	holdLimitMs?: number;
@@ -127,6 +129,8 @@ export interface AgyHostOptions {
 	/** Stop an idle, turn-free ACP process after this long; disk history reloads on the next turn. */
 	idleStopMs?: number;
 	schedule?: AgyScheduler;
+	/** Map entry owned by an explicitly releasable side session. */
+	sideSession?: { id: string; key: string; states: Map<string, ProviderSessionState> };
 }
 
 interface AgyProcess extends AgyTransport {
@@ -185,8 +189,10 @@ interface Turn {
 /** Owns one ACP process and its live ledger; callers must retain it between tool steps. */
 export class AgyHost implements ProviderSessionState {
 	readonly #geminiDir: string;
-	readonly #options: Required<AgyHostOptions>;
+	readonly #options: Required<Omit<AgyHostOptions, "sideSession">>;
+	readonly #sideSession: AgyHostOptions["sideSession"];
 	readonly #ownedConversations = new Set<string>();
+	#ownedCleanup: Promise<void> | undefined;
 	readonly #exits = new Set<Promise<number>>();
 	#process: AgyProcess | undefined;
 	#conversation: Conversation | undefined;
@@ -208,6 +214,7 @@ export class AgyHost implements ProviderSessionState {
 	/** geminiDir is the account-scoped agy configuration and conversation directory. */
 	constructor(geminiDir: string, options: AgyHostOptions = {}) {
 		this.#geminiDir = geminiDir;
+		this.#sideSession = options.sideSession;
 		this.#options = {
 			startTransport: options.startTransport ?? startTransport,
 			holdLimitMs: options.holdLimitMs ?? HOLD_LIMIT_MS,
@@ -395,24 +402,67 @@ export class AgyHost implements ProviderSessionState {
 		}
 	}
 
-	/** Immediately stop all work and settle promises/timers; retained disk history can still be forked. */
-	close(): void {
+	/**
+	 * Forget this side route immediately. File removal continues after agy exits;
+	 * the returned promise stops waiting at the cancel deadline, and shutdown waits for the files.
+	 */
+	releaseSession(sessionId: string): Promise<void> | undefined {
+		const session = this.#sideSession;
+		if (!session || session.id !== sessionId || session.states.get(session.key) !== this) return;
+		session.states.delete(session.key);
+		return this.close();
+	}
+
+	/**
+	 * Immediately stop all work and settle promises/timers; a main session's retained disk
+	 * history can still be forked. A side request dropped this way (session reset, account
+	 * rotation) also removes its own forks once agy exits. The returned promise stops waiting
+	 * at the cancel deadline; shutdown waits for the files.
+	 */
+	close(): Promise<void> | undefined {
 		this.#cancelIdleStop();
 		this.#fail(new Error("Antigravity CLI session closed"));
 		this.#conversation = undefined;
+		if (!this.#sideSession) return undefined;
+		return this.#callerWait(this.#deleteOwnedConversations());
 	}
 
-	/** Stop first, await process exit, then remove only conversations this host created (never fork sources). */
+	/**
+	 * Stop first, then remove conversations this host created. The caller waits at most the
+	 * cancel deadline; if agy has not exited, deletion continues and quit or restart waits for it.
+	 */
 	async dispose(): Promise<void> {
 		this.close();
-		await withTimeout(
-			Promise.all(this.#exits),
+		await this.#callerWait(this.#deleteOwnedConversations());
+	}
+
+	/**
+	 * Delete this host's own conversations once agy actually exits, at most once.
+	 * The caller's wait is bounded separately; a late exit still deletes, and shutdown waits for it.
+	 */
+	#deleteOwnedConversations(): Promise<void> {
+		this.#ownedCleanup ??= trackSideCleanup(
+			(async () => {
+				await Promise.all(this.#exits);
+				await Promise.all([...this.#ownedConversations].map(id => deleteConversation(this.#geminiDir, id)));
+				this.#ownedConversations.clear();
+			})(),
+		);
+		return this.#ownedCleanup;
+	}
+
+	/** Give up waiting for the caller, without cancelling the cleanup itself. */
+	#callerWait(cleanup: Promise<void>): Promise<void> {
+		return withTimeout(
+			cleanup,
 			this.#options.cancelTimeoutMs,
 			"Antigravity CLI did not exit",
 			this.#options.schedule,
-		);
-		await Promise.all([...this.#ownedConversations].map(id => deleteConversation(this.#geminiDir, id)));
-		this.#ownedConversations.clear();
+		).catch(error => {
+			// A deletion failure is logged by the tracker, including after this wait has already ended.
+			if (!(error instanceof Error) || error.message !== "Antigravity CLI did not exit") return;
+			logger.debug("Antigravity CLI side session cleanup is still finishing", { error: error.message });
+		});
 	}
 
 	async #setup<T>(operation: Promise<T>): Promise<T> {
@@ -1082,4 +1132,34 @@ async function withTimeout<T>(operation: Promise<T>, ms: number, message: string
 	} finally {
 		timer.cancel();
 	}
+}
+
+const pendingSideCleanups = new Set<Promise<void>>();
+let cancelSideCleanupDrain: (() => void) | undefined;
+
+/** Wait for side-request file removal already started. Shutdown uses the same wait. */
+export async function drainAgySideCleanups(): Promise<void> {
+	while (pendingSideCleanups.size > 0) await Promise.allSettled(pendingSideCleanups);
+}
+
+function trackSideCleanup(pending: Promise<void>): Promise<void> {
+	// Add before registering: a registration made while exit cleanup runs must find this work pending.
+	pendingSideCleanups.add(pending);
+	// Not exit-only: /restart runs a keep-alive cleanup, then replaces the process on Unix.
+	cancelSideCleanupDrain ??= postmortem.register("antigravity-cli-side-cleanup", () => drainAgySideCleanups(), {
+		deadlineMs: SIDE_CLEANUP_SHUTDOWN_WAIT_MS,
+		waitMessage: "Waiting for a side chat to finish closing",
+	});
+	const settled = () => {
+		pendingSideCleanups.delete(pending);
+		if (pendingSideCleanups.size === 0) {
+			cancelSideCleanupDrain?.();
+			cancelSideCleanupDrain = undefined;
+		}
+	};
+	void pending.then(settled, error => {
+		logger.error("Antigravity CLI did not delete a side chat's copied conversation", { error: String(error) });
+		settled();
+	});
+	return pending;
 }
