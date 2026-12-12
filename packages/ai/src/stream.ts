@@ -1107,7 +1107,14 @@ function streamSimpleRequest<TApi extends Api>(
 		);
 	}
 
-	if (requestOptions.reasoning === Effort.Persistent) {
+	// Persistent is Codex-only. Reject it before dispatch only when the request
+	// will actually think. A forced-off or disabled request never sends the
+	// level, so an unused persistent setting must not fail the turn.
+	if (
+		requestOptions.reasoning === Effort.Persistent &&
+		!requestOptions.disableReasoning &&
+		!requestOptions.forceReasoningOff
+	) {
 		requireSupportedEffort(model, requestOptions.reasoning);
 		if (model.api !== "openai-codex-responses") standardEffort(requestOptions.reasoning);
 	}
@@ -1960,9 +1967,10 @@ function mapOptionsForApi<TApi extends Api>(
 		}
 
 		case "ollama-chat": {
-			// `OllamaChatOptions` carries no forceReasoningOff; fold it.
-			// Skip the effort lookup when thinking is off — an unsupported level
-			// must not throw before think:false can be sent.
+			// The Ollama request builder reads only `disableReasoning`, so fold
+			// `forceReasoningOff` into it. Skip the effort lookup when thinking
+			// is off — an unsupported level must not throw before think:false
+			// can be sent.
 			const thinkingOff = options?.disableReasoning || options?.forceReasoningOff;
 			return castApi<"ollama-chat">({
 				...base,

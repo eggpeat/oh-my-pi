@@ -17,7 +17,7 @@
 - Fixed the OpenAI-compatible Responses gateway's `response.completed` output using different item IDs than the streamed `response.output_item.done` events.
 - Fixed OpenRouter side requests (composer predictions, idle recaps) missing the conversation's prompt cache: they now send the parent conversation's `session_id`, so sticky routing reaches the cache-warm provider ([#22582](https://github.com/can1357/oh-my-pi/pull/22582) by [@serverinspector](https://github.com/serverinspector)).
 - Fixed completed streaming text blocks appearing cut off when secrets are configured and the provider pauses before its next event ([#22608](https://github.com/can1357/oh-my-pi/issues/22608)).
-- Google budget-thinking requests (such as Gemini 2.5 with reasoning on) now honor a configured service tier (`priority` or `flex`) instead of silently using the default tier. Ollama and Devin requests now honor an external scratchpad by turning native thinking off, including when the requested thinking level is not one the model supports ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- Google budget-thinking requests (such as Gemini 2.5 with reasoning on) now honor a configured service tier (`priority` or `flex`) instead of silently using the default tier. Ollama and Devin requests now honor an external scratchpad by turning native thinking off, including persistent reasoning and other levels the model does not support ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.5.1] - 2026-12-11
 

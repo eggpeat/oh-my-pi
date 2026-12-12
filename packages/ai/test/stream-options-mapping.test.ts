@@ -78,7 +78,11 @@ const ollama = modelFixture({
 	thinking: { mode: "effort", efforts: [Effort.High] },
 });
 
-async function captureOllamaThink(options: { reasoning: Effort; forceReasoningOff?: boolean }): Promise<unknown> {
+async function captureOllamaThink(options: {
+	reasoning: Effort;
+	forceReasoningOff?: boolean;
+	disableReasoning?: boolean;
+}): Promise<unknown> {
 	let body: { think?: unknown } | undefined;
 	const fetch: FetchImpl = async (_url, init) => {
 		body = JSON.parse(requestBodyText(init) ?? "{}");
@@ -96,6 +100,14 @@ describe("ollama-chat option mapping", () => {
 
 	it("sends think false for a forced-off request whose level the model does not support", async () => {
 		expect(await captureOllamaThink({ reasoning: Effort.Low, forceReasoningOff: true })).toBe(false);
+	});
+
+	it("sends think false for a forced-off persistent request", async () => {
+		expect(await captureOllamaThink({ reasoning: Effort.Persistent, forceReasoningOff: true })).toBe(false);
+	});
+
+	it("sends think false for a disabled persistent request", async () => {
+		expect(await captureOllamaThink({ reasoning: Effort.Persistent, disableReasoning: true })).toBe(false);
 	});
 
 	it("sends the effort level when forceReasoningOff is unset", async () => {
@@ -148,6 +160,12 @@ async function captureDevinChatModelUid(options: { reasoning: Effort; forceReaso
 describe("devin-agent option mapping", () => {
 	it("resolves the non-thinking wire SKU when forceReasoningOff is set", async () => {
 		expect(await captureDevinChatModelUid({ reasoning: Effort.High, forceReasoningOff: true })).toBe(
+			"devin-base-sku",
+		);
+	});
+
+	it("resolves the non-thinking wire SKU for a forced-off persistent request", async () => {
+		expect(await captureDevinChatModelUid({ reasoning: Effort.Persistent, forceReasoningOff: true })).toBe(
 			"devin-base-sku",
 		);
 	});
