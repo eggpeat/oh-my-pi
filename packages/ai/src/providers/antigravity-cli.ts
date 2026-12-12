@@ -11,13 +11,15 @@ import type { Context, Model, ProviderSessionState, StreamFunction, StreamOption
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { agyGeminiDir } from "./antigravity-cli/binary";
 import { agyCredentialKey, agyCredentialVersion, stageAgyCredentials } from "./antigravity-cli/credentials";
-import { AgyHost } from "./antigravity-cli/host";
+import { AgyHost, type AgyHostOptions } from "./antigravity-cli/host";
 import { StepWriter } from "./antigravity-cli/step-writer";
 
 /** Per-request settings supported by the ACP transport. */
 export interface AntigravityCliOptions extends StreamOptions {
 	/** Selected model's native `thought_level`. */
 	reasoning?: StandardEffort;
+	/** Host lifecycle seams (transport, timers) for provider-level lifecycle tests. */
+	host?: Omit<AgyHostOptions, "sideSession">;
 }
 
 interface RetainedHost {
@@ -99,12 +101,13 @@ async function runStep(
 				sessionId !== undefined && parentSessionId !== undefined && sessionId !== parentSessionId
 					? { id: sessionId, key, states: sessions }
 					: undefined;
-			host = new AgyHost(directory, { sideSession });
+			host = new AgyHost(directory, { ...options.host, sideSession });
 			sessions.set(key, host);
 		}
 		// Account rotation or a helper stream must not leave the previous account's
 		// ACP process resident for this session; close() kills the process but keeps
-		// the on-disk history forkable for a later restore.
+		// the main session's on-disk history forkable for a later restore, while a
+		// side request's host also drops the forks it created on the old account.
 		for (const [candidate, state] of sessions) {
 			if (candidate !== key && isSessionKey(candidate, sessionId ?? "default") && state instanceof AgyHost) {
 				sessions.delete(candidate);
@@ -133,7 +136,7 @@ async function runStep(
 	const retained = implicitSessions.get(implicitKey);
 	clearTimeout(retained?.idle);
 	delete retained?.idleSince;
-	const host = retained?.host ?? new AgyHost(directory);
+	const host = retained?.host ?? new AgyHost(directory, options.host);
 	const entry = retained ?? { host, account };
 	// Register before publishing any terminal event: callers can immediately
 	// start the next stream when toolUse resolves, before our finally runs.

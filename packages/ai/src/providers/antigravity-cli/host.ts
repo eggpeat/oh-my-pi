@@ -190,6 +190,7 @@ export class AgyHost implements ProviderSessionState {
 	readonly #options: Required<Omit<AgyHostOptions, "sideSession">>;
 	readonly #sideSession: AgyHostOptions["sideSession"];
 	readonly #ownedConversations = new Set<string>();
+	#ownedCleanup: Promise<void> | undefined;
 	readonly #exits = new Set<Promise<number>>();
 	#process: AgyProcess | undefined;
 	#conversation: Conversation | undefined;
@@ -409,24 +410,41 @@ export class AgyHost implements ProviderSessionState {
 		});
 	}
 
-	/** Immediately stop all work and settle promises/timers; retained disk history can still be forked. */
-	close(): void {
+	/**
+	 * Immediately stop all work and settle promises/timers; a main session's retained disk
+	 * history can still be forked. A side request can also be dropped this way (session reset,
+	 * account rotation) before its release arrives, so its own forks are removed too; the
+	 * returned promise settles once they are gone.
+	 */
+	close(): Promise<void> | undefined {
 		this.#cancelIdleStop();
 		this.#fail(new Error("Antigravity CLI session closed"));
 		this.#conversation = undefined;
+		if (!this.#sideSession) return undefined;
+		return this.#deleteOwnedConversations().catch(error => {
+			logger.debug("Antigravity CLI side session did not clean up cleanly", { error: String(error) });
+		});
 	}
 
 	/** Stop first, await process exit, then remove only conversations this host created (never fork sources). */
 	async dispose(): Promise<void> {
 		this.close();
-		await withTimeout(
-			Promise.all(this.#exits),
-			this.#options.cancelTimeoutMs,
-			"Antigravity CLI did not exit",
-			this.#options.schedule,
-		);
-		await Promise.all([...this.#ownedConversations].map(id => deleteConversation(this.#geminiDir, id)));
-		this.#ownedConversations.clear();
+		await this.#deleteOwnedConversations();
+	}
+
+	/** Delete this host's own conversations once agy exits, at most once; fork sources stay on disk. */
+	#deleteOwnedConversations(): Promise<void> {
+		this.#ownedCleanup ??= (async () => {
+			await withTimeout(
+				Promise.all(this.#exits),
+				this.#options.cancelTimeoutMs,
+				"Antigravity CLI did not exit",
+				this.#options.schedule,
+			);
+			await Promise.all([...this.#ownedConversations].map(id => deleteConversation(this.#geminiDir, id)));
+			this.#ownedConversations.clear();
+		})();
+		return this.#ownedCleanup;
 	}
 
 	async #setup<T>(operation: Promise<T>): Promise<T> {
