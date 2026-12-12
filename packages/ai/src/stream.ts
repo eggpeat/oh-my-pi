@@ -54,6 +54,7 @@ import { type GitLabDuoWorkflowOptions, streamGitLabDuoWorkflow } from "./provid
 import type { GoogleOptions } from "./providers/google";
 import { getVertexAccessToken } from "./providers/google-auth";
 import type { GoogleInteractionsOptions } from "./providers/google-interactions";
+import type { GoogleSharedStreamOptions } from "./providers/google-shared";
 import type { GoogleVertexOptions } from "./providers/google-vertex";
 import { streamKimi } from "./providers/kimi";
 import type { KiroOptions } from "./providers/kiro/stream";
@@ -1462,6 +1463,81 @@ function resolveGoogleThinkingOff<TApi extends Api>(model: Model<TApi>): NonNull
 const castApi = <TApi extends Api>(api: OptionsForApi<TApi>): OptionsForApi<Api> => api as OptionsForApi<Api>;
 
 /**
+ * Shared option mapping for `google-generative-ai` and `google-vertex`: both
+ * transports read the same `GoogleSharedStreamOptions`, so every branch
+ * forwards `serviceTier` (a budget-thinking request must not silently drop it).
+ */
+function mapGoogleOptions<TApi extends Api>(
+	model: Model<TApi>,
+	base: StreamOptions,
+	options?: SimpleStreamOptions,
+): OptionsForApi<Api> {
+	const emit = (extra: GoogleSharedStreamOptions): OptionsForApi<Api> =>
+		castApi<"google-generative-ai">({ ...base, ...extra });
+	// Explicitly disable thinking when reasoning is absent, unsupported, or
+	// replaced by the caller's external scratchpad. Gemini defaults thinking on.
+	const reasoning = options?.reasoning;
+	const thinkingOff = () =>
+		emit({
+			serviceTier: options?.serviceTier,
+			thinking: resolveGoogleThinkingOff(model),
+			toolChoice: mapGoogleToolChoice(options?.toolChoice),
+			cachedContent: options?.cachedContent,
+		});
+	if (!reasoning || !model.reasoning || options?.disableReasoning || options?.forceReasoningOff) {
+		return thinkingOff();
+	}
+
+	const googleModel = model as Model<"google-generative-ai">;
+	const effort = standardEffort(requireSupportedEffort(googleModel, reasoning));
+
+	// Gemini 3+ models use thinkingLevel exclusively instead of thinkingBudget.
+	// https://ai.google.dev/gemini-api/docs/thinking#set-budget
+	if (googleModel.thinking?.mode === "google-level") {
+		return emit({
+			// Caller's maxTokens is desired output; Gemini counts thinking against the cap.
+			maxTokens: googleMaxOutputTokens(
+				base.maxTokens,
+				model,
+				googleThinkingHeadroom(model, effort, options?.thinkingBudgets),
+			),
+			serviceTier: options?.serviceTier,
+			thinking: {
+				enabled: true,
+				level: mapEffortToGoogleThinkingLevel(effort, googleModel),
+			},
+			hideThinkingSummary: options?.hideThinkingSummary,
+			toolChoice: mapGoogleToolChoice(options?.toolChoice),
+			cachedContent: options?.cachedContent,
+		});
+	}
+
+	const requestedBudget = getGoogleBudget(googleModel, effort, options?.thinkingBudgets);
+	const maxTokens = googleMaxOutputTokens(
+		base.maxTokens,
+		model,
+		requestedBudget > 0 ? requestedBudget : googleThinkingHeadroom(model, effort, options?.thinkingBudgets),
+	);
+	let budgetTokens = requestedBudget;
+	// If not enough room for thinking + output, reduce thinking budget.
+	if (requestedBudget > 0 && maxTokens !== undefined && maxTokens <= requestedBudget) {
+		budgetTokens = maxTokens - MIN_OUTPUT_TOKENS;
+		if (budgetTokens <= 0) return thinkingOff();
+	}
+	return emit({
+		maxTokens,
+		serviceTier: options?.serviceTier,
+		thinking: {
+			enabled: true,
+			budgetTokens,
+		},
+		hideThinkingSummary: options?.hideThinkingSummary,
+		toolChoice: mapGoogleToolChoice(options?.toolChoice),
+		cachedContent: options?.cachedContent,
+	});
+}
+
+/**
  * Mandatory-reasoning endpoints (`thinking.requiresEffort`) reject disabled
  * or omitted thinking ("Reasoning is mandatory for this endpoint and cannot
  * be disabled") — clamp to the lowest supported effort instead.
@@ -1858,137 +1934,11 @@ function mapOptionsForApi<TApi extends Api>(
 				forceReasoningOff: options?.forceReasoningOff,
 			});
 
-		case "google-generative-ai": {
-			// Explicitly disable thinking when reasoning is absent, unsupported, or
-			// replaced by the caller's external scratchpad. Gemini defaults thinking on.
-			const reasoning = options?.reasoning;
-			const thinkingOff = () =>
-				castApi<"google-generative-ai">({
-					...base,
-					serviceTier: options?.serviceTier,
-					thinking: resolveGoogleThinkingOff(model),
-					toolChoice: mapGoogleToolChoice(options?.toolChoice),
-					cachedContent: options?.cachedContent,
-				});
-			if (!reasoning || !model.reasoning || options?.disableReasoning || options?.forceReasoningOff) {
-				return thinkingOff();
-			}
-
-			const googleModel = model as Model<"google-generative-ai">;
-			const effort = standardEffort(requireSupportedEffort(googleModel, reasoning));
-
-			// Gemini 3+ models use thinkingLevel exclusively instead of thinkingBudget.
-			// https://ai.google.dev/gemini-api/docs/thinking#set-budget
-			if (googleModel.thinking?.mode === "google-level") {
-				return castApi<"google-generative-ai">({
-					...base,
-					// Caller's maxTokens is desired output; Gemini counts thinking against the cap.
-					maxTokens: googleMaxOutputTokens(
-						base.maxTokens,
-						model,
-						googleThinkingHeadroom(model, effort, options?.thinkingBudgets),
-					),
-					serviceTier: options?.serviceTier,
-					thinking: {
-						enabled: true,
-						level: mapEffortToGoogleThinkingLevel(effort, googleModel),
-					},
-					hideThinkingSummary: options?.hideThinkingSummary,
-					toolChoice: mapGoogleToolChoice(options?.toolChoice),
-					cachedContent: options?.cachedContent,
-				});
-			}
-
-			const requestedBudget = getGoogleBudget(googleModel, effort, options?.thinkingBudgets);
-			const maxTokens = googleMaxOutputTokens(
-				base.maxTokens,
-				model,
-				requestedBudget > 0 ? requestedBudget : googleThinkingHeadroom(model, effort, options?.thinkingBudgets),
-			);
-			let budgetTokens = requestedBudget;
-			// If not enough room for thinking + output, reduce thinking budget.
-			if (requestedBudget > 0 && maxTokens !== undefined && maxTokens <= requestedBudget) {
-				budgetTokens = maxTokens - MIN_OUTPUT_TOKENS;
-				if (budgetTokens <= 0) return thinkingOff();
-			}
-			return castApi<"google-generative-ai">({
-				...base,
-				maxTokens,
-				thinking: {
-					enabled: true,
-					budgetTokens,
-				},
-				hideThinkingSummary: options?.hideThinkingSummary,
-				toolChoice: mapGoogleToolChoice(options?.toolChoice),
-				cachedContent: options?.cachedContent,
-			});
-		}
-
-		case "google-vertex": {
-			// Explicitly disable thinking when reasoning is absent, unsupported, or
-			// replaced by the caller's external scratchpad.
-			const reasoning = options?.reasoning;
-			const thinkingOff = () =>
-				castApi<"google-vertex">({
-					...base,
-					serviceTier: options?.serviceTier,
-					thinking: resolveGoogleThinkingOff(model),
-					toolChoice: mapGoogleToolChoice(options?.toolChoice),
-					cachedContent: options?.cachedContent,
-				});
-			if (!reasoning || !model.reasoning || options?.disableReasoning || options?.forceReasoningOff) {
-				return thinkingOff();
-			}
-
-			const vertexModel = model as Model<"google-vertex">;
-			const effort = standardEffort(requireSupportedEffort(vertexModel, reasoning));
-			const geminiModel = vertexModel as unknown as Model<"google-generative-ai">;
-
-			if (geminiModel.thinking?.mode === "google-level") {
-				return castApi<"google-vertex">({
-					...base,
-					// Caller's maxTokens is desired output; Gemini counts thinking against the cap.
-					maxTokens: googleMaxOutputTokens(
-						base.maxTokens,
-						model,
-						googleThinkingHeadroom(model, effort, options?.thinkingBudgets),
-					),
-					serviceTier: options?.serviceTier,
-					thinking: {
-						enabled: true,
-						level: mapEffortToGoogleThinkingLevel(effort, model),
-					},
-					hideThinkingSummary: options?.hideThinkingSummary,
-					toolChoice: mapGoogleToolChoice(options?.toolChoice),
-					cachedContent: options?.cachedContent,
-				});
-			}
-
-			const requestedBudget = getGoogleBudget(geminiModel, effort, options?.thinkingBudgets);
-			const maxTokens = googleMaxOutputTokens(
-				base.maxTokens,
-				model,
-				requestedBudget > 0 ? requestedBudget : googleThinkingHeadroom(model, effort, options?.thinkingBudgets),
-			);
-			let budgetTokens = requestedBudget;
-			// If not enough room for thinking + output, reduce thinking budget.
-			if (requestedBudget > 0 && maxTokens !== undefined && maxTokens <= requestedBudget) {
-				budgetTokens = maxTokens - MIN_OUTPUT_TOKENS;
-				if (budgetTokens <= 0) return thinkingOff();
-			}
-			return castApi<"google-vertex">({
-				...base,
-				maxTokens,
-				serviceTier: options?.serviceTier,
-				thinking: {
-					enabled: true,
-					budgetTokens,
-				},
-				hideThinkingSummary: options?.hideThinkingSummary,
-				toolChoice: mapGoogleToolChoice(options?.toolChoice),
-				cachedContent: options?.cachedContent,
-			});
-		}
+		case "google-generative-ai":
+		case "google-vertex":
+			// Both Google transports share one option mapping (mapGoogleOptions),
+			// which forwards serviceTier on every branch, budget-thinking included.
+			return mapGoogleOptions(model, base, options);
 
 		case "google-interactions": {
 			// Gemini cannot turn thinking off; reasoning-off maps to the model's lowest
@@ -2009,13 +1959,18 @@ function mapOptionsForApi<TApi extends Api>(
 			});
 		}
 
-		case "ollama-chat":
+		case "ollama-chat": {
+			// `OllamaChatOptions` carries no forceReasoningOff; fold it.
+			// Skip the effort lookup when thinking is off — an unsupported level
+			// must not throw before think:false can be sent.
+			const thinkingOff = options?.disableReasoning || options?.forceReasoningOff;
 			return castApi<"ollama-chat">({
 				...base,
-				reasoning: resolveOpenAiReasoningEffort(model, options),
-				disableReasoning: options?.disableReasoning,
+				reasoning: thinkingOff ? undefined : resolveOpenAiReasoningEffort(model, options),
+				disableReasoning: thinkingOff,
 				toolChoice: options?.toolChoice,
 			});
+		}
 
 		case "kiro-api":
 			return castApi<"kiro-api">({
@@ -2080,7 +2035,7 @@ function mapOptionsForApi<TApi extends Api>(
 		case "devin-agent": {
 			const devinModel = model as Model<"devin-agent">;
 			const effort =
-				options?.reasoning && !options.disableReasoning
+				options?.reasoning && !options.disableReasoning && !options.forceReasoningOff
 					? requireSupportedEffort(devinModel, options.reasoning)
 					: undefined;
 			return castApi<"devin-agent">({
