@@ -48,6 +48,23 @@ const dump: RawHttpRequestDump = {
 };
 
 describe("HTTP request dumps", () => {
+	it("redacts a fallback credit token in the saved dump and leaves the request body unchanged", () => {
+		const body = {
+			messages: [{ role: "user", content: "frozen prompt" }],
+			fallback_credit_token: "live-credit-token",
+			nested: { fallback_credit_token: "nested-credit-token", keep: "visible" },
+		};
+		const request = { ...dump, body };
+		const payload = buildHttp400DumpPayload(request, new HttpError(400, "400 rejected"), "400 rejected");
+		expect(payload.body).toMatchObject({
+			fallback_credit_token: "[redacted]",
+			nested: { fallback_credit_token: "[redacted]", keep: "visible" },
+		});
+		expect(body.fallback_credit_token).toBe("live-credit-token");
+		expect(body.nested.fallback_credit_token).toBe("nested-credit-token");
+		expect(payload.body).not.toBe(body);
+	});
+
 	it("keeps the request top-level and records the rejection status and message", () => {
 		const message = "400 image exceeds 5 MB limit";
 		const payload = buildHttp400DumpPayload(dump, new HttpError(400, message), message);

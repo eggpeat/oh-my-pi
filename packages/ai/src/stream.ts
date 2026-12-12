@@ -1587,6 +1587,8 @@ const STREAM_OPTION_ROUTE = {
 	include: "base",
 	providerRetryWait: "base",
 	fallbackCreditRedemption: "base",
+	// A side request with the same session id must plan effort on a copy, or it rewrites the main session.
+	forkEffortControls: "base",
 
 	providerOptions: "branch",
 	promptCache: "branch",
@@ -1599,8 +1601,6 @@ const STREAM_OPTION_ROUTE = {
 	loopGuard: "outside",
 	thinkingCapabilityDbPath: "outside",
 	waitForTerminalDrain: "outside",
-	// Compaction passes this to the Responses and Codex builders directly.
-	forkEffortControls: "outside",
 } as const satisfies Record<keyof StreamOptions, "base" | "branch" | "outside">;
 
 type BaseStreamOption = {

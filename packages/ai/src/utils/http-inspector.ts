@@ -300,11 +300,43 @@ export function rewriteClinePassError(errorMessage: string, provider: string): s
 	return errorMessage;
 }
 
+/**
+ * Copy of a dump body with `fallback_credit_token` replaced. The request object
+ * is left alone: the provider still has to send the live token, and the dump
+ * holds a reference to that same body.
+ */
+function redactFallbackCreditToken(body: unknown): unknown {
+	if (Array.isArray(body)) {
+		let changed = false;
+		const next = body.map(item => {
+			const redacted = redactFallbackCreditToken(item);
+			if (redacted !== item) changed = true;
+			return redacted;
+		});
+		return changed ? next : body;
+	}
+	if (!isRecord(body)) return body;
+	let changed = false;
+	const next: Record<string, unknown> = {};
+	for (const [key, value] of Object.entries(body)) {
+		if (key === "fallback_credit_token" && value != null) {
+			next[key] = "[redacted]";
+			changed = true;
+			continue;
+		}
+		const redacted = redactFallbackCreditToken(value);
+		if (redacted !== value) changed = true;
+		next[key] = redacted;
+	}
+	return changed ? next : body;
+}
+
 function sanitizeDump(dump: RawHttpRequestDump): RawHttpRequestDump {
 	return {
 		...dump,
 		url: redactUrlQuery(dump.url),
 		headers: redactHeaders(dump.headers),
+		body: redactFallbackCreditToken(dump.body),
 	};
 }
 
