@@ -1523,6 +1523,112 @@ function assertExplicitOpenAIResponsesPromptCacheSupport<TApi extends Api>(
 	);
 }
 
+/**
+ * Where each {@link StreamOptions} field goes through {@link mapOptionsForApi}.
+ * {@link copyClassifiedBaseOptions} copies every `"base"` entry, so a field
+ * classified here is what actually reaches the provider. A new field is a
+ * compile error until it is classified.
+ *
+ * - `base`: copied unchanged onto every provider.
+ * - `branch`: folded or forwarded by an API branch below, or projected by `mapSimpleOptions`.
+ * - `outside`: applied before or after this mapping, or read only by a provider builder
+ *   that callers invoke directly.
+ */
+const STREAM_OPTION_ROUTE = {
+	temperature: "base",
+	topP: "base",
+	topK: "base",
+	minP: "base",
+	presencePenalty: "base",
+	repetitionPenalty: "base",
+	stopSequences: "base",
+	frequencyPenalty: "base",
+	maxTokens: "base",
+	signal: "base",
+	maxHttpAttempts: "base",
+	apiKey: "base",
+	credentialId: "base",
+	oauthIdentity: "base",
+	cacheRetention: "base",
+	anthropicPrefixMismatchBehavior: "base",
+	omitDemotedReasoning: "base",
+	dumpRefusals: "base",
+	anthropicCompaction: "base",
+	userProfileId: "base",
+	headers: "base",
+	initiatorOverride: "base",
+	maxRetryDelayMs: "base",
+	metadata: "base",
+	taskBudget: "base",
+	sessionId: "base",
+	promptCacheKey: "base",
+	statefulResponses: "base",
+	providerSessionState: "base",
+	parentSessionId: "base",
+	minimizeEffort: "base",
+	liveSteering: "base",
+	maxInFlightRequests: "base",
+	beforeDispatch: "base",
+	onPayload: "base",
+	onResponse: "base",
+	onSseEvent: "base",
+	streamFirstEventTimeoutMs: "base",
+	streamIdleTimeoutMs: "base",
+	onProviderRetry: "base",
+	stallSignal: "base",
+	codexSseMaxAttempts: "base",
+	onDiscardedAttempt: "base",
+	acceptEmptyResponse: "base",
+	fetch: "base",
+	execHandlers: "base",
+	anthropicSlowMode: "base",
+	anthropicCacheKeepalive: "base",
+	prewarm: "base",
+	include: "base",
+	providerRetryWait: "base",
+	fallbackCreditRedemption: "base",
+	// A side request with the same session id must plan effort on a copy, or it rewrites the main session.
+	forkEffortControls: "base",
+
+	providerOptions: "branch",
+	promptCache: "branch",
+	storeResponses: "branch",
+	codexAccessPrograms: "branch",
+	forceReasoningOff: "branch",
+	codexCompaction: "branch",
+	cwd: "branch",
+
+	loopGuard: "outside",
+	thinkingCapabilityDbPath: "outside",
+	waitForTerminalDrain: "outside",
+} as const satisfies Record<keyof StreamOptions, "base" | "branch" | "outside">;
+
+type BaseStreamOption = {
+	[K in keyof typeof STREAM_OPTION_ROUTE]: (typeof STREAM_OPTION_ROUTE)[K] extends "base" ? K : never;
+}[keyof typeof STREAM_OPTION_ROUTE];
+
+/** Copies every `"base"` entry of {@link STREAM_OPTION_ROUTE}. `apiKey` and `maxTokens` are not plain copies. */
+function copyClassifiedBaseOptions(
+	options: SimpleStreamOptions | undefined,
+	apiKey: string | undefined,
+	modelMaxTokens: number | null,
+): Pick<StreamOptions, BaseStreamOption> {
+	const forwarded: Record<string, unknown> = {};
+	for (const key of Object.keys(STREAM_OPTION_ROUTE) as (keyof typeof STREAM_OPTION_ROUTE)[]) {
+		if (STREAM_OPTION_ROUTE[key] !== "base") continue;
+		if (key === "apiKey") {
+			forwarded[key] = apiKey ?? (typeof options?.apiKey === "string" ? options.apiKey : undefined);
+			continue;
+		}
+		if (key === "maxTokens") {
+			forwarded[key] = options?.maxTokens ?? modelMaxTokens ?? undefined;
+			continue;
+		}
+		forwarded[key] = options?.[key];
+	}
+	return forwarded as Pick<StreamOptions, BaseStreamOption>;
+}
+
 function mapOptionsForApi<TApi extends Api>(
 	model: Model<TApi>,
 	rawOptions?: SimpleStreamOptions,
@@ -1532,56 +1638,8 @@ function mapOptionsForApi<TApi extends Api>(
 	const reasoningSummary = options?.hideThinkingSummary ? null : options?.reasoningSummary;
 	const simpleProviderOptions = getProviderDefinition(model.provider)?.mapSimpleOptions?.(options ?? {});
 	const base = {
-		temperature: options?.temperature,
-		topP: options?.topP,
-		topK: options?.topK,
-		minP: options?.minP,
-		presencePenalty: options?.presencePenalty,
-		repetitionPenalty: options?.repetitionPenalty,
-		stopSequences: options?.stopSequences,
-		frequencyPenalty: options?.frequencyPenalty,
-		maxTokens: options?.maxTokens ?? model.maxTokens ?? undefined,
-		signal: options?.signal,
-		maxHttpAttempts: options?.maxHttpAttempts,
-		apiKey: apiKey ?? (typeof options?.apiKey === "string" ? options.apiKey : undefined),
-		credentialId: options?.credentialId,
-		oauthIdentity: options?.oauthIdentity,
-		cacheRetention: options?.cacheRetention,
-		headers: options?.headers,
-		initiatorOverride: options?.initiatorOverride,
-		maxRetryDelayMs: options?.maxRetryDelayMs,
-		metadata: options?.metadata,
-		taskBudget: options?.taskBudget,
-		sessionId: options?.sessionId,
-		promptCacheKey: options?.promptCacheKey,
-		streamFirstEventTimeoutMs: options?.streamFirstEventTimeoutMs,
-		streamIdleTimeoutMs: options?.streamIdleTimeoutMs,
-		codexSseMaxAttempts: options?.codexSseMaxAttempts,
-		providerSessionState: options?.providerSessionState,
-		parentSessionId: options?.parentSessionId,
-		statefulResponses: options?.statefulResponses,
-		minimizeEffort: options?.minimizeEffort,
-		liveSteering: options?.liveSteering,
-		maxInFlightRequests: options?.maxInFlightRequests,
-		beforeDispatch: options?.beforeDispatch,
-		onPayload: options?.onPayload,
-		onResponse: options?.onResponse,
-		onSseEvent: options?.onSseEvent,
-		onProviderRetry: options?.onProviderRetry,
-		stallSignal: options?.stallSignal,
-		execHandlers: options?.execHandlers,
-		fetch: options?.fetch,
+		...copyClassifiedBaseOptions(options, apiKey, model.maxTokens),
 		fallbacks: options?.fallbacks,
-		acceptEmptyResponse: options?.acceptEmptyResponse,
-		onDiscardedAttempt: options?.onDiscardedAttempt,
-		anthropicPrefixMismatchBehavior: options?.anthropicPrefixMismatchBehavior,
-		omitDemotedReasoning: options?.omitDemotedReasoning,
-		dumpRefusals: options?.dumpRefusals,
-		anthropicCompaction: options?.anthropicCompaction,
-		anthropicSlowMode: options?.anthropicSlowMode,
-		anthropicCacheKeepalive: options?.anthropicCacheKeepalive,
-		userProfileId: options?.userProfileId,
-		prewarm: options?.prewarm,
 		...simpleProviderOptions,
 	};
 
