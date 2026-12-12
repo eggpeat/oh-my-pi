@@ -1523,6 +1523,89 @@ function assertExplicitOpenAIResponsesPromptCacheSupport<TApi extends Api>(
 	);
 }
 
+/**
+ * Where each {@link StreamOptions} field goes through {@link mapOptionsForApi}.
+ * A new field is a compile error until it is classified, and a `"base"` field
+ * is a compile error until it is copied onto every provider's options.
+ *
+ * - `base`: copied unchanged onto every provider.
+ * - `branch`: folded or forwarded by an API branch below, or projected by `mapSimpleOptions`.
+ * - `outside`: applied before or after this mapping, or read only by a provider builder
+ *   that callers invoke directly.
+ */
+const STREAM_OPTION_ROUTE = {
+	temperature: "base",
+	topP: "base",
+	topK: "base",
+	minP: "base",
+	presencePenalty: "base",
+	repetitionPenalty: "base",
+	stopSequences: "base",
+	frequencyPenalty: "base",
+	maxTokens: "base",
+	signal: "base",
+	maxHttpAttempts: "base",
+	apiKey: "base",
+	credentialId: "base",
+	oauthIdentity: "base",
+	cacheRetention: "base",
+	anthropicPrefixMismatchBehavior: "base",
+	omitDemotedReasoning: "base",
+	dumpRefusals: "base",
+	anthropicCompaction: "base",
+	userProfileId: "base",
+	headers: "base",
+	initiatorOverride: "base",
+	maxRetryDelayMs: "base",
+	metadata: "base",
+	taskBudget: "base",
+	sessionId: "base",
+	promptCacheKey: "base",
+	statefulResponses: "base",
+	providerSessionState: "base",
+	parentSessionId: "base",
+	minimizeEffort: "base",
+	liveSteering: "base",
+	maxInFlightRequests: "base",
+	beforeDispatch: "base",
+	onPayload: "base",
+	onResponse: "base",
+	onSseEvent: "base",
+	streamFirstEventTimeoutMs: "base",
+	streamIdleTimeoutMs: "base",
+	onProviderRetry: "base",
+	stallSignal: "base",
+	codexSseMaxAttempts: "base",
+	onDiscardedAttempt: "base",
+	acceptEmptyResponse: "base",
+	fetch: "base",
+	execHandlers: "base",
+	anthropicSlowMode: "base",
+	anthropicCacheKeepalive: "base",
+	prewarm: "base",
+	include: "base",
+	providerRetryWait: "base",
+	fallbackCreditRedemption: "base",
+
+	providerOptions: "branch",
+	promptCache: "branch",
+	storeResponses: "branch",
+	codexAccessPrograms: "branch",
+	forceReasoningOff: "branch",
+	codexCompaction: "branch",
+	cwd: "branch",
+
+	loopGuard: "outside",
+	thinkingCapabilityDbPath: "outside",
+	waitForTerminalDrain: "outside",
+	// Compaction passes this to the Responses and Codex builders directly.
+	forkEffortControls: "outside",
+} as const satisfies Record<keyof StreamOptions, "base" | "branch" | "outside">;
+
+type BaseStreamOption = {
+	[K in keyof typeof STREAM_OPTION_ROUTE]: (typeof STREAM_OPTION_ROUTE)[K] extends "base" ? K : never;
+}[keyof typeof STREAM_OPTION_ROUTE];
+
 function mapOptionsForApi<TApi extends Api>(
 	model: Model<TApi>,
 	rawOptions?: SimpleStreamOptions,
@@ -1531,7 +1614,8 @@ function mapOptionsForApi<TApi extends Api>(
 	const options = normalizeMandatoryReasoningOptions(model, rawOptions);
 	const reasoningSummary = options?.hideThinkingSummary ? null : options?.reasoningSummary;
 	const simpleProviderOptions = getProviderDefinition(model.provider)?.mapSimpleOptions?.(options ?? {});
-	const base = {
+	// Checked against STREAM_OPTION_ROUTE so a new `"base"` field cannot be left out.
+	const forwarded = {
 		temperature: options?.temperature,
 		topP: options?.topP,
 		topK: options?.topK,
@@ -1571,7 +1655,6 @@ function mapOptionsForApi<TApi extends Api>(
 		stallSignal: options?.stallSignal,
 		execHandlers: options?.execHandlers,
 		fetch: options?.fetch,
-		fallbacks: options?.fallbacks,
 		acceptEmptyResponse: options?.acceptEmptyResponse,
 		onDiscardedAttempt: options?.onDiscardedAttempt,
 		anthropicPrefixMismatchBehavior: options?.anthropicPrefixMismatchBehavior,
@@ -1582,6 +1665,13 @@ function mapOptionsForApi<TApi extends Api>(
 		anthropicCacheKeepalive: options?.anthropicCacheKeepalive,
 		userProfileId: options?.userProfileId,
 		prewarm: options?.prewarm,
+		include: options?.include,
+		providerRetryWait: options?.providerRetryWait,
+		fallbackCreditRedemption: options?.fallbackCreditRedemption,
+	} satisfies { [K in BaseStreamOption]: StreamOptions[K] };
+	const base = {
+		...forwarded,
+		fallbacks: options?.fallbacks,
 		...simpleProviderOptions,
 	};
 
