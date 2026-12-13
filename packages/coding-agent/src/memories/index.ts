@@ -171,7 +171,10 @@ export function startMemoryStartupTask(options: {
 }
 
 interface MemoryInstructionSession {
-	sessionManager: Pick<AgentSession["sessionManager"], "getSessionFile" | "getBranch" | "appendCustomEntry">;
+	sessionManager: Pick<AgentSession["sessionManager"], "getSessionFile" | "getBranch" | "appendCustomEntry"> & {
+		// Optional: some callers only expose the file and branch.
+		getSessionId?: () => string;
+	};
 	agent?: { state: { messages: readonly unknown[] } };
 }
 
@@ -186,8 +189,13 @@ function memoryConversationStarted(session: MemoryInstructionSession): boolean {
 	return (session.agent?.state.messages.length ?? 0) > 0;
 }
 
+// Keyed by more than the session file: `/move` can keep that path, or leave it unset for an unsaved
+// session, while the project changes, and `/new` on an unsaved session mints a new id with the file
+// still unset. Either must miss this cache and read the project the prompt is for.
 interface CachedMemoryToolDeveloperInstructions {
+	root: string;
 	sessionFile: string | undefined;
+	sessionId: string | undefined;
 	snapshot: MemoryToolDeveloperInstructionsSnapshot | undefined;
 	value: string | undefined;
 }
@@ -200,6 +208,31 @@ const memoryToolDeveloperInstructionsByRoot = new Map<string, MemoryToolDevelope
 
 function getMemoryInstructionSessionFile(session: MemoryInstructionSession): string | undefined {
 	return session.sessionManager.getSessionFile() ?? undefined;
+}
+
+function getMemoryInstructionSessionId(session: MemoryInstructionSession): string | undefined {
+	return session.sessionManager.getSessionId?.();
+}
+
+interface MemoryInstructionCacheKey {
+	root: string;
+	sessionFile: string | undefined;
+	sessionId: string | undefined;
+}
+
+function getMemoryInstructionCacheKey(session: MemoryInstructionSession, root: string): MemoryInstructionCacheKey {
+	return {
+		root,
+		sessionFile: getMemoryInstructionSessionFile(session),
+		sessionId: getMemoryInstructionSessionId(session),
+	};
+}
+
+function memoryInstructionCacheMatches(
+	cached: CachedMemoryToolDeveloperInstructions,
+	key: MemoryInstructionCacheKey,
+): boolean {
+	return cached.root === key.root && cached.sessionFile === key.sessionFile && cached.sessionId === key.sessionId;
 }
 
 // The session's branch records the snapshot its prompt was built from, so a resumed
@@ -286,12 +319,12 @@ function renderMemoryToolDeveloperInstructionsSnapshot(
 
 function cacheMemoryToolDeveloperInstructions(
 	session: MemoryInstructionSession,
-	sessionFile: string | undefined,
+	key: MemoryInstructionCacheKey,
 	snapshot: MemoryToolDeveloperInstructionsSnapshot | undefined,
 	settings: Settings,
 ): string | undefined {
 	const value = renderMemoryToolDeveloperInstructionsSnapshot(snapshot, settings);
-	memoryToolDeveloperInstructionsBySession.set(session, { sessionFile, snapshot, value });
+	memoryToolDeveloperInstructionsBySession.set(session, { ...key, snapshot, value });
 	return value;
 }
 
@@ -313,7 +346,9 @@ export function clearMemoryToolDeveloperInstructionsCache(session: MemoryInstruc
  * Startup may finish after the first prompt build and write `memory_summary.md`.
  * The session adopts that summary only while it holds no messages: once a
  * request went out, signed thinking is bound to the prompt it carried, so the
- * new summary waits for the next session, whose cache key (session file) differs.
+ * new summary waits for the next session. That session's cache key differs: it is
+ * the memory root, the session file, and the session id, because a move can keep
+ * the file and a new unsaved session leaves the file unset.
  * It must not reread `learned.md`, because a `learn` call racing with startup
  * belongs to the next session's memory prompt, not the active prompt-cache prefix.
  */
@@ -324,22 +359,22 @@ export async function refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
 	settings: Settings,
 ): Promise<void> {
 	if (memoryConversationStarted(session)) return;
-	const sessionFile = getMemoryInstructionSessionFile(session);
-	const cached = memoryToolDeveloperInstructionsBySession.get(session);
 	const root = getMemoryRoot(agentDir, cwd);
+	const key = getMemoryInstructionCacheKey(session, root);
+	const cached = memoryToolDeveloperInstructionsBySession.get(session);
 	const current = await readMemoryToolDeveloperInstructionsSnapshot(root, settings);
 	if (memoryConversationStarted(session)) return;
 	// This session's own record comes first: the per-root baseline is shared, and another session under
 	// the same root may have replaced it since this session's first build.
 	const recorded = readPersistedMemoryToolDeveloperInstructionsSnapshot(session, root);
-	const cachedLearned = cached && cached.sessionFile === sessionFile ? cached.snapshot?.learned : undefined;
+	const cachedLearned = cached && memoryInstructionCacheMatches(cached, key) ? cached.snapshot?.learned : undefined;
 	const learned = recorded?.learned ?? cachedLearned ?? memoryToolDeveloperInstructionsByRoot.get(root)?.learned ?? "";
 	const snapshot = current ? { summary: current.summary, learned } : undefined;
 	// Record only a change: the first build may have recorded this snapshot under the pre-session cache key.
 	if (snapshot && (recorded?.summary !== snapshot.summary || recorded?.learned !== snapshot.learned)) {
 		session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE, { root, ...snapshot });
 	}
-	cacheMemoryToolDeveloperInstructions(session, sessionFile, snapshot, settings);
+	cacheMemoryToolDeveloperInstructions(session, key, snapshot, settings);
 }
 
 /**
@@ -362,9 +397,9 @@ export async function buildMemoryToolDeveloperInstructions(
 		return renderMemoryToolDeveloperInstructionsSnapshot(snapshot, settings);
 	}
 
-	const sessionFile = getMemoryInstructionSessionFile(session);
+	const key = getMemoryInstructionCacheKey(session, root);
 	const cached = memoryToolDeveloperInstructionsBySession.get(session);
-	if (cached && cached.sessionFile === sessionFile) return cached.value;
+	if (cached && memoryInstructionCacheMatches(cached, key)) return cached.value;
 
 	const persisted = readPersistedMemoryToolDeveloperInstructionsSnapshot(session, root);
 	const snapshot = persisted ?? (await readMemoryToolDeveloperInstructionsSnapshot(root, settings));
@@ -374,7 +409,7 @@ export async function buildMemoryToolDeveloperInstructions(
 	// The per-root baseline is shared across sessions: only a fresh read of the files may set it, never one
 	// session's recorded snapshot.
 	if (!persisted) memoryToolDeveloperInstructionsByRoot.set(root, snapshot);
-	return cacheMemoryToolDeveloperInstructions(session, sessionFile, snapshot, settings);
+	return cacheMemoryToolDeveloperInstructions(session, key, snapshot, settings);
 }
 
 /**
