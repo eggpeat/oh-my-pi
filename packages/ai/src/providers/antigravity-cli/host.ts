@@ -443,7 +443,11 @@ export class AgyHost implements ProviderSessionState {
 	 * cancel deadline; if agy has not exited, deletion continues and quit or restart waits for it.
 	 */
 	async dispose(): Promise<void> {
-		this.close();
+		const bounded = this.close();
+		if (bounded) {
+			await bounded;
+			return;
+		}
 		await this.#callerWait(this.#deleteOwnedConversations());
 	}
 
@@ -455,8 +459,12 @@ export class AgyHost implements ProviderSessionState {
 		this.#ownedCleanup ??= trackSideCleanup(
 			(async () => {
 				await Promise.all(this.#exits);
-				await Promise.all([...this.#ownedConversations].map(id => deleteConversation(this.#geminiDir, id)));
+				const removals = await Promise.allSettled(
+					[...this.#ownedConversations].map(id => deleteConversation(this.#geminiDir, id)),
+				);
 				this.#ownedConversations.clear();
+				const failed = removals.find(result => result.status === "rejected");
+				if (failed?.status === "rejected") throw failed.reason;
 			})(),
 		);
 		return this.#ownedCleanup;
@@ -470,9 +478,11 @@ export class AgyHost implements ProviderSessionState {
 			"Antigravity CLI did not exit",
 			this.#options.schedule,
 		).catch(error => {
-			// A deletion failure is logged by the tracker, including after this wait has already ended.
-			if (!(error instanceof Error) || error.message !== "Antigravity CLI did not exit") return;
-			logger.debug("Antigravity CLI side session cleanup is still finishing", { error: error.message });
+			if (error instanceof Error && error.message === "Antigravity CLI did not exit") {
+				logger.debug("Antigravity CLI side session cleanup is still finishing", { error: error.message });
+				return;
+			}
+			throw error;
 		});
 	}
 
