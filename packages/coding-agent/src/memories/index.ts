@@ -174,6 +174,7 @@ interface MemoryInstructionSession {
 	sessionManager: Pick<AgentSession["sessionManager"], "getSessionFile" | "getBranch" | "appendCustomEntry"> & {
 		// Optional: some callers only expose the file and branch.
 		getSessionId?: () => string;
+		getCwd?: () => string;
 	};
 	agent?: { state: { messages: readonly unknown[] } };
 }
@@ -238,6 +239,13 @@ function memoryInstructionCacheMatches(
 // `/new` during a file read keeps the key captured before the await pointed at the previous chat.
 function memoryInstructionChatChanged(before: MemoryInstructionCacheKey, after: MemoryInstructionCacheKey): boolean {
 	return before.sessionId !== after.sessionId || before.sessionFile !== after.sessionFile;
+}
+
+// A move during a file read keeps the chat id and file. The cwd this read started with is then stale.
+function memoryInstructionProjectChanged(session: MemoryInstructionSession, cwd: string): boolean {
+	const live = session.sessionManager.getCwd?.();
+	if (live === undefined) return false;
+	return path.resolve(live) !== path.resolve(cwd);
 }
 
 // The session's branch records the snapshot its prompt was built from, so a resumed
@@ -369,19 +377,25 @@ export async function refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
 	const cached = memoryToolDeveloperInstructionsBySession.get(session);
 	const current = await readMemoryToolDeveloperInstructionsSnapshot(root, settings);
 	if (memoryConversationStarted(session)) return;
-	// The read may have spanned `/new`. The key captured above still names the previous chat, so a match
-	// would write its lessons onto the new one, and the project still matches, so the next prompt would
-	// reuse them.
-	if (memoryInstructionChatChanged(keyBefore, getMemoryInstructionCacheKey(session, root))) return;
+	// The read may have spanned `/new` or `/move`. Saving now would write the previous chat's or project's
+	// block after the destination's, so a later prompt would miss that saved copy and reread disk.
+	if (
+		memoryInstructionChatChanged(keyBefore, getMemoryInstructionCacheKey(session, root)) ||
+		memoryInstructionProjectChanged(session, cwd)
+	) {
+		return;
+	}
 	// This session's own record comes first: the per-root baseline is shared, and another session under
 	// the same root may have replaced it since this session's first build.
 	const recorded = readPersistedMemoryToolDeveloperInstructionsSnapshot(session, root);
 	const keyMatches = cached !== undefined && memoryInstructionCacheMatches(cached, keyBefore);
-	// A move changes the key while this chat has no block for the new project. Don't freeze an empty
-	// lesson list: the first prompt reads the files, including lessons already on disk.
-	if (cached && !keyMatches && !recorded) return;
-	const cachedLearned = keyMatches && cached ? cached.snapshot?.learned : undefined;
-	const learned = recorded?.learned ?? cachedLearned ?? memoryToolDeveloperInstructionsByRoot.get(root)?.learned ?? "";
+	const cachedLearned = keyMatches && cached?.snapshot ? cached.snapshot.learned : undefined;
+	const baselineLearned = memoryToolDeveloperInstructionsByRoot.get(root)?.learned;
+	const learned = recorded?.learned ?? cachedLearned ?? baselineLearned;
+	// The SDK's first build is keyed only by the manager, so this chat may have no cached block. With no
+	// saved snapshot and no baseline for the project, don't freeze an empty lesson list: the first prompt
+	// reads the files.
+	if (learned === undefined) return;
 	const snapshot = current ? { summary: current.summary, learned } : undefined;
 	// Record only a change: the first build may have recorded this snapshot under the pre-session cache key.
 	if (snapshot && (recorded?.summary !== snapshot.summary || recorded?.learned !== snapshot.learned)) {
@@ -417,8 +431,8 @@ export async function buildMemoryToolDeveloperInstructions(
 	const persisted = readPersistedMemoryToolDeveloperInstructionsSnapshot(session, root);
 	const snapshot = persisted ?? (await readMemoryToolDeveloperInstructionsSnapshot(root, settings));
 	const key = getMemoryInstructionCacheKey(session, root);
-	// Same race as startup refresh: don't record this read on a chat that started while it was in flight.
-	if (memoryInstructionChatChanged(keyBefore, key)) {
+	// Same race as startup refresh: don't record this read if the chat or project changed while it was in flight.
+	if (memoryInstructionChatChanged(keyBefore, key) || memoryInstructionProjectChanged(session, cwd)) {
 		return renderMemoryToolDeveloperInstructionsSnapshot(snapshot, settings);
 	}
 	if (!persisted && snapshot) {

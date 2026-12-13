@@ -7,6 +7,7 @@ import {
 	refreshMemoryToolDeveloperInstructionsCacheAfterStartup,
 	saveLearnedLesson,
 } from "@oh-my-pi/pi-coding-agent/memories";
+import { localBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/local-backend";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
@@ -289,6 +290,93 @@ describe("in-memory memory instruction cache", () => {
 			const next = await buildMemoryToolDeveloperInstructions(agentDir, projectA, settings, session);
 			expect(next ?? "").toContain("Lesson of the new chat");
 			expect(next ?? "").not.toContain("Lesson frozen for the previous chat");
+		});
+	});
+
+	// Failure mode: the SDK's first build uses only the manager, so the live chat has no cached block.
+	// A move before its first rebuild makes startup refresh save an empty lesson list and hide lessons
+	// already on disk in the destination project.
+	it("reads destination lessons when startup refresh runs before the live chat's first rebuild", async () => {
+		await withProjects("refresh-before-rebuild", async ({ dir, agentDir, projectA, projectB, settings }) => {
+			await saveLearnedLesson(agentDir, projectA, { content: "Lesson of project A" });
+			await saveLearnedLesson(agentDir, projectB, { content: "Lesson of project B" });
+			const manager = SessionManager.inMemory(projectA);
+			await localBackend.buildDeveloperInstructions(agentDir, projectA, settings, undefined, 0, manager);
+			const sessionFile = manager.getSessionFile();
+			const sessionId = manager.getSessionId();
+			await manager.moveTo(projectB, path.resolve(dir.join("sessions")));
+			expect(manager.getSessionFile()).toBe(sessionFile);
+			expect(manager.getSessionId()).toBe(sessionId);
+
+			const session = { sessionManager: manager };
+			await writeSummary(agentDir, projectB, "Summary of project B");
+			await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(session, agentDir, manager.getCwd(), settings);
+			const rebuilt = await buildMemoryToolDeveloperInstructions(agentDir, manager.getCwd(), settings, session);
+			expect(rebuilt ?? "").toContain("Lesson of project B");
+			expect(rebuilt ?? "").toContain("Summary of project B");
+			expect(rebuilt ?? "").not.toContain("Lesson of project A");
+		});
+	});
+
+	// Failure mode: a move during startup refresh keeps the chat id and file. The old read then saves its
+	// block after the destination's, so the next prompt rereads disk instead of the destination's saved lessons.
+	it("keeps the destination's saved lessons when a move happens during startup refresh", async () => {
+		await withProjects("refresh-move-during-read", async ({ dir, agentDir, projectA, projectB, settings }) => {
+			await saveLearnedLesson(agentDir, projectA, { content: "Lesson of project A" });
+			await saveLearnedLesson(agentDir, projectB, { content: "Lesson saved for project B" });
+			const manager = SessionManager.inMemory(projectA);
+			const session = { sessionManager: manager };
+			const sessionId = manager.getSessionId();
+			const first = await buildMemoryToolDeveloperInstructions(agentDir, projectA, settings, session);
+			expect(first).toContain("Lesson of project A");
+			const learnedA = path.join(getMemoryRoot(agentDir, projectA), "learned.md");
+			const learnedB = path.join(getMemoryRoot(agentDir, projectB), "learned.md");
+			await duringLearnedRead(
+				learnedA,
+				async () => {
+					await manager.moveTo(projectB, path.resolve(dir.join("sessions")));
+					expect(manager.getSessionId()).toBe(sessionId);
+					expect(manager.getSessionFile()).toBeUndefined();
+					await buildMemoryToolDeveloperInstructions(agentDir, manager.getCwd(), settings, session);
+					await Bun.write(learnedB, "- Lesson written after the destination was saved\n");
+				},
+				() => refreshMemoryToolDeveloperInstructionsCacheAfterStartup(session, agentDir, projectA, settings),
+			);
+
+			const next = await buildMemoryToolDeveloperInstructions(agentDir, manager.getCwd(), settings, session);
+			expect(next ?? "").toContain("Lesson saved for project B");
+			expect(next ?? "").not.toContain("Lesson written after the destination was saved");
+			expect(next ?? "").not.toContain("Lesson of project A");
+		});
+	});
+
+	// Failure mode: a move during the first prompt's file read keeps the chat id and file. That read then
+	// saves after the destination's block, so the next prompt rereads disk instead of the saved lessons.
+	it("keeps the destination's saved lessons when a move happens during the prompt read", async () => {
+		await withProjects("build-move-during-read", async ({ dir, agentDir, projectA, projectB, settings }) => {
+			await saveLearnedLesson(agentDir, projectA, { content: "Lesson of project A" });
+			await saveLearnedLesson(agentDir, projectB, { content: "Lesson saved for project B" });
+			const manager = SessionManager.inMemory(projectA);
+			const session = { sessionManager: manager };
+			const sessionId = manager.getSessionId();
+			const learnedA = path.join(getMemoryRoot(agentDir, projectA), "learned.md");
+			const learnedB = path.join(getMemoryRoot(agentDir, projectB), "learned.md");
+			await duringLearnedRead(
+				learnedA,
+				async () => {
+					await manager.moveTo(projectB, path.resolve(dir.join("sessions")));
+					expect(manager.getSessionId()).toBe(sessionId);
+					expect(manager.getSessionFile()).toBeUndefined();
+					await buildMemoryToolDeveloperInstructions(agentDir, manager.getCwd(), settings, session);
+					await Bun.write(learnedB, "- Lesson written after the destination was saved\n");
+				},
+				() => buildMemoryToolDeveloperInstructions(agentDir, projectA, settings, session),
+			);
+
+			const next = await buildMemoryToolDeveloperInstructions(agentDir, manager.getCwd(), settings, session);
+			expect(next ?? "").toContain("Lesson saved for project B");
+			expect(next ?? "").not.toContain("Lesson written after the destination was saved");
+			expect(next ?? "").not.toContain("Lesson of project A");
 		});
 	});
 });
