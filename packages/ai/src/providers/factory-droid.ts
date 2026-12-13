@@ -358,6 +358,7 @@ type ForwardedOptions = Pick<
 	| "credentialId"
 	| "cacheRetention"
 	| "providerSessionState"
+	| "forkEffortControls"
 	| "onPayload"
 	| "onResponse"
 	| "onSseEvent"
@@ -761,6 +762,7 @@ export const streamFactoryDroid: StreamFunction<"factory-droid-agent"> = (
 					credentialId: options?.credentialId,
 					cacheRetention: options?.cacheRetention,
 					providerSessionState: options?.providerSessionState,
+					forkEffortControls: options?.forkEffortControls,
 					onPayload: options?.onPayload,
 					onResponse: options?.onResponse,
 					onSseEvent: options?.onSseEvent,

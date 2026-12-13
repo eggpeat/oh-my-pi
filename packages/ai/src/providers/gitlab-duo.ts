@@ -209,6 +209,7 @@ export function streamGitLabDuo(
 									promptCacheKey: options.promptCacheKey,
 									statefulResponses: options.statefulResponses,
 									providerSessionState: options.providerSessionState,
+									forkEffortControls: options.forkEffortControls,
 									onPayload: options.onPayload,
 									onResponse: options.onResponse,
 									onSseEvent: options.onSseEvent,

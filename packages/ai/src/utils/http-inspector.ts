@@ -46,7 +46,10 @@ export function buildHttp400DumpPayload(
 ): RawHttpRequestDump & { errorResponse: { status: number | undefined; message: string } } {
 	return {
 		...sanitizeDump(dump),
-		errorResponse: { status: AIError.status(error), message },
+		errorResponse: {
+			status: AIError.status(error),
+			message: scrubCreditTokenText(message, collectFallbackCreditTokens(dump.body)),
+		},
 	};
 }
 
@@ -105,20 +108,37 @@ export async function appendRawHttpRequestDumpFor400(
  * Providers call it only when `StreamOptions.dumpRefusals` opts in.
  * A refusal ends a successful stream, so it has no status for the 400 path to
  * gate on, and refused turns never reach the session: the dump is the only
- * record of what was refused.
+ * record of what was refused. The saved reply hides credit tokens; the
+ * in-memory reply is not modified.
  */
+export function buildHttpRefusalDumpPayload(
+	dump: RawHttpRequestDump,
+	reply: AssistantMessage,
+	message: string,
+): RawHttpRequestDump & {
+	errorResponse: { message: string };
+	reply: Pick<AssistantMessage, "requestId" | "stopDetails" | "content" | "refusalTimeline">;
+} {
+	const tokens = collectFallbackCreditTokens(dump.body);
+	collectFallbackCreditTokens(reply, tokens);
+	const { requestId, stopDetails, content, refusalTimeline } = reply;
+	return {
+		...sanitizeDump(dump),
+		errorResponse: { message: scrubCreditTokenText(message, tokens) },
+		reply: redactSavedValue({ requestId, stopDetails, content, refusalTimeline }, tokens) as Pick<
+			AssistantMessage,
+			"requestId" | "stopDetails" | "content" | "refusalTimeline"
+		>,
+	};
+}
+
 export async function appendRawHttpRequestDumpForRefusal(
 	message: string,
 	dump: RawHttpRequestDump | undefined,
 	reply: AssistantMessage,
 ): Promise<string> {
 	if (!dump) return message;
-	const { requestId, stopDetails, content, refusalTimeline } = reply;
-	return writeRequestDump(message, {
-		...sanitizeDump(dump),
-		errorResponse: { message },
-		reply: { requestId, stopDetails, content, refusalTimeline },
-	});
+	return writeRequestDump(message, buildHttpRefusalDumpPayload(dump, reply, message));
 }
 
 /**
@@ -300,35 +320,58 @@ export function rewriteClinePassError(errorMessage: string, provider: string): s
 	return errorMessage;
 }
 
+/** Live `fallback_credit_token` strings in a request or reply. The saved copy must not keep them. */
+function collectFallbackCreditTokens(value: unknown, into: Set<string> = new Set()): Set<string> {
+	if (Array.isArray(value)) {
+		for (const item of value) collectFallbackCreditTokens(item, into);
+		return into;
+	}
+	if (!isRecord(value)) return into;
+	for (const [key, item] of Object.entries(value)) {
+		if (key === "fallback_credit_token" && typeof item === "string" && item.length > 0) into.add(item);
+		else collectFallbackCreditTokens(item, into);
+	}
+	return into;
+}
+
+function scrubCreditTokenText(text: string, tokens: ReadonlySet<string>): string {
+	let next = text;
+	for (const token of tokens) {
+		if (next.includes(token)) next = next.split(token).join("[redacted]");
+	}
+	return next;
+}
+
 /**
- * Copy of a dump body with `fallback_credit_token` replaced. The request object
- * is left alone: the provider still has to send the live token, and the dump
- * holds a reference to that same body.
+ * Copy of a saved value with credit tokens removed. The caller's object is left
+ * alone: a refusal's in-memory token must stay usable, and the provider still
+ * has to send the live token.
  */
-function redactFallbackCreditToken(body: unknown): unknown {
-	if (Array.isArray(body)) {
+function redactSavedValue(value: unknown, tokens: ReadonlySet<string>): unknown {
+	if (typeof value === "string") return scrubCreditTokenText(value, tokens);
+	if (Array.isArray(value)) {
 		let changed = false;
-		const next = body.map(item => {
-			const redacted = redactFallbackCreditToken(item);
+		const next = value.map(item => {
+			const redacted = redactSavedValue(item, tokens);
 			if (redacted !== item) changed = true;
 			return redacted;
 		});
-		return changed ? next : body;
+		return changed ? next : value;
 	}
-	if (!isRecord(body)) return body;
+	if (!isRecord(value)) return value;
 	let changed = false;
 	const next: Record<string, unknown> = {};
-	for (const [key, value] of Object.entries(body)) {
-		if (key === "fallback_credit_token" && value != null) {
+	for (const [key, item] of Object.entries(value)) {
+		if (key === "fallback_credit_token" && item != null) {
 			next[key] = "[redacted]";
 			changed = true;
 			continue;
 		}
-		const redacted = redactFallbackCreditToken(value);
-		if (redacted !== value) changed = true;
+		const redacted = redactSavedValue(item, tokens);
+		if (redacted !== item) changed = true;
 		next[key] = redacted;
 	}
-	return changed ? next : body;
+	return changed ? next : value;
 }
 
 function sanitizeDump(dump: RawHttpRequestDump): RawHttpRequestDump {
@@ -336,7 +379,7 @@ function sanitizeDump(dump: RawHttpRequestDump): RawHttpRequestDump {
 		...dump,
 		url: redactUrlQuery(dump.url),
 		headers: redactHeaders(dump.headers),
-		body: redactFallbackCreditToken(dump.body),
+		body: redactSavedValue(dump.body, collectFallbackCreditTokens(dump.body)),
 	};
 }
 

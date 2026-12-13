@@ -135,12 +135,17 @@ describe("GitLab Duo prompt cache affinity", () => {
 		const streamOptions = await dispatch(RESPONSES, {
 			promptCacheKey: cacheKey,
 			statefulResponses: false,
+			forkEffortControls: true,
 			onPayload: body => {
 				payload = body;
 				throw new Error("stop after payload capture");
 			},
 		});
-		expect(streamOptions).toMatchObject({ promptCacheKey: cacheKey, statefulResponses: false });
+		expect(streamOptions).toMatchObject({
+			promptCacheKey: cacheKey,
+			statefulResponses: false,
+			forkEffortControls: true,
+		});
 		expect(payload).toMatchObject({ prompt_cache_key: cacheKey });
 	});
 });

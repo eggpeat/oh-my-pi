@@ -10,6 +10,13 @@ import type {
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { createCodexModel } from "./helpers";
+import {
+	type CapturedRequest,
+	captureFetch as captureFactoryFetch,
+	factoryModel,
+	responsesChunks,
+	workosJwt,
+} from "./helpers/factory-droid";
 import { captureFetch, createCodexTestToken } from "./helpers/tai5";
 import { textEvents } from "./helpers/tai10-anthropic";
 import { sseResponse } from "./helpers/uai5";
@@ -19,16 +26,19 @@ const context: Context = {
 	messages: [{ role: "user", content: "live prompt", timestamp: 0 }],
 };
 
+/** Loopback, not a public host: a dropped fetch still cannot leave this machine. */
+const LOOPBACK = "http://127.0.0.1:9";
+
 const responsesModel = testModel("openai-responses", "openai", "gpt-5-mini", {
-	baseUrl: "https://api.openai.com/v1",
+	baseUrl: LOOPBACK,
 	preferWebsockets: false,
 });
 const azureModel = testModel("azure-openai-responses", "azure", "gpt-5-mini", {
-	baseUrl: "https://example.openai.azure.com/openai/v1",
+	baseUrl: LOOPBACK,
 	preferWebsockets: false,
 });
 const anthropicModel = testModel("anthropic-messages", "anthropic", "claude-sonnet-4-5", {
-	baseUrl: "https://api.anthropic.com",
+	baseUrl: LOOPBACK,
 });
 
 const REQUESTED_INCLUDE = "web_search_call.action.sources" as const;
@@ -40,17 +50,7 @@ async function builtPayload(
 	let captured: Record<string, unknown> | undefined;
 	const fetch: FetchImpl = async (_url, init) => {
 		captured = JSON.parse(String(init?.body)) as Record<string, unknown>;
-		return sseResponse([
-			{ type: "response.created", response: { id: "resp_include", status: "in_progress" } },
-			{
-				type: "response.completed",
-				response: {
-					id: "resp_include",
-					status: "completed",
-					usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
-				},
-			},
-		]);
+		return responsesSse("resp_include");
 	};
 	await streamSimple(model, context, {
 		apiKey: "test-key",
@@ -141,7 +141,7 @@ const effortModel = buildModel({
 	name: "GPT-6 Astra",
 	api: "openai-responses",
 	provider: "openai",
-	baseUrl: "https://api.openai.com/v1",
+	baseUrl: LOOPBACK,
 	reasoning: true,
 	preferWebsockets: false,
 	input: ["text"],
@@ -191,11 +191,11 @@ function configurationUpdates(body: Record<string, unknown> | undefined): string
 
 /**
  * A forked request that shares the main session id must not rewrite that
- * session's effort baseline. The follow-up is shorter than the side request,
- * so a mutated baseline is discarded and the follow-up re-baselines at "high".
+ * session's effort baseline. The follow-up rewrites the history, so a mutated
+ * baseline is discarded and the follow-up re-baselines at "high".
  */
 async function assertForkLeavesMainEffortUnchanged(
-	model: Model<"openai-responses" | "openai-codex-responses">,
+	model: Model<"openai-responses" | "openai-codex-responses" | "factory-droid-agent">,
 	apiKey: string,
 	fetch: FetchImpl,
 	latestBody: () => Record<string, unknown> | undefined,
@@ -212,14 +212,15 @@ async function assertForkLeavesMainEffortUnchanged(
 	const firstUser = { role: "user" as const, content: "one", timestamp: 1 };
 	const first = await streamSimple(model, { messages: [firstUser] }, { ...session, reasoning: Effort.Low }).result();
 	expect(first.stopReason).toBe("stop");
-	await streamSimple(
+	const side = await streamSimple(
 		model,
 		{ messages: [firstUser, first, { role: "user", content: "side", timestamp: 2 }] },
 		{ ...session, reasoning: Effort.High, forkEffortControls: true },
 	).result();
+	expect(side.stopReason).toBe("stop");
 	const followUp = await streamSimple(
 		model,
-		{ messages: [firstUser] },
+		{ messages: [{ role: "user", content: "other", timestamp: 3 }] },
 		{ ...session, reasoning: Effort.High },
 	).result();
 	expect(followUp.stopReason).toBe("stop");
@@ -242,7 +243,7 @@ describe("streamSimple forks effort controls instead of rewriting the main sessi
 		const fetch = captureFetch();
 		const model = createCodexModel("gpt-6-astra", {
 			preferWebsockets: false,
-			baseUrl: "https://chatgpt.com/backend-api",
+			baseUrl: LOOPBACK,
 			compat: { supportsConfigurationUpdate: true },
 		});
 		await assertForkLeavesMainEffortUnchanged(
@@ -250,6 +251,21 @@ describe("streamSimple forks effort controls instead of rewriting the main sessi
 			createCodexTestToken(),
 			fetch,
 			() => fetch.requests.at(-1)?.body,
+		);
+	});
+
+	it("keeps a Factory Droid GPT-6 Luna side request from changing the main session effort", async () => {
+		const captured: CapturedRequest[] = [];
+		const model = {
+			...factoryModel("gpt-6-luna", ["openai"]),
+			baseUrl: LOOPBACK,
+			preferWebsockets: false,
+		};
+		await assertForkLeavesMainEffortUnchanged(
+			model,
+			workosJwt({ external_org_id: "org-1" }),
+			captureFactoryFetch(captured, responsesChunks("ok")) as FetchImpl,
+			() => captured.at(-1)?.body,
 		);
 	});
 });

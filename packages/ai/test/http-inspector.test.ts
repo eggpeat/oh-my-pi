@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
 	buildHttp400DumpPayload,
+	buildHttpRefusalDumpPayload,
 	type CapturedHttpErrorResponse,
 	finalizeErrorMessage,
 	pruneHttpRequestDumps,
@@ -63,6 +64,52 @@ describe("HTTP request dumps", () => {
 		expect(body.fallback_credit_token).toBe("live-credit-token");
 		expect(body.nested.fallback_credit_token).toBe("nested-credit-token");
 		expect(payload.body).not.toBe(body);
+	});
+
+	it("removes a credit token a 413 error quotes, and leaves the original error text unchanged", () => {
+		const body = {
+			messages: [{ role: "user", content: "frozen prompt" }],
+			fallback_credit_token: "quoted-credit-token",
+		};
+		const message = "413 payload too large for token quoted-credit-token";
+		const payload = buildHttp400DumpPayload({ ...dump, body }, new HttpError(413, message), message);
+		expect(payload.errorResponse.message).toBe("413 payload too large for token [redacted]");
+		expect(message).toContain("quoted-credit-token");
+		expect(body.fallback_credit_token).toBe("quoted-credit-token");
+	});
+
+	it("hides a newly issued credit token in a refusal dump and leaves the in-memory token usable", () => {
+		const stopDetails = {
+			type: "refusal",
+			explanation: "refused with issued-credit-token",
+			fallback_credit_token: "issued-credit-token",
+		};
+		const reply = {
+			role: "assistant" as const,
+			content: [{ type: "text" as const, text: "no" }],
+			api: "anthropic-messages" as const,
+			provider: "anthropic" as const,
+			model: "claude-opus-4-8",
+			usage: {
+				input: 1,
+				output: 1,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 2,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "error" as const,
+			stopDetails,
+			timestamp: 1,
+		};
+		const payload = buildHttpRefusalDumpPayload(dump, reply, "Refusal");
+		expect(payload.reply.stopDetails).toMatchObject({
+			fallback_credit_token: "[redacted]",
+			explanation: "refused with [redacted]",
+		});
+		expect(stopDetails.fallback_credit_token).toBe("issued-credit-token");
+		const redemptionBody = { fallback_credit_token: stopDetails.fallback_credit_token };
+		expect(redemptionBody.fallback_credit_token).toBe("issued-credit-token");
 	});
 
 	it("keeps the request top-level and records the rejection status and message", () => {
