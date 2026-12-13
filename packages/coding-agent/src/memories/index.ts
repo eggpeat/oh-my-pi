@@ -235,6 +235,11 @@ function memoryInstructionCacheMatches(
 	return cached.root === key.root && cached.sessionFile === key.sessionFile && cached.sessionId === key.sessionId;
 }
 
+// `/new` during a file read keeps the key captured before the await pointed at the previous chat.
+function memoryInstructionChatChanged(before: MemoryInstructionCacheKey, after: MemoryInstructionCacheKey): boolean {
+	return before.sessionId !== after.sessionId || before.sessionFile !== after.sessionFile;
+}
+
 // The session's branch records the snapshot its prompt was built from, so a resumed
 // process reuses it instead of rereading files another session may have changed.
 const MEMORY_SNAPSHOT_ENTRY_TYPE = "memory-snapshot";
@@ -360,21 +365,29 @@ export async function refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
 ): Promise<void> {
 	if (memoryConversationStarted(session)) return;
 	const root = getMemoryRoot(agentDir, cwd);
-	const key = getMemoryInstructionCacheKey(session, root);
+	const keyBefore = getMemoryInstructionCacheKey(session, root);
 	const cached = memoryToolDeveloperInstructionsBySession.get(session);
 	const current = await readMemoryToolDeveloperInstructionsSnapshot(root, settings);
 	if (memoryConversationStarted(session)) return;
+	// The read may have spanned `/new`. The key captured above still names the previous chat, so a match
+	// would write its lessons onto the new one, and the project still matches, so the next prompt would
+	// reuse them.
+	if (memoryInstructionChatChanged(keyBefore, getMemoryInstructionCacheKey(session, root))) return;
 	// This session's own record comes first: the per-root baseline is shared, and another session under
 	// the same root may have replaced it since this session's first build.
 	const recorded = readPersistedMemoryToolDeveloperInstructionsSnapshot(session, root);
-	const cachedLearned = cached && memoryInstructionCacheMatches(cached, key) ? cached.snapshot?.learned : undefined;
+	const keyMatches = cached !== undefined && memoryInstructionCacheMatches(cached, keyBefore);
+	// A move changes the key while this chat has no block for the new project. Don't freeze an empty
+	// lesson list: the first prompt reads the files, including lessons already on disk.
+	if (cached && !keyMatches && !recorded) return;
+	const cachedLearned = keyMatches && cached ? cached.snapshot?.learned : undefined;
 	const learned = recorded?.learned ?? cachedLearned ?? memoryToolDeveloperInstructionsByRoot.get(root)?.learned ?? "";
 	const snapshot = current ? { summary: current.summary, learned } : undefined;
 	// Record only a change: the first build may have recorded this snapshot under the pre-session cache key.
 	if (snapshot && (recorded?.summary !== snapshot.summary || recorded?.learned !== snapshot.learned)) {
 		session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE, { root, ...snapshot });
 	}
-	cacheMemoryToolDeveloperInstructions(session, key, snapshot, settings);
+	cacheMemoryToolDeveloperInstructions(session, keyBefore, snapshot, settings);
 }
 
 /**
@@ -397,12 +410,17 @@ export async function buildMemoryToolDeveloperInstructions(
 		return renderMemoryToolDeveloperInstructionsSnapshot(snapshot, settings);
 	}
 
-	const key = getMemoryInstructionCacheKey(session, root);
+	const keyBefore = getMemoryInstructionCacheKey(session, root);
 	const cached = memoryToolDeveloperInstructionsBySession.get(session);
-	if (cached && memoryInstructionCacheMatches(cached, key)) return cached.value;
+	if (cached && memoryInstructionCacheMatches(cached, keyBefore)) return cached.value;
 
 	const persisted = readPersistedMemoryToolDeveloperInstructionsSnapshot(session, root);
 	const snapshot = persisted ?? (await readMemoryToolDeveloperInstructionsSnapshot(root, settings));
+	const key = getMemoryInstructionCacheKey(session, root);
+	// Same race as startup refresh: don't record this read on a chat that started while it was in flight.
+	if (memoryInstructionChatChanged(keyBefore, key)) {
+		return renderMemoryToolDeveloperInstructionsSnapshot(snapshot, settings);
+	}
 	if (!persisted && snapshot) {
 		session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE, { root, ...snapshot });
 	}

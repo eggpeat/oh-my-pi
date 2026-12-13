@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
@@ -18,9 +18,11 @@ async function withProjects(
 		projectA: string;
 		projectB: string;
 		settings: Settings;
+		keep: (manager: SessionManager) => SessionManager;
 	}) => Promise<void>,
 ): Promise<void> {
 	const dir = TempDir.createSync(`memory-cache-key-${name}-`);
+	const managers: SessionManager[] = [];
 	try {
 		await run({
 			dir,
@@ -28,9 +30,51 @@ async function withProjects(
 			projectA: path.resolve(dir.join("project-a")),
 			projectB: path.resolve(dir.join("project-b")),
 			settings: Settings.isolated({ "memory.backend": "local" }),
+			keep(manager) {
+				managers.push(manager);
+				return manager;
+			},
 		});
 	} finally {
-		dir.removeSync();
+		try {
+			for (const manager of managers) await manager.close();
+		} finally {
+			dir.removeSync();
+		}
+	}
+}
+
+// Calls `rotate` while the lesson file is being read, then lets that read finish with the text from before.
+async function duringLearnedRead(
+	learnedPath: string,
+	rotate: () => Promise<unknown>,
+	run: () => Promise<unknown>,
+): Promise<void> {
+	const realFile = Bun.file.bind(Bun);
+	const target = path.resolve(learnedPath);
+	let armed = true;
+	const spy = spyOn(Bun, "file").mockImplementation(((...args: Parameters<typeof Bun.file>) => {
+		const handle = realFile(...args);
+		const source = args[0];
+		if (!armed || typeof source !== "string" || path.resolve(source) !== target) return handle;
+		return new Proxy(handle, {
+			get(file, prop, recv) {
+				const original: unknown = Reflect.get(file, prop, recv);
+				if (prop !== "text" || typeof original !== "function") return original;
+				return async () => {
+					const old = await Reflect.apply(original, file, []);
+					if (!armed) return old;
+					armed = false;
+					await rotate();
+					return old;
+				};
+			},
+		});
+	}) as typeof Bun.file);
+	try {
+		await run();
+	} finally {
+		spy.mockRestore();
 	}
 }
 
@@ -78,13 +122,13 @@ describe("in-memory memory instruction cache", () => {
 	// Failure mode: a saved session moved inside the same session directory keeps its file path, so the
 	// next prompt still injects the previous project's summary and lessons.
 	it("reads the destination project's memory after a saved session moves without changing its file", async () => {
-		await withProjects("move-saved", async ({ dir, agentDir, projectA, projectB, settings }) => {
+		await withProjects("move-saved", async ({ dir, agentDir, projectA, projectB, settings, keep }) => {
 			await saveLearnedLesson(agentDir, projectA, { content: "Lesson of project A" });
 			await writeSummary(agentDir, projectA, "Summary of project A");
 			await saveLearnedLesson(agentDir, projectB, { content: "Lesson of project B" });
 			await writeSummary(agentDir, projectB, "Summary of project B");
 
-			const manager = SessionManager.create(projectA, path.resolve(dir.join("sessions")));
+			const manager = keep(SessionManager.create(projectA, path.resolve(dir.join("sessions"))));
 			const session = { sessionManager: manager };
 			const sessionFile = manager.getSessionFile();
 			const sessionId = manager.getSessionId();
@@ -136,9 +180,10 @@ describe("in-memory memory instruction cache", () => {
 	// Failure mode: startup refresh after a move that kept the session file copies the previous
 	// project's lessons into the destination project's summary.
 	it("does not copy the previous project's lessons when startup refresh follows a move", async () => {
-		await withProjects("refresh-move", async ({ dir, agentDir, projectA, projectB, settings }) => {
+		await withProjects("refresh-move", async ({ dir, agentDir, projectA, projectB, settings, keep }) => {
 			await saveLearnedLesson(agentDir, projectA, { content: "Lesson of project A" });
-			const manager = SessionManager.create(projectA, path.resolve(dir.join("sessions")));
+			await saveLearnedLesson(agentDir, projectB, { content: "Lesson of project B" });
+			const manager = keep(SessionManager.create(projectA, path.resolve(dir.join("sessions"))));
 			const session = { sessionManager: manager };
 			const sessionFile = manager.getSessionFile();
 			const sessionId = manager.getSessionId();
@@ -146,6 +191,7 @@ describe("in-memory memory instruction cache", () => {
 
 			const first = await buildMemoryToolDeveloperInstructions(agentDir, manager.getCwd(), settings, session);
 			expect(first).toContain("Lesson of project A");
+			expect(first).not.toContain("Lesson of project B");
 
 			await manager.moveTo(projectB, manager.getSessionDir());
 			expect(manager.getSessionFile()).toBe(sessionFile);
@@ -155,6 +201,7 @@ describe("in-memory memory instruction cache", () => {
 			await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(session, agentDir, manager.getCwd(), settings);
 			const refreshed = await buildMemoryToolDeveloperInstructions(agentDir, manager.getCwd(), settings, session);
 			expect(refreshed).toContain("Summary of project B");
+			expect(refreshed).toContain("Lesson of project B");
 			expect(refreshed).not.toContain("Lesson of project A");
 		});
 	});
@@ -189,6 +236,59 @@ describe("in-memory memory instruction cache", () => {
 			expect(refreshed).toContain("Summary adopted after startup");
 			expect(refreshed).toContain("Lesson visible to the next session");
 			expect(refreshed).not.toContain("Lesson frozen in the first session");
+		});
+	});
+
+	// Failure mode: `/new` during the startup file read leaves the previous chat's key in the comparison,
+	// so its frozen lessons are saved onto the new chat and reused because the project matches.
+	it("does not save the previous chat's lessons when a new chat starts during startup refresh", async () => {
+		await withProjects("refresh-new-during-read", async ({ agentDir, projectA, settings }) => {
+			await saveLearnedLesson(agentDir, projectA, { content: "Lesson frozen in the first session" });
+			const manager = SessionManager.inMemory(projectA);
+			const session = { sessionManager: manager };
+			const first = await buildMemoryToolDeveloperInstructions(agentDir, manager.getCwd(), settings, session);
+			expect(first).toContain("Lesson frozen in the first session");
+			await Bun.write(path.join(getMemoryRoot(agentDir, projectA), "learned.md"), "- Lesson of the new chat\n");
+
+			const learnedPath = path.join(getMemoryRoot(agentDir, projectA), "learned.md");
+			const sessionId = manager.getSessionId();
+			await duringLearnedRead(
+				learnedPath,
+				() => manager.newSession(),
+				() => refreshMemoryToolDeveloperInstructionsCacheAfterStartup(session, agentDir, projectA, settings),
+			);
+			expect(manager.getSessionId()).not.toBe(sessionId);
+			expect(manager.getSessionFile()).toBeUndefined();
+
+			const next = await buildMemoryToolDeveloperInstructions(agentDir, projectA, settings, session);
+			expect(next ?? "").toContain("Lesson of the new chat");
+			expect(next ?? "").not.toContain("Lesson frozen in the first session");
+		});
+	});
+
+	// Failure mode: `/new` during the first prompt's file read saves that read onto the new chat, so the
+	// next prompt reuses the previous chat's lessons because the project matches.
+	it("does not save a file read onto a chat that starts while the prompt is reading", async () => {
+		await withProjects("build-new-during-read", async ({ agentDir, projectA, settings }) => {
+			await saveLearnedLesson(agentDir, projectA, { content: "Lesson frozen for the previous chat" });
+			const manager = SessionManager.inMemory(projectA);
+			const session = { sessionManager: manager };
+			const learnedPath = path.join(getMemoryRoot(agentDir, projectA), "learned.md");
+			const sessionId = manager.getSessionId();
+			await duringLearnedRead(
+				learnedPath,
+				async () => {
+					await manager.newSession();
+					await Bun.write(learnedPath, "- Lesson of the new chat\n");
+				},
+				() => buildMemoryToolDeveloperInstructions(agentDir, projectA, settings, session),
+			);
+			expect(manager.getSessionId()).not.toBe(sessionId);
+			expect(manager.getSessionFile()).toBeUndefined();
+
+			const next = await buildMemoryToolDeveloperInstructions(agentDir, projectA, settings, session);
+			expect(next ?? "").toContain("Lesson of the new chat");
+			expect(next ?? "").not.toContain("Lesson frozen for the previous chat");
 		});
 	});
 });
