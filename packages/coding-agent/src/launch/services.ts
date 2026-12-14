@@ -191,15 +191,14 @@ function releaseRetakenLease(client: DaemonClient, lease: string | undefined): v
  * and give the lease back. A unit that is no longer this session's to lease — another
  * owner, or it no longer lives on leases — gives the lease back too.
  */
-function retakeServiceLease(
+function retakeOwnedServiceLease(
 	client: DaemonClient,
 	retake: {
 		key: string;
 		scope: UnitScope;
 		id: string;
-		/** Set for an owned service; omitted so a quiet service stays ownerless. */
-		owner?: string;
-		/** Whether the map still holds the unit this retake was for. */
+		owner: string;
+		/** Whether the owned map still holds the unit this retake was for. */
 		stillTracked(): boolean;
 		/** Remove that entry. Called only when `stillTracked()` is true. */
 		forget(): void;
@@ -212,8 +211,8 @@ function retakeServiceLease(
 			kind: SERVICE_KIND,
 			scope: retake.scope,
 			key: retake.key,
+			owner: retake.owner,
 			awaitReady: false,
-			...(retake.owner === undefined ? {} : { owner: retake.owner }),
 		})
 		.then(result => {
 			if (result.unit.id !== retake.id) {
@@ -268,7 +267,7 @@ function subscribe(session: ToolSession, client: DaemonClient): void {
 		for (const [key, service] of serviceState(session).owned) {
 			if (!service.leased) continue;
 			const id = service.id;
-			retakeServiceLease(client, {
+			retakeOwnedServiceLease(client, {
 				key,
 				scope: service.scope,
 				id,
@@ -284,17 +283,35 @@ function subscribe(session: ToolSession, client: DaemonClient): void {
 		}
 		// Retaken without an owner, so opting out of owner notifications stays in force.
 		for (const [key, { scope, id }] of serviceState(session).unownedLeases) {
-			retakeServiceLease(client, {
-				key,
-				scope,
-				id,
-				stillTracked: () => serviceState(session).unownedLeases.get(key)?.id === id,
-				forget: () => {
-					serviceState(session).unownedLeases.delete(key);
-				},
-				adopted: unit => trackUnownedLease(session, unit),
-				leaseUnwanted: unit => unit.owner !== undefined || unit.policy.hold !== "leases",
-			});
+			client
+				.open({ kind: SERVICE_KIND, scope, key, awaitReady: false })
+				.then(result => {
+					// The name now holds a different unit (another session's replacement): it is not ours to keep.
+					if (result.unit.id !== id) {
+						// Only forget the entry this retake was for: a service this session started under the
+						// same name while the retake was pending is tracked under its own id and stays.
+						const leases = serviceState(session).unownedLeases;
+						if (leases.get(key)?.id === id) leases.delete(key);
+						if (result.lease !== undefined) {
+							void client.request({ op: "release", lease: result.lease }).catch(() => undefined);
+						}
+						return;
+					}
+					trackUnownedLease(session, result.unit);
+					// The unit turned owned or stopped living on leases: give the lease back.
+					if (
+						result.lease !== undefined &&
+						(result.unit.owner !== undefined || result.unit.policy.hold !== "leases")
+					) {
+						void client.request({ op: "release", lease: result.lease }).catch(() => undefined);
+					}
+				})
+				.catch(error => {
+					logger.warn("Failed to retake a service lease after a daemon reconnect", {
+						service: key,
+						error: error instanceof Error ? error.message : String(error),
+					});
+				});
 		}
 	});
 	const detach = (): void => {
