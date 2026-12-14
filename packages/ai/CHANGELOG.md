@@ -21,7 +21,7 @@
 
 ### Fixed
 
-- Fixed `antigravity-cli` side requests (composer predictions, recaps) keeping their process and copied conversation after they finish, after a reset, after switching accounts, or if the app quits or restarts before every started removal has finished, without interrupting other chats; a deletion failure is reported instead of looking like success ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- Fixed `antigravity-cli` side requests (composer predictions, recaps) keeping their process and copied conversation after they finish, after a reset, after switching accounts, or if the app quits, restarts, or a client disconnects before every started removal has finished, without interrupting other chats; a deletion failure is reported instead of looking like success ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 - Auth-gateway judgment routes now send the routed model's configured headers, including `models.yml` header overrides
 - Fixed Kimi receiving a dot instead of available reasoning on tool calls after a model switch, and Responses repeating that reasoning in visible history.
 - Chat Completions and Ollama now show distinct native and inline thinking together, without repeating mirrored text or showing placeholders.

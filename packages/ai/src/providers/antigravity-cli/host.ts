@@ -434,8 +434,17 @@ export class AgyHost implements ProviderSessionState {
 		this.#fail(new Error("Antigravity CLI session closed"));
 		this.#conversation = undefined;
 		this.#unreportedUsage = undefined;
-		if (!this.#sideSession) return undefined;
-		return this.#callerWait(this.#deleteOwnedConversations());
+		const session = this.#sideSession;
+		// A later request may already have replaced this host. Only drop our own entry.
+		if (session && session.states.get(session.key) === this) session.states.delete(session.key);
+		if (!session) return undefined;
+		const pending = this.#callerWait(this.#deleteOwnedConversations());
+		// Resets, account switches, and finished side turns ignore this promise.
+		// A rejection here would be fatal; dispose() still awaits the same promise.
+		void pending.catch(error => {
+			logger.error("Antigravity CLI side session cleanup failed", { error: String(error) });
+		});
+		return pending;
 	}
 
 	/**
@@ -456,18 +465,30 @@ export class AgyHost implements ProviderSessionState {
 	 * The caller's wait is bounded separately; a late exit still deletes, and shutdown waits for it.
 	 */
 	#deleteOwnedConversations(): Promise<void> {
-		this.#ownedCleanup ??= trackSideCleanup(
+		if (this.#ownedCleanup) return this.#ownedCleanup;
+		const cleanup = trackSideCleanup(
 			(async () => {
 				await Promise.all(this.#exits);
-				const removals = await Promise.allSettled(
-					[...this.#ownedConversations].map(id => deleteConversation(this.#geminiDir, id)),
-				);
-				this.#ownedConversations.clear();
+				const ids = [...this.#ownedConversations];
+				const removals = await Promise.allSettled(ids.map(id => deleteConversation(this.#geminiDir, id)));
+				for (let index = 0; index < ids.length; index++) {
+					if (removals[index]?.status === "fulfilled") this.#ownedConversations.delete(ids[index]!);
+				}
 				const failed = removals.find(result => result.status === "rejected");
 				if (failed?.status === "rejected") throw failed.reason;
 			})(),
 		);
-		return this.#ownedCleanup;
+		this.#ownedCleanup = cleanup;
+		// Share the promise only while this run is in flight, so a later dispose can retry failed ids.
+		void cleanup.then(
+			() => {
+				if (this.#ownedCleanup === cleanup) this.#ownedCleanup = undefined;
+			},
+			() => {
+				if (this.#ownedCleanup === cleanup) this.#ownedCleanup = undefined;
+			},
+		);
+		return cleanup;
 	}
 
 	/** Give up waiting for the caller, without cancelling the cleanup itself. */

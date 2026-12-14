@@ -534,6 +534,104 @@ describe("antigravity-cli side-request release", () => {
 		}
 	});
 
+	it("logs a deletion failure when the caller does not wait", async () => {
+		const { harness, stream, restore } = providerHarness();
+		const states = new Map<string, ProviderSessionState>();
+		const rejections: unknown[] = [];
+		const onRejection = (error: unknown) => {
+			rejections.push(error);
+		};
+		process.on("unhandledRejection", onRejection);
+		const errors: string[] = [];
+		const errorSpy = vi.spyOn(logger, "error").mockImplementation(message => {
+			errors.push(String(message));
+		});
+		let restoreRm = (): void => {};
+		try {
+			const { sideHost } = await runMainAndSide(stream, harness, states);
+			const rm = vi.spyOn(fsPromises, "rm").mockRejectedValue(new Error("disk full"));
+			restoreRm = () => rm.mockRestore();
+			sideHost.close();
+			for (let i = 0; i < 40 && !errors.some(message => message.includes("cleanup failed")); i++) {
+				await Promise.resolve();
+			}
+			expect(rejections).toEqual([]);
+			expect(errors.some(message => message.includes("cleanup failed"))).toBe(true);
+		} finally {
+			process.off("unhandledRejection", onRejection);
+			errorSpy.mockRestore();
+			restoreRm();
+			await drainAgySideCleanups();
+			await closeHosts(states);
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+			restore();
+		}
+	});
+
+	it("retries a deletion that failed once the disk allows it", async () => {
+		const { harness, stream, restore } = providerHarness();
+		const states = new Map<string, ProviderSessionState>();
+		let restoreRm = (): void => {};
+		try {
+			const { forkStore, sideHost } = await runMainAndSide(stream, harness, states);
+			expect(fs.existsSync(forkStore)).toBe(true);
+			const rm = vi.spyOn(fsPromises, "rm").mockRejectedValue(new Error("disk full"));
+			restoreRm = () => rm.mockRestore();
+			await expect(sideHost.dispose()).rejects.toThrow("disk full");
+			expect(fs.existsSync(forkStore)).toBe(true);
+			for (let i = 0; i < 8; i++) await Promise.resolve();
+			restoreRm();
+			restoreRm = () => {};
+			await sideHost.dispose();
+			expect(fs.existsSync(forkStore)).toBe(false);
+		} finally {
+			restoreRm();
+			await drainAgySideCleanups();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+			restore();
+		}
+	});
+
+	it("removes only its own map entry when a side host is closed", async () => {
+		const { harness, stream, restore } = providerHarness();
+		const states = new Map<string, ProviderSessionState>();
+		try {
+			const { sideHost, forkStore } = await runMainAndSide(stream, harness, states);
+			const key = sessionKey(FIRST, SIDE_ID);
+			const replacement = new AgyHost(path.join(harness.geminiDir, FIRST), {
+				sideSession: { id: SIDE_ID, key, states },
+				startTransport: harness.startTransport,
+				schedule: harness.schedule,
+			});
+			states.set(key, replacement);
+			await sideHost.close();
+			expect(states.get(key)).toBe(replacement);
+			expect(fs.existsSync(forkStore)).toBe(false);
+
+			const again = "main:side:2";
+			await streamRequest(stream, harness, states, [user("another side request")], FIRST, again, MAIN_ID);
+			const againKey = sessionKey(FIRST, again);
+			const againHost = states.get(againKey);
+			if (!(againHost instanceof AgyHost)) throw new Error("The second side request did not open a host");
+			await againHost.close();
+			expect(states.has(againKey)).toBe(false);
+			await streamRequest(stream, harness, states, [user("another side request")], FIRST, again, MAIN_ID);
+			const next = states.get(againKey);
+			expect(next).not.toBe(againHost);
+			if (!(next instanceof AgyHost) || !next.conversationId)
+				throw new Error("The new request did not open a new host");
+			const copied = seedConversationStore(path.join(harness.geminiDir, FIRST), next.conversationId);
+			await release(states, again);
+			expect(states.has(againKey)).toBe(false);
+			expect(fs.existsSync(copied)).toBe(false);
+		} finally {
+			await closeHosts(states);
+			await drainAgySideCleanups();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+			restore();
+		}
+	});
+
 	it("waits for every conversation removal before the shutdown wait ends", async () => {
 		const { harness, stream, restore } = providerHarness();
 		const states = new Map<string, ProviderSessionState>();
