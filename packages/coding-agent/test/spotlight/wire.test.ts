@@ -5,7 +5,10 @@ import * as path from "node:path";
 import type { AgentMessage, AgentTool, AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { Message } from "@oh-my-pi/pi-ai";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
+import { ReadArgsSchema } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
+import { create } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
 import * as bashExecutor from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { resolveToolCallIntent } from "@oh-my-pi/pi-coding-agent/job-widgets/intent";
 import type { CustomEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -759,6 +762,31 @@ describe("spotlight raw reads and path lists", () => {
 		expect(journal[2]?.steps).toContain("window");
 		expect(journal[2]?.steps).not.toContain("lines");
 		expect(journal[2]?.steps).not.toContain("outline");
+	});
+
+	it("keeps Cursor edit materialization reads verbatim and out of Spotlight state", async () => {
+		const { shaped } = await sessions();
+		const source = Array.from(
+			{ length: 120 },
+			(_, i) => `const editRow${i} = "abcdefghijklmnopqrstuvwxyz0123456789";`,
+		).join("\n");
+		await Bun.write(path.join(shaped.session.cwd, "edit.ts"), source);
+		const experiment = shaped.session.spotlight as SpotlightExperiment;
+		const handlers = new CursorExecHandlers({
+			cwd: shaped.session.cwd,
+			tools: new Map([["read", new ReadTool(shaped.session) as AgentTool]]),
+			getToolContext: () => ({ settings: shaped.session.settings }) as AgentToolContext,
+		});
+
+		const result = await handlers.read(
+			create(ReadArgsSchema, { toolCallId: "edit-1", path: `${path.join(shaped.session.cwd, "edit.ts")}:raw` }),
+			{ editMaterialization: true },
+		);
+
+		expect(resultText(result)).toBe(source);
+		expect(spotlightDetails(result.details)).toBeUndefined();
+		expect(experiment.shapeState.calls).toBe(0);
+		expect(entries(shaped.manager, SPOTLIGHT_ENTRY.shape)).toEqual([]);
 	});
 
 	it("returns a URL `:raw` read's fetched bytes", async () => {

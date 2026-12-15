@@ -2520,8 +2520,14 @@ async function runExecServerMessage(
 				error => buildReadErrorResult(args.path, error),
 				editOwned ? null : { toolCallId, toolName: "read" },
 			);
-			// StrReplace writes the returned bytes back: a truncated read would hide every replacement past its limit.
-			if (editOwned && !ranged && toolResult && !toolResult.isError && toolResultWasTruncated(toolResult)) {
+			// StrReplace writes the returned bytes back: neither a truncated nor a Spotlight-shaped read is verbatim.
+			if (
+				editOwned &&
+				!ranged &&
+				toolResult &&
+				!toolResult.isError &&
+				(toolResultWasTruncated(toolResult) || toolResultWasSpotlightShaped(toolResult))
+			) {
 				return send("readResult", await materializeEditRead(args.path, toolResult));
 			}
 			return send("readResult", execResult);
@@ -3174,6 +3180,11 @@ function formatListedMcpResources(
 function toolResultWasTruncated(toolResult: ToolResultMessage): boolean {
 	const details = toolResult.details;
 	return isRecord(details) && isRecord(details.truncation) && !!details.truncation.truncated;
+}
+
+function toolResultWasSpotlightShaped(toolResult: ToolResultMessage): boolean {
+	const details = toolResult.details;
+	return isRecord(details) && isRecord(details.spotlight);
 }
 
 /** The file's own line count: `details.totalLines`, else `details.meta.truncation.totalLines` (never the window's). */

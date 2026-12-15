@@ -269,21 +269,26 @@ function createBridgeToolContext(
 	id: string,
 	name: string,
 	resolvedName: string,
+	contextOverrides?: Pick<AgentToolContext, "skipSpotlightShaping">,
 ): {
 	context: AgentToolContext | undefined;
 	attach(message: ToolResultMessage): ToolResultMessage;
 } {
 	const reported: string[] = [];
 	const base = options.getToolContext?.();
+	const hasContext = base !== undefined || contextOverrides !== undefined;
 	return {
-		context: base && {
-			...base,
-			cursorToolCall: { id, name, resolvedName },
-			rawImages: true,
-			addAdditionalContext: (value: string) => {
-				reported.push(value);
-			},
-		},
+		context: hasContext
+			? {
+					...base,
+					...contextOverrides,
+					cursorToolCall: { id, name, resolvedName },
+					rawImages: true,
+					addAdditionalContext: (value: string) => {
+						reported.push(value);
+					},
+				}
+			: undefined,
 		attach: message => {
 			const additionalContext = joinAdditionalContext(reported);
 			if (additionalContext !== undefined) {
@@ -358,6 +363,7 @@ async function executeTool(
 	toolCallId: string,
 	args: Record<string, unknown>,
 	overrideTool?: CursorBridgeTool,
+	contextOverrides?: Pick<AgentToolContext, "skipSpotlightShaping">,
 ): Promise<ToolResultMessage> {
 	const tool = overrideTool ?? options.getExecutableTool?.(toolName) ?? options.tools.get(toolName);
 	if (!tool) {
@@ -386,7 +392,7 @@ async function executeTool(
 			}
 		: undefined;
 
-	const bridgeContext = createBridgeToolContext(options, toolCallId, toolName, tool.name);
+	const bridgeContext = createBridgeToolContext(options, toolCallId, toolName, tool.name, contextOverrides);
 	const outcome = runBridgedTool(tool, toolCallId, toolName, toolArgs, onUpdate, bridgeContext.context);
 	const { result, isError } = outcome instanceof Promise ? await outcome : outcome;
 
@@ -750,7 +756,14 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			return createToolResultMessage(toolCallId, "read", { content: [{ type: "text", text: "" }] }, false);
 		}
 		const options = frame?.editMaterialization ? withoutEvents(this.options) : this.options;
-		return await executeTool(options, "read", toolCallId, { path: composed });
+		return await executeTool(
+			options,
+			"read",
+			toolCallId,
+			{ path: composed },
+			undefined,
+			frame?.editMaterialization ? { skipSpotlightShaping: true } : undefined,
+		);
 	}
 
 	async ls(args: Parameters<NonNullable<ICursorExecHandlers["ls"]>>[0]) {
