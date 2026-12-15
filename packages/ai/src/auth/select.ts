@@ -460,6 +460,7 @@ export class CredentialSelector {
 		result: { selection: { index: number }; usage: UsageReport | null; blockedUntil: number | undefined },
 		strategy: CredentialRankingStrategy | undefined,
 		nowMs: number,
+		credentialIndex = result.selection.index,
 	): { blockedUntil: number | undefined; primary: UsageLimit | undefined; secondary: UsageLimit | undefined } {
 		const { usage } = result;
 		const scopedLimits = usage && strategy ? scopedUsageLimits(strategy, usage, scope.rankingContext) : undefined;
@@ -469,7 +470,7 @@ export class CredentialSelector {
 				this.#blockIfUsageExhausted(
 					scope.provider,
 					scope.providerKey,
-					result.selection.index,
+					credentialIndex,
 					scopedLimits,
 					scope.blockScope,
 					nowMs,
@@ -504,23 +505,26 @@ export class CredentialSelector {
 	async #knownOAuthSelectionUsage(
 		provider: string,
 		providerKey: string,
+		credentialId: number,
 		selection: OAuthSelection,
 		blockScopes: string | readonly string[] | undefined,
 		options?: AuthApiKeyOptions,
-	): Promise<UsageRankingResult<OAuthCredential>> {
-		const blockedUntil = this.#deps.blocks.blockedUntil(provider, providerKey, selection.index, blockScopes);
-		if (
-			blockedUntil !== undefined &&
-			!this.#deps.blocks.canHeal(provider, providerKey, selection.index, blockScopes)
-		) {
+	): Promise<UsageRankingResult<OAuthCredential> | null> {
+		const initialIndex = this.#deps.pool.entries(provider).findIndex(entry => entry.id === credentialId);
+		if (initialIndex === -1) return null;
+		const blockedUntil = this.#deps.blocks.blockedUntil(provider, providerKey, initialIndex, blockScopes);
+		if (blockedUntil !== undefined && !this.#deps.blocks.canHeal(provider, providerKey, initialIndex, blockScopes)) {
 			return { selection, usage: null, usageChecked: false, blockedUntil };
 		}
 		const usage = await this.#deps.usage.known(provider, selection.credential, options);
+		if (blockedUntil === undefined) return { selection, usage, usageChecked: true, blockedUntil };
+		const currentIndex = this.#deps.pool.entries(provider).findIndex(entry => entry.id === credentialId);
+		if (currentIndex === -1) return null;
 		return {
 			selection,
 			usage,
 			usageChecked: true,
-			blockedUntil: this.#deps.blocks.blockedUntil(provider, providerKey, selection.index, blockScopes),
+			blockedUntil: this.#deps.blocks.blockedUntil(provider, providerKey, currentIndex, blockScopes),
 		};
 	}
 
@@ -597,6 +601,7 @@ export class CredentialSelector {
 		planGate: PlanGate | undefined;
 		tier: ServiceTierPreference | undefined;
 		credentials: OAuthSelection[];
+		credentialIds: readonly number[];
 		options?: AuthApiKeyOptions;
 		strategy?: CredentialRankingStrategy;
 		defaultReservePct?: number;
@@ -611,10 +616,12 @@ export class CredentialSelector {
 		const usageResults = await Promise.all(
 			args.order.map(idx => {
 				const selection = args.credentials[idx];
-				return selection
+				const credentialId = args.credentialIds[idx];
+				return selection && credentialId !== undefined
 					? this.#knownOAuthSelectionUsage(
 							args.provider,
 							args.providerKey,
+							credentialId,
 							selection,
 							args.blockScopes ?? args.blockScope,
 							args.options,
@@ -626,8 +633,13 @@ export class CredentialSelector {
 		for (let orderPos = 0; orderPos < usageResults.length; orderPos += 1) {
 			const result = usageResults[orderPos];
 			if (!result) continue;
+			const initialIndex = args.order[orderPos];
+			const credentialId = initialIndex === undefined ? undefined : args.credentialIds[initialIndex];
+			if (credentialId === undefined) continue;
+			const currentIndex = this.#deps.pool.entries(args.provider).findIndex(entry => entry.id === credentialId);
+			if (currentIndex === -1) continue;
 			const { selection, usage, usageChecked } = result;
-			const { blockedUntil, primary, secondary } = this.#gateOnUsage(args, result, strategy, nowMs);
+			const { blockedUntil, primary, secondary } = this.#gateOnUsage(args, result, strategy, nowMs, currentIndex);
 			const blocked = blockedUntil !== undefined;
 			const remainingFraction = remainingUsageFraction(strategy, usage, args.rankingContext, nowMs);
 			const usageMeasured =
@@ -829,6 +841,7 @@ export class CredentialSelector {
 					tier,
 					order: rankingOrder,
 					credentials,
+					credentialIds,
 					options,
 					strategy,
 					defaultReservePct: policyReserveEnabled ? this.#deps.policies.defaultReservePct : undefined,
