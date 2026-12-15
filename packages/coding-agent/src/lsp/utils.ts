@@ -10,6 +10,8 @@ import {
 	type DiagnosticSeverity,
 	type DocumentSymbol,
 	type Location,
+	type Position,
+	type Range,
 	type SymbolInformation,
 	type SymbolKind,
 	type WorkspaceEdit,
@@ -78,6 +80,39 @@ export function uniqueSortedDiagnostics(diagnostics: readonly Diagnostic[]): Dia
 
 function diagnosticFingerprint(d: Diagnostic): string {
 	return `${d.range.start.line}:${d.range.start.character}:${d.range.end.line}:${d.range.end.character}:${d.source ?? ""}:${d.message}`;
+}
+
+/**
+ * True when `position` falls inside `range`, including either boundary: a cursor on a
+ * diagnostic's first or last character still belongs to it.
+ */
+function positionInRange(position: Position, range: Range): boolean {
+	const startsBefore =
+		range.start.line < position.line ||
+		(range.start.line === position.line && range.start.character <= position.character);
+	const endsAfter =
+		position.line < range.end.line || (position.line === range.end.line && position.character <= range.end.character);
+	return startsBefore && endsAfter;
+}
+
+/**
+ * Diagnostics a `code_actions` request at `position` should put in its
+ * `CodeActionContext`. Servers synthesize quick fixes for every diagnostic in the
+ * context, so the whole file's diagnostics make a same-titled fix on an earlier
+ * line win the caller's title query. When a symbol pins the requested column, only
+ * diagnostics covering that position apply; a line-only request has no column to
+ * narrow it, so every diagnostic spanning the requested line applies.
+ */
+export function codeActionDiagnostics(
+	diagnostics: readonly Diagnostic[],
+	position: Position,
+	columnPinned: boolean,
+): Diagnostic[] {
+	return diagnostics.filter(diagnostic =>
+		columnPinned
+			? positionInRange(position, diagnostic.range)
+			: diagnostic.range.start.line <= position.line && diagnostic.range.end.line >= position.line,
+	);
 }
 
 /**

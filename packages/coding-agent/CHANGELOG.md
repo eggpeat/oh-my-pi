@@ -117,6 +117,7 @@
 - `edit` hunks written with diff-style `-`/`+` row prefixes apply as intended instead of writing the prefixes into the file
 - A later overlapping `edit` hunk no longer matches text an earlier hunk of the same call wrote (doubled prefixes such as `x.x.foo`)
 - `edit` matches ellipses that are part of the file's text (`……`, a trailing `…`) literally instead of rejecting or misreading them
+- `lsp` `code_actions` sends only the diagnostics on the requested line, so applying a quick fix changes that line instead of an earlier one with the same fix title ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.6.1] - 2026-12-14
 
