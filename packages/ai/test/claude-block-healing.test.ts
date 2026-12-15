@@ -222,9 +222,14 @@ describe("claude usage-block healing", () => {
 		expect(scopes.some(scope => scope.blockScope === "tier:opus")).toBe(false);
 	});
 
+	it("heals a stale Fable block on direct selection when live usage is immediately available", async () => {
+		const h = await fixture(healthyReport());
+		expect(await h.key()).toBe("access-1");
+		expect(h.clearedScopes).toEqual([fableScope]);
+	});
+
 	it.each([
 		["healthy live evidence", healthyReport, true, true],
-		["healthy on direct selection", healthyReport, false, true],
 		["spent shared 5-hour window", () => claudeReport(usage(1, 0.2, 0)), true, false],
 		["missing shared gate", () => claudeReport(usage(undefined, 0.2, 0)), true, false],
 		[

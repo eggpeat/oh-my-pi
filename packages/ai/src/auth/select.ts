@@ -499,7 +499,8 @@ export class CredentialSelector {
 
 	/**
 	 * One OAuth candidate's known usage for ranking. A blocked candidate is read only when a live
-	 * report could lift its block; the refresh that read starts lifts it for a later request.
+	 * report could lift its block; re-read the block afterwards because an immediate refresh may
+	 * already have healed it. A slow refresh lifts it for a later request.
 	 */
 	async #knownOAuthSelectionUsage(
 		provider: string,
@@ -516,7 +517,12 @@ export class CredentialSelector {
 			return { selection, usage: null, usageChecked: false, blockedUntil };
 		}
 		const usage = await this.#deps.usage.known(provider, selection.credential, options);
-		return { selection, usage, usageChecked: true, blockedUntil };
+		return {
+			selection,
+			usage,
+			usageChecked: true,
+			blockedUntil: this.#deps.blocks.blockedUntil(provider, providerKey, selection.index, blockScopes),
+		};
 	}
 
 	/** Fetch the report one candidate's ranking reads: a heal probe when blocked, else its plain report. */
