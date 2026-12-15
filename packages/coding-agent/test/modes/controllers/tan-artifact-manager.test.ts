@@ -8,7 +8,7 @@ import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { useTempAgentDir } from "../../helpers/session-dirs-3";
 
 interface CapturedRunContext {
 	signal: AbortSignal;
@@ -16,12 +16,17 @@ interface CapturedRunContext {
 
 type CapturedRun = (ctx: CapturedRunContext) => Promise<unknown>;
 
-const tempDirs: TempDir[] = [];
+/** Sessions a test opened; each releases its ownership claim before the temp agent dir is removed. */
+const openManagers: SessionManager[] = [];
 
-afterEach(() => {
+// Registered before `useTempAgentDir` so each session closes, and releases its claim on
+// the transcript inside that dir, before the helper deletes the dir.
+afterEach(async () => {
 	vi.restoreAllMocks();
-	for (const dir of tempDirs.splice(0)) dir[Symbol.dispose]();
+	for (const manager of openManagers.splice(0)) await manager.close();
 });
+
+const dirs = useTempAgentDir("omp-tan-artifacts-");
 
 /**
  * Dispatch one `/tan` against a real persisted parent session, then hand back
@@ -30,9 +35,8 @@ afterEach(() => {
  * whole agent turn.
  */
 async function dispatchTan() {
-	const tempDir = TempDir.createSync("omp-tan-artifacts-");
-	tempDirs.push(tempDir);
-	const parent = SessionManager.create(tempDir.path(), tempDir.path());
+	const parent = SessionManager.create(dirs.cwd, dirs.cwd);
+	openManagers.push(parent);
 	let run: CapturedRun | undefined;
 	const register = vi.fn((_type: string, _label: string, next: CapturedRun) => {
 		run = next;
@@ -63,6 +67,14 @@ async function dispatchTan() {
 		showError: vi.fn(),
 		dispatchTangent: vi.fn(() => ({ start: vi.fn(), [Symbol.dispose]: vi.fn() })),
 	} as unknown as InteractiveModeContext;
+	// Track the fork's manager as soon as it exists: it owns a transcript and a claim
+	// even when the run below never builds the clone session.
+	const realForkFrom = SessionManager.forkFrom;
+	vi.spyOn(SessionManager, "forkFrom").mockImplementation(async (...args) => {
+		const cloneManager = await realForkFrom(...args);
+		openManagers.push(cloneManager);
+		return cloneManager;
+	});
 	let captured: CreateAgentSessionOptions | undefined;
 	vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
 		captured = options;
