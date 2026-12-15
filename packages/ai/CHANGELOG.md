@@ -13,6 +13,7 @@
 
 - A slow or unreachable quota endpoint no longer delays model requests. Credential selection uses known quota while updated reports arrive in the background.
 - Gemini turns through Google AI Ultra that fail with a malformed tool call are now retried with a corrective reminder instead of stopping on "Gemini interaction ended with status failed", and the error shows the provider's reason.
+- Fixed `antigravity-cli` side requests (composer predictions, recaps) keeping their process and copied conversation after they finish, after a reset, after switching accounts, or if the app quits, restarts, or a client disconnects before every started removal has finished, without interrupting other chats; a deletion failure is reported instead of looking like success ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.6.1] - 2026-12-14
 
@@ -35,7 +36,6 @@
 
 ### Fixed
 
-- Fixed `antigravity-cli` side requests (composer predictions, recaps) keeping their process and copied conversation after they finish, after a reset, after switching accounts, or if the app quits, restarts, or a client disconnects before every started removal has finished, without interrupting other chats; a deletion failure is reported instead of looking like success ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 - Auth-gateway judgment routes now send the routed model's configured headers, including `models.yml` header overrides
 - Fixed Kimi receiving a dot instead of available reasoning on tool calls after a model switch, and Responses repeating that reasoning in visible history.
 - Chat Completions and Ollama now show distinct native and inline thinking together, without repeating mirrored text or showing placeholders.
