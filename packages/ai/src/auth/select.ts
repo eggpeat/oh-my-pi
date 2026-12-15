@@ -510,7 +510,7 @@ export class CredentialSelector {
 		blockScopes: string | readonly string[] | undefined,
 		options?: AuthApiKeyOptions,
 	): Promise<UsageRankingResult<OAuthCredential> | null> {
-		const initialIndex = this.#deps.pool.entries(provider).findIndex(entry => entry.id === credentialId);
+		const initialIndex = this.#credentialIndexById(provider, credentialId, selection.index);
 		if (initialIndex === -1) return null;
 		const blockedUntil = this.#deps.blocks.blockedUntil(provider, providerKey, initialIndex, blockScopes);
 		if (blockedUntil !== undefined && !this.#deps.blocks.canHeal(provider, providerKey, initialIndex, blockScopes)) {
@@ -518,7 +518,7 @@ export class CredentialSelector {
 		}
 		const usage = await this.#deps.usage.known(provider, selection.credential, options);
 		if (blockedUntil === undefined) return { selection, usage, usageChecked: true, blockedUntil };
-		const currentIndex = this.#deps.pool.entries(provider).findIndex(entry => entry.id === credentialId);
+		const currentIndex = this.#credentialIndexById(provider, credentialId, initialIndex);
 		if (currentIndex === -1) return null;
 		return {
 			selection,
@@ -616,7 +616,7 @@ export class CredentialSelector {
 		const usageResults = await Promise.all(
 			args.order.map(idx => {
 				const selection = args.credentials[idx];
-				const credentialId = args.credentialIds[idx];
+				const credentialId = selection ? args.credentialIds[selection.index] : undefined;
 				return selection && credentialId !== undefined
 					? this.#knownOAuthSelectionUsage(
 							args.provider,
@@ -633,12 +633,11 @@ export class CredentialSelector {
 		for (let orderPos = 0; orderPos < usageResults.length; orderPos += 1) {
 			const result = usageResults[orderPos];
 			if (!result) continue;
-			const initialIndex = args.order[orderPos];
-			const credentialId = initialIndex === undefined ? undefined : args.credentialIds[initialIndex];
-			if (credentialId === undefined) continue;
-			const currentIndex = this.#deps.pool.entries(args.provider).findIndex(entry => entry.id === credentialId);
-			if (currentIndex === -1) continue;
 			const { selection, usage, usageChecked } = result;
+			const credentialId = args.credentialIds[selection.index];
+			if (credentialId === undefined) continue;
+			const currentIndex = this.#credentialIndexById(args.provider, credentialId, selection.index);
+			if (currentIndex === -1) continue;
 			const { blockedUntil, primary, secondary } = this.#gateOnUsage(args, result, strategy, nowMs, currentIndex);
 			const blocked = blockedUntil !== undefined;
 			const remainingFraction = remainingUsageFraction(strategy, usage, args.rankingContext, nowMs);
@@ -1223,6 +1222,14 @@ export class CredentialSelector {
 			Date.now() + OAUTH_REFRESH_FAILURE_BACKOFF_MS,
 			OAUTH_REFRESH_FAILURE_BLOCK_SCOPE,
 		);
+	}
+
+	/** Resolve a row's current pool position, avoiding a scan when its saved position still holds. */
+	#credentialIndexById(provider: Provider, credentialId: number, savedIndex: number): number {
+		const entries = this.#deps.pool.entries(provider);
+		return entries[savedIndex]?.id === credentialId
+			? savedIndex
+			: entries.findIndex(entry => entry.id === credentialId);
 	}
 
 	async #prepareOAuthCredentialForRequest(

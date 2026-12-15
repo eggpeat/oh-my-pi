@@ -110,6 +110,7 @@ type HarnessOptions = {
 	blockedUntilMs?: number;
 	seedBlock?: boolean;
 	rankingStrategy?: CredentialRankingStrategy;
+	restrictTo?: readonly string[];
 	onBlockRead?: () => void;
 	onUsage?: (accessToken: string | undefined) => void | Promise<void>;
 };
@@ -219,6 +220,7 @@ async function fixture(report: UsageReport, scope?: string, options?: HarnessOpt
 	const { storage } = h;
 	storages.push(storage);
 	await storage.credentials.reload();
+	if (options?.restrictTo) storage.sessions.restrict("anthropic", "session", options.restrictTo);
 	return {
 		...h,
 		key: (modelId = fable, sessionId = "session") => storage.keys.get("anthropic", sessionId, { modelId }),
@@ -275,6 +277,18 @@ describe("claude usage-block healing", () => {
 			expect(h.blocks.has(`3:${fableScope}`)).toBe(false);
 		},
 	);
+
+	it("blocks the exhausted allowed account, not an earlier account outside the session restriction", async () => {
+		const h = await fixture(healthyReport(), fableScope, {
+			reports: [healthyReport(), claudeReport(usage(1, 1, 1)), healthyReport()],
+			seedBlock: false,
+			restrictTo: ["account:account-2", "account:account-3"],
+		});
+
+		expect(await h.key()).toBe("access-3");
+		expect(h.blocks.has(`1:${fableScope}`)).toBe(false);
+		expect(h.blocks.has(`2:${fableScope}`)).toBe(true);
+	});
 
 	it("does not re-read blocks for unblocked accounts after a cached usage read", async () => {
 		let blockReads = 0;
