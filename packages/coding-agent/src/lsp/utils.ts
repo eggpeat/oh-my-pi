@@ -10,8 +10,6 @@ import {
 	type DiagnosticSeverity,
 	type DocumentSymbol,
 	type Location,
-	type Position,
-	type Range,
 	type SymbolInformation,
 	type SymbolKind,
 	type WorkspaceEdit,
@@ -86,7 +84,7 @@ function diagnosticFingerprint(d: Diagnostic): string {
  * True when `position` falls inside `range`, including either boundary: a cursor on a
  * diagnostic's first or last character still belongs to it.
  */
-function positionInRange(position: Position, range: Range): boolean {
+function positionInRange(position: Diagnostic["range"]["start"], range: Diagnostic["range"]): boolean {
 	const startsBefore =
 		range.start.line < position.line ||
 		(range.start.line === position.line && range.start.character <= position.character);
@@ -105,7 +103,7 @@ function positionInRange(position: Position, range: Range): boolean {
  */
 export function codeActionDiagnostics(
 	diagnostics: readonly Diagnostic[],
-	position: Position,
+	position: Diagnostic["range"]["start"],
 	columnPinned: boolean,
 ): Diagnostic[] {
 	return diagnostics.filter(diagnostic =>
