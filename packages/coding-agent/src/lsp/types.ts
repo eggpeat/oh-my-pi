@@ -341,6 +341,12 @@ export interface ServerConfig {
 	/** Resolved absolute path to the command binary (set during config loading) */
 	resolvedCommand?: string;
 	/**
+	 * Project root discovered for this server: a marker directory above the session cwd, or an
+	 * external project's marker directory. Clients work there and announce it as their LSP
+	 * workspace root; absent when the server is rooted at the session cwd.
+	 */
+	rootDir?: string;
+	/**
 	 * Custom linter client factory. If provided, creates a custom client instead of using LSP.
 	 * The client handles format/lint operations. Useful for tools with buggy LSP implementations.
 	 */

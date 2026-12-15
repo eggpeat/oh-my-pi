@@ -880,12 +880,32 @@ function workspaceFolder(folder: string): { uri: string; name: string } {
 }
 
 /**
+ * The project root a client works in: the marker directory its config discovered, or
+ * the directory the client was started from.
+ */
+export function clientWorkspaceRoot(client: LspClient): string {
+	return client.config.rootDir ?? client.cwd;
+}
+
+/**
+ * The directory that identifies the client's checkout for foreign-checkout checks: its
+ * workspace root when that lies in a repository, else the session directory (a project
+ * root can sit above the repository that holds the session cwd).
+ */
+async function clientCheckoutDir(client: LspClient): Promise<string> {
+	const root = clientWorkspaceRoot(client);
+	return (await findRepoRoot(await realPathOf(root))) ? root : client.cwd;
+}
+
+/**
  * Build the workspace folder list advertised to the server: the client's root,
  * then every checkout added since. Identical shape for `initialize` params and
  * `workspace/workspaceFolders` server requests.
  */
 function currentWorkspaceFolders(client: LspClient): Array<{ uri: string; name: string }> {
-	return [client.cwd, ...(workspaceFolderStates.get(client)?.added.keys() ?? [])].map(workspaceFolder);
+	return [clientWorkspaceRoot(client), ...(workspaceFolderStates.get(client)?.added.keys() ?? [])].map(
+		workspaceFolder,
+	);
 }
 
 /**
@@ -967,7 +987,9 @@ async function workspaceFolderToAdd(
 	canonical = false,
 ): Promise<string | undefined> {
 	if (!client.serverCapabilities?.workspace?.workspaceFolders?.changeNotifications) return undefined;
-	return canonical ? foreignCheckoutForRealPath(client.cwd, filePath) : foreignCheckout(client, filePath);
+	return canonical
+		? foreignCheckoutForRealPath(await clientCheckoutDir(client), filePath)
+		: foreignCheckout(client, filePath);
 }
 
 /**
@@ -983,7 +1005,7 @@ export async function unservedCheckout(client: LspClient, filePath: string): Pro
 
 /** The checkout holding `filePath` when it differs from the one holding the client's root. */
 export async function foreignCheckout(client: LspClient, filePath: string): Promise<string | undefined> {
-	return foreignCheckoutForRealPath(client.cwd, await realPathOf(filePath));
+	return foreignCheckoutForRealPath(await clientCheckoutDir(client), await realPathOf(filePath));
 }
 
 async function foreignCheckoutForRealPath(cwd: string, realFilePath: string): Promise<string | undefined> {
@@ -1027,7 +1049,7 @@ async function gitObjectStore(dir: string): Promise<string | undefined> {
 async function siblingCheckoutRoot(client: LspClient, filePath: string): Promise<string | undefined> {
 	const checkout = await unservedCheckout(client, filePath);
 	if (!checkout) return undefined;
-	const cwd = await realPathOf(client.cwd);
+	const cwd = await realPathOf(await clientCheckoutDir(client));
 	const [ownStore, otherStore] = await Promise.all([gitObjectStore(cwd), gitObjectStore(checkout)]);
 	if (!ownStore || ownStore !== otherStore) return undefined;
 	const ownRoot = await findRepoRoot(cwd);
@@ -1048,7 +1070,14 @@ export async function getClientForFile(
 ): Promise<LspClient> {
 	const client = await getOrCreateClient(config, cwd, undefined, signal);
 	const root = await siblingCheckoutRoot(client, filePath);
-	return root ? getOrCreateClient(config, root, undefined, signal) : client;
+	if (!root) return client;
+	// The checkout is the workspace the sibling client works in, not the config's original root.
+	return getOrCreateClient(
+		config.rootDir === undefined ? config : { ...config, rootDir: root },
+		root,
+		undefined,
+		signal,
+	);
 }
 
 /** Use the resolved spelling for foreign documents, with or without workspace-folder support. Leave other paths as supplied. */
@@ -1132,7 +1161,7 @@ async function addWorkspaceFolders(
 
 /** Whether a change to `filePath` concerns `client`: inside its root or a checkout added to it. */
 async function clientServesPath(client: LspClient, filePath: string): Promise<boolean> {
-	if (isPathInsideWorkspace(filePath, path.resolve(client.cwd))) return true;
+	if (isPathInsideWorkspace(filePath, path.resolve(clientWorkspaceRoot(client)))) return true;
 	const folders = workspaceFolderStates.get(client)?.added;
 	if (!folders?.size) return false;
 	const file = await realPathOf(filePath);
@@ -1643,6 +1672,8 @@ const EXIT_TIMEOUT_MS = 1_000;
 function clientKey(config: ServerConfig, cwd: string): string {
 	const spawnCommand = config.resolvedCommand ?? config.command;
 	const identity = stableStringifyJson([
+		// Two projects with the same server must not share a client: each announces its own root.
+		config.rootDir ?? null,
 		config.args ?? [],
 		config.initOptions ?? null,
 		config.settings ?? null,
@@ -1809,6 +1840,11 @@ export async function getOrCreateClient(
 
 	// Create new client with lock
 	const lockToken = Symbol();
+	// A server discovered for a project root works there, not in a session cwd that is its subdirectory.
+	const root = config.rootDir ?? cwd;
+	// A marker above the cwd belongs to the session's workspace and may supply its virtualenv;
+	// an external project is resolved from PATH only (see `projectServers`) and may not.
+	const envRoot = pathIsWithinLexical(root, path.resolve(cwd)) ? root : cwd;
 	const clientPromise = (async () => {
 		const baseCommand = config.resolvedCommand ?? config.command;
 		const baseArgs = config.args ?? [];
@@ -1825,7 +1861,7 @@ export async function getOrCreateClient(
 			? await getLspmuxCommand(baseCommand, baseArgs)
 			: { command: baseCommand, args: baseArgs };
 		const { command, args } = wrapped;
-		const venvEnv = await virtualEnvOverlay(cwd);
+		const venvEnv = await virtualEnvOverlay(envRoot);
 		const env = venvEnv ? { ...wrapped.env, ...venvEnv } : wrapped.env;
 
 		// Prefer the daemon-shared server unless an external lspmux wrapper is
@@ -1833,12 +1869,12 @@ export async function getOrCreateClient(
 		// to a private spawn so LSP never regresses on daemon trouble.
 		const sharedProc =
 			isSharedLspEnabled() && command === baseCommand
-				? await connectSharedLspTransport({ command, args, cwd, env, initializationOptions, signal })
+				? await connectSharedLspTransport({ command, args, cwd: root, env, initializationOptions, signal })
 				: null;
 		const proc =
 			sharedProc ??
 			ptree.spawn([command, ...args], {
-				cwd,
+				cwd: root,
 				stdin: "pipe",
 				detached: process.platform !== "win32",
 				env: env ? { ...Bun.env, ...env } : undefined,
@@ -1910,8 +1946,8 @@ export async function getOrCreateClient(
 				"initialize",
 				{
 					processId: process.pid,
-					rootUri: fileToUri(cwd),
-					rootPath: cwd,
+					rootUri: fileToUri(root),
+					rootPath: root,
 					capabilities: client.config.watchFiles === false ? CLIENT_CAPABILITIES : WATCHING_CLIENT_CAPABILITIES,
 					initializationOptions,
 					workspaceFolders: currentWorkspaceFolders(client),
@@ -1936,7 +1972,7 @@ export async function getOrCreateClient(
 
 			client.status = "ready";
 			if (isRustAnalyzerClient(client))
-				client.cargoManifests = listCargoManifests(client.cwd).catch(() => undefined);
+				client.cargoManifests = listCargoManifests(clientWorkspaceRoot(client)).catch(() => undefined);
 			// Publish only after init succeeds: pre-init clients are reachable
 			// solely through clientLocks, so concurrent callers (warmup vs first
 			// tool call) wait for init instead of using an unacknowledged client.

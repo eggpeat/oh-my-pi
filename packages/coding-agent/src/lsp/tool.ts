@@ -23,6 +23,7 @@ import { clampTimeout, resolveLspTimeouts, TOOL_TIMEOUTS } from "../tools/tool-t
 import {
 	applyWorkspaceEditWithLsp,
 	clearInitializationFailure,
+	clientWorkspaceRoot,
 	describeActiveProgress,
 	ensureWorkspaceFolders,
 	getActiveClients,
@@ -1541,7 +1542,9 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			[serverName, serverConfig] = [selected.name, selected.config];
 			const { client } = selected;
 			unsupportedNotes = selected.skipped;
-			const targetFile = resolvedFile ? await workspaceDocumentPath(client.cwd, resolvedFile) : null;
+			const targetFile = resolvedFile
+				? await workspaceDocumentPath(clientWorkspaceRoot(client), resolvedFile)
+				: null;
 			const isRustAnalyzerServer = isRustAnalyzerClient(client) || serverName === "rust-analyzer";
 			const isProjectIndexed = PROJECT_INDEXED_ACTIONS.has(action);
 			const isCrossFile = isProjectIndexed || action === "code_actions";
@@ -2007,7 +2010,8 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			if (targetFile && isCrossFile) {
 				const checkout = await unservedCheckout(client, targetFile);
 				if (checkout && (!answer || !(await answerShowsCheckout(answer, targetFile, checkout)))) {
-					output += `\nnote: ${serverName} indexes ${client.cwd} only and cannot load the checkout ${checkout}; these results may describe ${client.cwd}'s copy of the code`;
+					const root = clientWorkspaceRoot(client);
+					output += `\nnote: ${serverName} indexes ${root} only and cannot load the checkout ${checkout}; these results may describe ${root}'s copy of the code`;
 				}
 			}
 			return {

@@ -30,9 +30,11 @@ export interface LspConfig {
 	 * Servers whose root markers are not in the session cwd itself. Inside the cwd (a monorepo
 	 * package whose `package.json` or `go.mod` sits in a subdirectory, a marker created after the
 	 * config loaded, or one above a cwd that is a project subdirectory), each joins `servers` the
-	 * first time a file is looked up whose nearest ancestor holds one of its markers. Files outside
-	 * the cwd get the servers their nearest marker directory has markers for, resolved from PATH only:
-	 * a project the agent merely touches is not trusted to supply binaries the way the session cwd is.
+	 * first time a file is looked up whose nearest ancestor holds one of its markers; a marker
+	 * above the cwd records that directory as the server's `rootDir`, so the client works in the
+	 * project it belongs to rather than the cwd subdirectory. Files outside the cwd get the servers
+	 * their nearest marker directory has markers for, resolved from PATH only: a project the agent
+	 * merely touches is not trusted to supply binaries the way the session cwd is.
 	 */
 	nested?: NestedServers;
 	/** Servers a project marker called for whose binary does not resolve, with the command looked up. */
@@ -596,7 +598,11 @@ function activateNestedServers(config: LspConfig, filePath: string): void {
 		const markerDir = nearestRootMarkerDir(filePath, serverConfig.rootMarkers);
 		if (!markerDir) continue;
 		delete nested.servers[name];
-		const localRoots = isInside(markerDir, nested.cwd) ? [markerDir, nested.cwd] : [nested.cwd, markerDir];
+		// A marker above the cwd names the project the server belongs to; one below it
+		// stays rooted at the cwd so the packages of one monorepo share a client.
+		const inside = isInside(markerDir, nested.cwd);
+		const rootDir = inside ? undefined : markerDir;
+		const localRoots = inside ? [markerDir, nested.cwd] : [nested.cwd, markerDir];
 		const resolved = resolveCommand(
 			serverConfig.command,
 			nested.cwd,
@@ -606,7 +612,10 @@ function activateNestedServers(config: LspConfig, filePath: string): void {
 			(config.unresolved ??= {})[name] = serverConfig;
 			continue;
 		}
-		activated[name] = { ...serverConfig, resolvedCommand: resolved };
+		activated[name] =
+			rootDir === undefined
+				? { ...serverConfig, resolvedCommand: resolved }
+				: { ...serverConfig, resolvedCommand: resolved, rootDir };
 		projectDir ??= markerDir;
 	}
 	if (projectDir === undefined) return;
@@ -633,7 +642,7 @@ function projectServers(nested: NestedServers, markerDir: string, name: string):
 			localRoots: [],
 			cache: WhichCachePolicy.Fresh,
 		});
-		if (resolved) servers[candidate] = { ...serverConfig, resolvedCommand: resolved };
+		if (resolved) servers[candidate] = { ...serverConfig, resolvedCommand: resolved, rootDir: markerDir };
 		else unresolved[candidate] = serverConfig;
 	}
 	selectTypescriptServer(servers, markerDir);
