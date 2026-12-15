@@ -229,6 +229,7 @@ describe("Gemini Interactions request", () => {
 			thinking_level: "xhigh",
 			thinking_summaries: "auto",
 			tool_choice: { allowed_tools: { mode: "any", tools: ["read_file"] } },
+			stream_function_call_arguments: true,
 		});
 		expect(body.tools).toEqual([
 			{
@@ -308,6 +309,7 @@ describe("Gemini Interactions request", () => {
 			thinking_level: "minimal",
 			thinking_summaries: "auto",
 			max_output_tokens: 4096,
+			stream_function_call_arguments: true,
 		});
 	});
 });
@@ -442,6 +444,29 @@ describe("Gemini Interactions stream", () => {
 		expect(errored.errorMessage).toContain("missing a thought_signature");
 		expect(failedTurn.stopReason).toBe("error");
 		expect(failedTurn.errorMessage).toContain("failed");
+	});
+
+	it("retries a failed interaction whose errors report a malformed tool call", async () => {
+		const failed = SUMMARY_TURN.replace(
+			'"status":"completed"',
+			`"status":"failed","errors":${JSON.stringify([
+				{
+					message:
+						"Model generated invalid JSON syntax and the output could not be parsed. Please retry the request.",
+					code: "malformed_tool_call",
+				},
+			])}`,
+		);
+
+		const message = await streamGoogleInteractions(hydrogen, userTurn, {
+			apiKey: "k",
+			fetch: scripted([() => sse(failed)]).fetch,
+		}).result();
+
+		expect(message.stopReason).toBe("error");
+		expect(message.errorMessage).toContain("Model generated invalid JSON syntax");
+		expect(AIError.is(message.errorId, AIError.Flag.MalformedFunctionCall)).toBe(true);
+		expect(AIError.retriable(message.errorId)).toBe(true);
 	});
 });
 

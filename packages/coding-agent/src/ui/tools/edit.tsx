@@ -350,6 +350,8 @@ interface HeadFacts {
 	readonly line?: number;
 	readonly href?: string;
 	readonly rename?: string;
+	/** A plain move (the terminal's inline `Move` row): titled `Move`. */
+	readonly moved?: boolean;
 	readonly added: number;
 	readonly removed: number;
 	readonly diagnostics?: readonly (FileDiagnostics | undefined)[];
@@ -365,7 +367,7 @@ function editHead(facts: HeadFacts): ToolHead {
 	].filter((part): part is string => part !== undefined);
 	const badge = facts.diagnostics && diagnosticsBadge(facts.diagnostics);
 	return {
-		title: multi ? "Edit" : operationTitle(facts.op),
+		title: multi ? "Edit" : facts.moved ? "Move" : operationTitle(facts.op),
 		target: files
 			? fileNames(files.map(shownPath))
 			: facts.path
@@ -378,9 +380,9 @@ function editHead(facts: HeadFacts): ToolHead {
 	};
 }
 
-/** A file's diff: hunks for Tern, the compact text for the terminal. */
-function DiffNode(props: { readonly diff: string; readonly path: string }): JSXNode {
-	return <diff hunks={parseCompactDiff(props.diff)} path={props.path || undefined} />;
+/** A file's diff: hunks for Tern, the compact text for the terminal; `stream` while the args still grow it. */
+function DiffNode(props: { readonly diff: string; readonly path: string; readonly stream?: boolean }): JSXNode {
+	return <diff hunks={parseCompactDiff(props.diff)} path={props.path || undefined} stream={props.stream} />;
 }
 
 /** A file's section in a multi-file view: path and its `+a −r` head. */
@@ -566,7 +568,7 @@ function callView(args: EditArgs, state: ToolViewState, defaultMode: EditMode | 
 					) : preview.notice ? (
 						<NoteText message={preview.notice} />
 					) : (
-						<DiffNode diff={preview.diff ?? ""} path={preview.path} />
+						<DiffNode diff={preview.diff ?? ""} path={preview.path} stream={spinning} />
 					)}
 				</FileSection>,
 			);
@@ -581,7 +583,7 @@ function callView(args: EditArgs, state: ToolViewState, defaultMode: EditMode | 
 		const text = diff ?? str(args.newText) ?? str(args.new_string) ?? str(args.patch);
 		if (previewDiff || (diff && args.op)) {
 			diffText = previewDiff ?? diff ?? "";
-			body.push(<DiffNode diff={diffText} path={facts.rawPath} />);
+			body.push(<DiffNode diff={diffText} path={facts.rawPath} stream={spinning} />);
 		} else if (text) {
 			body.push(<code text={text} path={facts.rawPath || undefined} />);
 		} else if (context.editDiffPreview) {
@@ -591,7 +593,7 @@ function callView(args: EditArgs, state: ToolViewState, defaultMode: EditMode | 
 			else if (preview.diff) {
 				diffText = preview.diff;
 				line = preview.firstChangedLine;
-				body.push(<DiffNode diff={preview.diff} path={facts.rawPath} />);
+				body.push(<DiffNode diff={preview.diff} path={facts.rawPath} stream={spinning} />);
 			}
 		}
 		const stats = diffText ? diffStats(diffText) : { added: 0, removed: 0 };
@@ -601,6 +603,7 @@ function callView(args: EditArgs, state: ToolViewState, defaultMode: EditMode | 
 			files: facts.paths,
 			line,
 			rename: facts.rename,
+			moved: card.kind === "inline" && facts.op !== "delete",
 			...stats,
 		});
 	}
@@ -741,6 +744,7 @@ function fileParts(
 			path: sanitizeText(rawPath),
 			line,
 			rename: rename === undefined ? undefined : sanitizeText(rename),
+			moved: inline && op !== "delete",
 			href: fileHref(detailPath),
 			...stats,
 		},
