@@ -151,33 +151,51 @@ export function bridgeIntegrationOptions(options: ExecutorOptions): ExecutorOpti
 // ─────────────────────────────────────────────────────────────────────────────
 
 type WireLocalProtocolOptions =
-	| { readonly mode: "live"; readonly artifactsDir?: () => string | null; readonly sessionId?: () => string | null }
-	| { readonly mode: "snapshot"; readonly artifactsDir: string | null; readonly sessionId: string | null };
+	| {
+			readonly mode: "live";
+			readonly artifactsDir?: () => string | null;
+			readonly sessionId?: () => string | null;
+			readonly ready?: () => Promise<void>;
+	  }
+	| {
+			readonly mode: "snapshot";
+			readonly artifactsDir: string | null;
+			readonly sessionId: string | null;
+			readonly ready?: () => Promise<void>;
+	  };
 
 function isLocalProtocolOptions(value: unknown): value is LocalProtocolOptions {
 	if (typeof value !== "object" || value === null || Object.getPrototypeOf(value) !== Object.prototype) return false;
 	let getters = 0;
 	for (const key in value) {
-		if (key !== "getArtifactsDir" && key !== "getSessionId") return false;
+		if (key !== "getArtifactsDir" && key !== "getSessionId" && key !== "ready") return false;
 		const getter: unknown = Reflect.get(value, key);
 		if (getter === undefined) continue;
 		if (typeof getter !== "function") return false;
-		getters++;
+		// A bare `{ ready }` object (e.g. test boot globals) is not a root mapping;
+		// the codec's decoder would also swallow its call arguments.
+		if (key !== "ready") getters++;
 	}
 	return getters > 0;
 }
 
 function encodeLocalProtocolOptions(options: LocalProtocolOptions): WireLocalProtocolOptions {
-	const { getArtifactsDir, getSessionId } = options;
+	const { getArtifactsDir, getSessionId, ready } = options;
 	if (isMainThread()) {
 		return {
 			mode: "live",
 			artifactsDir: getArtifactsDir && rpcSync(() => getArtifactsDir()),
 			sessionId: getSessionId && rpcSync(() => getSessionId()),
+			ready,
 		};
 	}
 	// Main never blocks on a worker, so it gets the values current at send time.
-	return { mode: "snapshot", artifactsDir: getArtifactsDir?.() ?? null, sessionId: getSessionId?.() ?? null };
+	return {
+		mode: "snapshot",
+		artifactsDir: getArtifactsDir?.() ?? null,
+		sessionId: getSessionId?.() ?? null,
+		ready,
+	};
 }
 
 function optionalGetter(value: unknown): (() => string | null) | undefined {
@@ -188,16 +206,29 @@ function optionalGetter(value: unknown): (() => string | null) | undefined {
 	};
 }
 
+/**
+ * A readiness hook from the other thread: calling the imported function returns
+ * a promise settled by its sender, so callers can await it as a local gate.
+ */
+function optionalReady(value: unknown): (() => Promise<void>) | undefined {
+	if (typeof value !== "function") return undefined;
+	const ready = value as () => Promise<unknown>;
+	return async () => {
+		await ready();
+	};
+}
+
 function decodeLocalProtocolOptions(data: unknown): LocalProtocolOptions {
 	if (typeof data !== "object" || data === null) throw new Error("local-protocol-options: malformed wire value");
 	const artifactsDir: unknown = Reflect.get(data, "artifactsDir");
 	const sessionId: unknown = Reflect.get(data, "sessionId");
+	const ready = optionalReady(Reflect.get(data, "ready"));
 	if (Reflect.get(data, "mode") === "live") {
-		return { getArtifactsDir: optionalGetter(artifactsDir), getSessionId: optionalGetter(sessionId) };
+		return { getArtifactsDir: optionalGetter(artifactsDir), getSessionId: optionalGetter(sessionId), ready };
 	}
 	const dir = typeof artifactsDir === "string" ? artifactsDir : null;
 	const id = typeof sessionId === "string" ? sessionId : null;
-	return { getArtifactsDir: () => dir, getSessionId: () => id };
+	return { getArtifactsDir: () => dir, getSessionId: () => id, ready };
 }
 
 const localProtocolOptionsCodec: RpcCodec<LocalProtocolOptions> = {

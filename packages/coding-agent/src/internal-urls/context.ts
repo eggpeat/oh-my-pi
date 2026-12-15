@@ -19,14 +19,18 @@ import { cfgCompactionExperimentalContextManagement } from "../session/context-s
  * session's root. Takes a tool session or a `SessionManager`.
  */
 export function sessionLocalProtocolOptions(
-	session: Pick<ToolSession, "localProtocolOptions" | "getArtifactsDir" | "getSessionId">,
+	session: Pick<ToolSession, "localProtocolOptions" | "getArtifactsDir" | "getSessionId"> & {
+		/** A `SessionManager` supplies this so reads wait for a transition's artifact copy. */
+		waitForPendingArtifactCopy?: () => Promise<void>;
+	},
 ): LocalProtocolOptions {
-	return (
-		session.localProtocolOptions ?? {
-			getArtifactsDir: () => session.getArtifactsDir?.() ?? null,
-			getSessionId: () => session.getSessionId?.() ?? null,
-		}
-	);
+	if (session.localProtocolOptions) return session.localProtocolOptions;
+	const waitForPendingArtifactCopy = session.waitForPendingArtifactCopy;
+	return {
+		getArtifactsDir: () => session.getArtifactsDir?.() ?? null,
+		getSessionId: () => session.getSessionId?.() ?? null,
+		ready: waitForPendingArtifactCopy ? () => waitForPendingArtifactCopy.call(session) : undefined,
+	};
 }
 
 /**

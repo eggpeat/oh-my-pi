@@ -1567,7 +1567,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			cwd: session.sessionManager.getCwd(),
 			sessionFile: session.sessionFile,
 			settings: session.settings,
-			localProtocolOptions: {
+			localProtocolOptions: session.sessionManager.getLocalProtocolOptions?.() ?? {
 				getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
 				getSessionId: () => session.sessionManager.getSessionId(),
 			},

@@ -39,7 +39,7 @@ import type { SessionTreePosition } from "../modes/view-model/status-line/host";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { moveFileAcrossDevices } from "../utils/atomic-file";
 import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundled/annotate/draft-store";
-import { resolveLocalRoot } from "../internal-urls/local-root";
+import { type LocalProtocolOptions, resolveLocalRoot } from "../internal-urls/local-root";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { type ProjectPathMove, remapMovePath } from "./move-control";
 import { ProjectMoveWriter } from "./project-move-writer";
@@ -4379,6 +4379,29 @@ export class SessionManager {
 	getArtifactsDir(): string | null {
 		if (this.#adoptedArtifactManager) return this.#adoptedArtifactManager.sessionDir;
 		return artifactsDirectoryFor(this.#sessionFile);
+	}
+
+	/**
+	 * Resolve once the background artifact copy a session move or branch started
+	 * into the current session file has landed, so `local://` reads see the
+	 * copied files. A copy for a session file this manager has already moved
+	 * past cannot seed the current root, so it resolves immediately.
+	 */
+	async waitForPendingArtifactCopy(): Promise<void> {
+		const pending = this.#pendingArtifactCopy;
+		if (pending && pending.sessionFile === this.#sessionFile) await pending.done;
+	}
+
+	/**
+	 * This session's `local://` mapping: its artifacts dir and id now, plus the
+	 * readiness hook that waits for a transition's background artifact copy.
+	 */
+	getLocalProtocolOptions(): LocalProtocolOptions {
+		return {
+			getArtifactsDir: () => this.getArtifactsDir(),
+			getSessionId: () => this.getSessionId(),
+			ready: () => this.waitForPendingArtifactCopy(),
+		};
 	}
 
 	adoptArtifactManager(manager: ArtifactManagerApi): void {

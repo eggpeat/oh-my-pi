@@ -27,6 +27,7 @@ import type { RequestMonitor } from "./request-trace";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { currentThreadId } from "../thread/identity";
+import type { LocalProtocolOptions } from "../internal-urls/local-root";
 import type { AgentSession } from "./agent-session";
 import type { RawSseSource } from "../debug/raw-sse-buffer";
 import type { AgentSessionEvent, AgentSessionEventListener } from "./agent-session-events";
@@ -66,6 +67,8 @@ export interface AgentSessionManagerHandle {
 	getSessionFile(): string | undefined;
 	/** Artifacts directory, or null when the session is not persisted. */
 	getArtifactsDir(): string | null;
+	/** The session's `local://` mapping, including its artifact-copy readiness, when the home thread exposes it. */
+	getLocalProtocolOptions?(): LocalProtocolOptions;
 	/** Cumulative usage, including off-transcript model calls and nested task results. */
 	getUsageStatistics(): UsageStatistics;
 	/** Spend the session held when it was forked; its counters start from zero above it. */

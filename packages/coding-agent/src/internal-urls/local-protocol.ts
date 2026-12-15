@@ -235,6 +235,7 @@ export interface LocalFileEntry {
  * symlinks, so each entry is a real file inside the root.
  */
 export async function listLocalFiles(options: LocalProtocolOptions): Promise<LocalFileEntry[]> {
+	await options.ready?.();
 	const root = path.resolve(resolveLocalRoot(options));
 	let names: string[];
 	try {
@@ -348,6 +349,7 @@ type ResolvedLocalTarget =
  * consume the resolved path.
  */
 async function resolveLocalTarget(url: InternalUrl, opts: LocalProtocolOptions): Promise<ResolvedLocalTarget> {
+	await opts.ready?.();
 	const localRoot = path.resolve(resolveLocalRoot(opts));
 	await fs.mkdir(localRoot, { recursive: true });
 
@@ -397,6 +399,7 @@ async function locateLocalTarget(
 	opts: LocalProtocolOptions,
 	create: boolean,
 ): Promise<string | null> {
+	await opts.ready?.();
 	const localRoot = path.resolve(resolveLocalRoot(opts));
 	const relativePath = extractRelativePath(url);
 	const targetPath = relativePath ? path.resolve(localRoot, relativePath) : localRoot;
@@ -490,10 +493,12 @@ export class LocalProtocolHandler implements ProtocolHandler {
 			.find(ref => ref.kind === "main");
 		const sessionManager = main?.session?.sessionManager;
 		if (!sessionManager) return undefined;
-		return {
-			getArtifactsDir: () => sessionManager.getArtifactsDir(),
-			getSessionId: () => sessionManager.getSessionId(),
-		};
+		return (
+			sessionManager.getLocalProtocolOptions?.() ?? {
+				getArtifactsDir: () => sessionManager.getArtifactsDir(),
+				getSessionId: () => sessionManager.getSessionId(),
+			}
+		);
 	}
 
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
@@ -538,6 +543,7 @@ export class LocalProtocolHandler implements ProtocolHandler {
 	async complete(_query?: string, context?: ResolveContext): Promise<UrlCompletion[]> {
 		const opts = LocalProtocolHandler.resolveOptions(context);
 		if (!opts) return [];
+		await opts.ready?.();
 		const localRoot = path.resolve(resolveLocalRoot(opts));
 		try {
 			const files = await listCompletionFiles(localRoot);

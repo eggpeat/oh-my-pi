@@ -68,6 +68,8 @@ export interface IntegrationsProbe {
 	}>;
 	/** Read local-protocol getters synchronously, twice with an awaited gap the test fills. */
 	localRoot(options: LocalProtocolOptions): Promise<string>;
+	/** Await the local-protocol readiness hook as this worker sees it. */
+	localReady(options: LocalProtocolOptions): Promise<void>;
 	/** Bind prepared extensions in this thread and list the commands they registered. */
 	bindExtensions(prepared: PreparedExtension[], cwd: string): Promise<{ commands: string[]; errors: string[] }>;
 }
@@ -236,6 +238,9 @@ function buildProbe(): IntegrationsProbe {
 			approvalTargets: options.customTools?.[0]?.approvalCacheTargets?.({ path: "a.txt" }),
 		}),
 		localRoot: async options => resolveLocalRoot(options),
+		localReady: async options => {
+			await options.ready?.();
+		},
 		bindExtensions: async (prepared, cwd) => {
 			const result = await bindPreparedExtensions(prepared, cwd);
 			return {

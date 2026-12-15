@@ -3236,10 +3236,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			setActiveRules([...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()]);
 			if (asyncJobManager && !AsyncJobManager.instance()) AsyncJobManager.setInstance(asyncJobManager);
 		}
-		const localProtocolOptions = options.localProtocolOptions ?? {
-			getArtifactsDir,
-			getSessionId: () => sessionManager.getSessionId?.() ?? null,
-		};
+		const localProtocolOptions = options.localProtocolOptions ?? sessionManager.getLocalProtocolOptions();
 		if (options.localProtocolOptions && !options.parentTaskPrefix) {
 			LocalProtocolHandler.setOverride(options.localProtocolOptions);
 		}

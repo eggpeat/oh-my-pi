@@ -233,7 +233,14 @@ describe("integrations thread service", () => {
 
 	it("makes bridged executor options and local-protocol getters synchronous in the worker", async () => {
 		let artifacts = path.join(dir, "artifacts-a");
-		const local: LocalProtocolOptions = { getArtifactsDir: () => artifacts, getSessionId: () => "parent" };
+		let readyCalls = 0;
+		const local: LocalProtocolOptions = {
+			getArtifactsDir: () => artifacts,
+			getSessionId: () => "parent",
+			ready: async () => {
+				readyCalls++;
+			},
+		};
 		const roots = { explicit: ["/ext"], mode: "merge" as const, configured: [], configuredLevel: "user" as const };
 		const options: ExecutorOptions = {
 			cwd: dir,
@@ -264,6 +271,8 @@ describe("integrations thread service", () => {
 		expect(await probe.localRoot(local)).toBe(resolveLocalRoot(local));
 		artifacts = path.join(dir, "artifacts-b");
 		expect(await probe.localRoot(local)).toBe(resolveLocalRoot(local));
+		await probe.localReady(local);
+		expect(readyCalls).toBe(1);
 	}, 20_000);
 
 	it("re-binds a parent-prepared extension against the worker's own ExtensionAPI", async () => {

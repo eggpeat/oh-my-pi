@@ -59,6 +59,7 @@
 ### Fixed
 
 - Fixed `changes.jsonl` being reported as a subagent by `--restore`, anonymized dumps, and `history://` ([#22953](https://github.com/can1357/oh-my-pi/issues/22953))
+- Branching or moving a session keeps its saved `local://` files readable right away instead of reporting them missing while they are still being copied ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 
 - The turn's time, tokens and cost line sits right under the answer with a clock icon instead of after a blank line
 - The tok/s and session title row stays on the composer when you paste or attach something; the attachment cards now show above it
