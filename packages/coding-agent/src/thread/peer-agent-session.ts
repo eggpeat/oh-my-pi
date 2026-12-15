@@ -106,6 +106,11 @@ export class PeerAgentSession implements AgentSessionHandle {
 			getSessionId: () => this.#field("sessionId"),
 			getSessionFile: () => this.#field("sessionFile"),
 			getArtifactsDir: () => this.#field("artifactsDir"),
+			getLocalProtocolOptions: () => ({
+				getArtifactsDir: () => this.#field("artifactsDir"),
+				getSessionId: () => this.#field("sessionId"),
+				captureRoot: () => mainBridge().remote.call("captureLocalProtocolRoot", this),
+			}),
 			getUsageStatistics: () => this.#field("usageStatistics"),
 			getForkBaseline: () => this.#field("forkBaseline"),
 		};

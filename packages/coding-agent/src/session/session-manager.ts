@@ -39,7 +39,7 @@ import type { SessionTreePosition } from "../modes/view-model/status-line/host";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { moveFileAcrossDevices } from "../utils/atomic-file";
 import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundled/annotate/draft-store";
-import { type LocalProtocolOptions, resolveLocalRoot } from "../internal-urls/local-root";
+import { type LocalProtocolOptions, type LocalRootSnapshot, resolveLocalRoot } from "../internal-urls/local-root";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { type ProjectPathMove, remapMovePath } from "./move-control";
 import { ProjectMoveWriter } from "./project-move-writer";
@@ -4382,25 +4382,31 @@ export class SessionManager {
 	}
 
 	/**
-	 * Resolve once the background artifact copy a session move or branch started
-	 * into the current session file has landed, so `local://` reads see the
-	 * copied files. A copy for a session file this manager has already moved
-	 * past cannot seed the current root, so it resolves immediately.
+	 * Capture this session's `local://` root and the copy that seeds it in one
+	 * step. An adopted parent root uses the manager's own readiness, so a child
+	 * waits for the parent's copy rather than its own copy of another folder.
 	 */
-	async waitForPendingArtifactCopy(): Promise<void> {
+	captureLocalProtocolRoot(): LocalRootSnapshot {
+		const adopted = this.#adoptedArtifactManager;
+		const artifactsDir = adopted ? adopted.sessionDir : artifactsDirectoryFor(this.#sessionFile);
+		const root = resolveLocalRoot({
+			getArtifactsDir: () => artifactsDir,
+			getSessionId: () => this.#sessionId,
+		});
+		if (adopted) return { root, ready: adopted.whenReady() };
 		const pending = this.#pendingArtifactCopy;
-		if (pending && pending.sessionFile === this.#sessionFile) await pending.done;
+		return {
+			root,
+			ready: this.#sessionFile && pending?.sessionFile === this.#sessionFile ? pending.done : undefined,
+		};
 	}
 
-	/**
-	 * This session's `local://` mapping: its artifacts dir and id now, plus the
-	 * readiness hook that waits for a transition's background artifact copy.
-	 */
+	/** This session's `local://` mapping, including the hook that captures it with its seeding copy. */
 	getLocalProtocolOptions(): LocalProtocolOptions {
 		return {
 			getArtifactsDir: () => this.getArtifactsDir(),
 			getSessionId: () => this.getSessionId(),
-			ready: () => this.waitForPendingArtifactCopy(),
+			captureRoot: () => this.captureLocalProtocolRoot(),
 		};
 	}
 

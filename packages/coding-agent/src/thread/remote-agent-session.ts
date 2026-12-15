@@ -379,6 +379,11 @@ export class RemoteAgentSession implements AgentViewSession {
 			getSessionId: () => this.#state.sessionId,
 			getSessionFile: () => this.#state.sessionFile,
 			getArtifactsDir: () => this.#state.artifactsDir,
+			getLocalProtocolOptions: () => ({
+				getArtifactsDir: () => this.#state.artifactsDir,
+				getSessionId: () => this.#state.sessionId,
+				captureRoot: () => this.#command("captureLocalProtocolRoot"),
+			}),
 			getUsageStatistics: () => this.#state.usageStatistics,
 			getForkBaseline: () => this.#state.forkBaseline,
 			getSessionName: () => this.#view.sessionName,

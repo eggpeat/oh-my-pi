@@ -52,6 +52,7 @@ export type ArtifactManagerProtocol = {
 	allocatePath: RpcMethod<[], { id: string; path: string }>;
 	exists: RpcMethod<[id: string], boolean>;
 	getPath: RpcMethod<[id: string], string | null>;
+	whenReady: RpcMethod<[], void>;
 };
 
 /** Protocol of kind {@link AGENT_STORAGE_KIND}. */
@@ -254,6 +255,10 @@ export class RemoteArtifactManager
 	adoptProjectPaths(paths: readonly ProjectPathMove[]): void {
 		if (this.#dir) this.#dir = remapMovePath(this.#dir, paths);
 		if (this.#sessionDir) this.#sessionDir = remapMovePath(this.#sessionDir, paths);
+	}
+
+	async whenReady(): Promise<void> {
+		await this.#remote.call("whenReady");
 	}
 
 	async allocatePath(): Promise<{ id: string; path: string }> {

@@ -233,14 +233,7 @@ describe("integrations thread service", () => {
 
 	it("makes bridged executor options and local-protocol getters synchronous in the worker", async () => {
 		let artifacts = path.join(dir, "artifacts-a");
-		let readyCalls = 0;
-		const local: LocalProtocolOptions = {
-			getArtifactsDir: () => artifacts,
-			getSessionId: () => "parent",
-			ready: async () => {
-				readyCalls++;
-			},
-		};
+		const local: LocalProtocolOptions = { getArtifactsDir: () => artifacts, getSessionId: () => "parent" };
 		const roots = { explicit: ["/ext"], mode: "merge" as const, configured: [], configuredLevel: "user" as const };
 		const options: ExecutorOptions = {
 			cwd: dir,
@@ -271,8 +264,39 @@ describe("integrations thread service", () => {
 		expect(await probe.localRoot(local)).toBe(resolveLocalRoot(local));
 		artifacts = path.join(dir, "artifacts-b");
 		expect(await probe.localRoot(local)).toBe(resolveLocalRoot(local));
-		await probe.localReady(local);
-		expect(readyCalls).toBe(1);
+	}, 20_000);
+
+	it("waits in the worker for the artifact copy captured with the folder", async () => {
+		const artifacts = path.join(dir, "artifacts-ready");
+		const localRoot = path.join(artifacts, "local");
+		const copyGate = Promise.withResolvers<void>();
+		const awaited = Promise.withResolvers<void>();
+		const local: LocalProtocolOptions = {
+			getArtifactsDir: () => artifacts,
+			getSessionId: () => "parent",
+			captureRoot: () => ({
+				root: localRoot,
+				ready: {
+					// oxlint-disable-next-line unicorn/no-thenable -- signals the exact moment the worker awaits the copy
+					then(onFulfilled: () => void) {
+						awaited.resolve();
+						return copyGate.promise.then(async () => {
+							await Bun.write(path.join(localRoot, "0.log"), "copied after wait");
+							onFulfilled();
+						});
+					},
+				} as unknown as Promise<void>,
+			}),
+		};
+
+		const reading = probe.localReady(local);
+		const first = await Promise.race([
+			awaited.promise.then(() => "awaited" as const),
+			reading.then(() => "returned" as const),
+		]);
+		expect(first).toBe("awaited");
+		copyGate.resolve();
+		expect(await reading).toBe("copied after wait");
 	}, 20_000);
 
 	it("re-binds a parent-prepared extension against the worker's own ExtensionAPI", async () => {
@@ -397,6 +421,10 @@ describe("MCP tool views a worker opened on main", () => {
 			const { key, scope } = await worker.probe.openAgentSession(agentId, registry);
 			const mirror = findRemoteSession(key);
 			if (!(mirror instanceof RemoteAgentSession)) throw new Error(`main holds no mirror of ${agentId}'s session`);
+			// The mirrored handle captures local:// roots on the owning worker, copy included.
+			expect(await mirror.sessionManager.getLocalProtocolOptions?.().captureRoot?.()).toEqual(
+				expect.objectContaining({ root: expect.stringContaining("omp-local") }),
+			);
 			// The agent's record holds the mirror and a session file, so the worker's exit parks it.
 			AgentRegistry.global().register({
 				id: agentId,

@@ -38,6 +38,8 @@ export interface PeerReport {
 	sessionFile: string | undefined;
 	canonical: boolean;
 	casBySession: boolean;
+	/** `local://` root captured through the peer handle, with its seeding copy. */
+	localRoot: string | undefined;
 }
 
 /** Identity and run options of a test worker session. */
@@ -275,6 +277,7 @@ const probe: AgentsProbe = {
 			sessionFile: session.sessionFile,
 			canonical: session === registry.get(id)?.session,
 			casBySession: registry.setStatus(id, "idle", session),
+			localRoot: (await session.sessionManager.getLocalProtocolOptions?.().captureRoot?.())?.root,
 		};
 	},
 	peerSubscribe: async id => {

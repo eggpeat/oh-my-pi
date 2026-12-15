@@ -74,6 +74,8 @@ export interface ArtifactManagerApi {
 	exists(id: string): Promise<boolean>;
 	/** Full path of a spill file, or null when it does not exist. */
 	getPath(id: string): Promise<string | null>;
+	/** Settles once the copy that seeded {@link dir} has landed (immediately when none was pending). */
+	whenReady(): Promise<void>;
 }
 
 /**
@@ -116,6 +118,10 @@ export class ArtifactManager implements ArtifactManagerApi {
 
 	get sessionDir(): string | null {
 		return this.#sessionDir;
+	}
+
+	async whenReady(): Promise<void> {
+		await this.#ready;
 	}
 
 	/** Rebind in place: nested sessions and published RPC handles keep the same manager. */

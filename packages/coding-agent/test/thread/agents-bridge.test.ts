@@ -249,6 +249,7 @@ describe("agent bridging across subagent workers", () => {
 			sessionFile: undefined,
 			canonical: true,
 			casBySession: true,
+			localRoot: expect.stringContaining("omp-local"),
 		});
 		expect(liveRef("Main").status).toBe("idle");
 

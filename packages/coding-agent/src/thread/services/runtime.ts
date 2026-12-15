@@ -106,6 +106,7 @@ const serveArtifactManager: RpcServe<ArtifactManager, ArtifactManagerProtocol> =
 	allocatePath: manager => manager.allocatePath(),
 	exists: (manager, id) => manager.exists(id),
 	getPath: (manager, id) => manager.getPath(id),
+	whenReady: manager => manager.whenReady(),
 };
 
 const serveAgentStorage: RpcServe<AgentStorage, AgentStorageProtocol> = {

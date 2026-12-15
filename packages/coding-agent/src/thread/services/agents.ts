@@ -25,6 +25,7 @@
  */
 import { logger } from "@oh-my-pi/pi-utils";
 import { IrcBus } from "../../irc/bus";
+import { captureLocalRoot } from "../../internal-urls/local-root";
 import { type AdoptOptions, type AgentReviver, AgentLifecycleManager } from "../../registry/agent-lifecycle";
 import { AgentRegistry, type RegistryListener } from "../../registry/agent-registry";
 import { PromptDroppedError, SessionBusyError } from "../../session/agent-session";
@@ -280,6 +281,13 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 		read: (_bridge, session, fields) => readSessionFields(session, fields),
 		readMessages: (_bridge, session) => toWireData(session.messages),
 		hasQueuedIrcFrom: (_bridge, session, from) => session.hasQueuedIrcFrom(from),
+		captureLocalProtocolRoot: (_bridge, session) =>
+			captureLocalRoot(
+				session.sessionManager.getLocalProtocolOptions?.() ?? {
+					getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
+					getSessionId: () => session.sessionManager.getSessionId(),
+				},
+			),
 		subscribe: (bridge, session, listener) =>
 			bridge.forward(listener, forward => session.subscribe(event => forward(toWireData(event)))),
 		subscribeRunState: (bridge, session, listener) =>

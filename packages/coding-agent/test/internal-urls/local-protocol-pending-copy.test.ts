@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { InternalUrlRouter, LocalProtocolHandler, listLocalFiles } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import { ArtifactManager } from "@oh-my-pi/pi-coding-agent/session/artifacts";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
@@ -23,7 +24,7 @@ describe("local:// reads during a pending artifact copy", () => {
 		await tmp.remove();
 	});
 
-	/** Options whose readiness gate writes `0.log` only once the copy is released. */
+	/** Options whose captured copy writes `0.log` only once the copy is released. */
 	function pendingCopy(root: string, copy: () => Promise<void>) {
 		const gate = Promise.withResolvers<void>();
 		let seeded = false;
@@ -31,12 +32,14 @@ describe("local:// reads during a pending artifact copy", () => {
 			options: {
 				getArtifactsDir: () => root,
 				getSessionId: () => "pending-copy",
-				ready: async () => {
-					await gate.promise;
-					if (seeded) return;
-					seeded = true;
-					await copy();
-				},
+				captureRoot: () => ({
+					root: path.join(root, "local"),
+					ready: gate.promise.then(async () => {
+						if (seeded) return;
+						seeded = true;
+						await copy();
+					}),
+				}),
 			},
 			release: () => gate.resolve(),
 		};
@@ -72,6 +75,49 @@ describe("local:// reads during a pending artifact copy", () => {
 		const completing = router.complete("local", "", { localProtocolOptions: copy.options });
 		copy.release();
 		expect((await completing)?.map(entry => entry.value)).toEqual(["0.log"]);
+	});
+
+	it("keeps the folder captured with its copy when the session switches while waiting", async () => {
+		const oldRoot = tmp.join("old");
+		const gate = Promise.withResolvers<void>();
+		let currentRoot = oldRoot;
+		const options = {
+			getArtifactsDir: () => currentRoot,
+			getSessionId: () => "switching",
+			captureRoot: () => ({
+				root: path.join(oldRoot, "local"),
+				ready: gate.promise.then(async () => {
+					await Bun.write(path.join(oldRoot, "local", "0.log"), "old root spill");
+				}),
+			}),
+		};
+
+		const listing = listLocalFiles(options);
+		// A session switch lands while the read waits for the captured copy.
+		currentRoot = tmp.join("new");
+		gate.resolve();
+		expect((await listing).map(file => file.url)).toEqual(["local://0.log"]);
+	});
+
+	it("waits for the copy seeding an adopted parent artifact manager", async () => {
+		const sessionDir = tmp.join("parent-session");
+		const localDir = path.join(sessionDir, "local");
+		const gate = Promise.withResolvers<void>();
+		const ready = (async () => {
+			await gate.promise;
+			await Bun.write(path.join(localDir, "0.log"), "adopted parent spill");
+		})();
+		const parent = new ArtifactManager(localDir, sessionDir, ready);
+		const child = SessionManager.create(tmp.path(), tmp.path());
+		child.adoptArtifactManager(parent);
+		try {
+			const listing = listLocalFiles(child.getLocalProtocolOptions());
+			gate.resolve();
+			expect((await listing).map(file => file.url)).toEqual(["local://0.log"]);
+		} finally {
+			gate.resolve();
+			await child.close();
+		}
 	});
 
 	it("waits for the artifact copy a branch starts before locating a kept spill", async () => {

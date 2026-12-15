@@ -7,16 +7,41 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { LOCAL_ROOT_DIR } from "../session/artifacts-dir-entries";
 
+/** A `local://` root and the background copy that seeds it, captured together. */
+export interface LocalRootSnapshot {
+	/** Absolute `local://` root. */
+	root: string;
+	/**
+	 * Settles once the copy that seeds {@link root} has landed. Reads wait on it
+	 * so a `local://` reference kept across a branch or session move resolves to
+	 * the copied file instead of a missing one.
+	 */
+	ready?: PromiseLike<void>;
+}
+
 export interface LocalProtocolOptions {
 	getArtifactsDir?: () => string | null;
 	getSessionId?: () => string | null;
 	/**
-	 * Settles once a session transition's background artifact copy into this
-	 * root has landed. Reads wait on it so a `local://` reference kept across a
-	 * branch or session move resolves to the copied file instead of a missing
-	 * one. Absent when the options do not belong to a live session.
+	 * Capture {@link resolveLocalRoot}'s answer together with the copy that
+	 * seeds it in one step. Capturing both at once keeps a session switch from
+	 * pairing one session's folder with another session's copy. Async when the
+	 * session is homed on another thread.
 	 */
-	ready?: () => Promise<void>;
+	captureRoot?: () => LocalRootSnapshot | Promise<LocalRootSnapshot>;
+}
+
+/**
+ * Capture the current root and its seeding copy in one step. Options without a
+ * {@link LocalProtocolOptions.captureRoot} hook have no copy to wait for.
+ */
+export async function captureLocalRoot(
+	options: LocalProtocolOptions,
+	platform: NodeJS.Platform = process.platform,
+): Promise<LocalRootSnapshot> {
+	const capture = options.captureRoot;
+	if (capture) return await capture();
+	return { root: resolveLocalRoot(options, platform) };
 }
 
 const WINDOWS_LOCAL_ROOT_MAX_CHARS = 180;

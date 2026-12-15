@@ -68,8 +68,8 @@ export interface IntegrationsProbe {
 	}>;
 	/** Read local-protocol getters synchronously, twice with an awaited gap the test fills. */
 	localRoot(options: LocalProtocolOptions): Promise<string>;
-	/** Await the local-protocol readiness hook as this worker sees it. */
-	localReady(options: LocalProtocolOptions): Promise<void>;
+	/** Await the captured local-protocol copy, then read `0.log` from the captured root. */
+	localReady(options: LocalProtocolOptions): Promise<string>;
 	/** Bind prepared extensions in this thread and list the commands they registered. */
 	bindExtensions(prepared: PreparedExtension[], cwd: string): Promise<{ commands: string[]; errors: string[] }>;
 }
@@ -239,7 +239,9 @@ function buildProbe(): IntegrationsProbe {
 		}),
 		localRoot: async options => resolveLocalRoot(options),
 		localReady: async options => {
-			await options.ready?.();
+			const snapshot = options.captureRoot ? await options.captureRoot() : { root: resolveLocalRoot(options) };
+			await snapshot.ready;
+			return Bun.file(`${snapshot.root}/0.log`).text();
 		},
 		bindExtensions: async (prepared, cwd) => {
 			const result = await bindPreparedExtensions(prepared, cwd);

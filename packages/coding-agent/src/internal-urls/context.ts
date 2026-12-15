@@ -7,7 +7,7 @@ import type { ToolSession } from "../tools";
 import { owningSessionId } from "../tools/session-id";
 import { getExperimentalContextSession } from "../tools/context-notes";
 import type { MCPElicitHandler } from "../mcp/types";
-import type { LocalProtocolOptions } from "./local-protocol";
+import type { LocalProtocolOptions, LocalRootSnapshot } from "./local-protocol";
 import type { ResolveContext, WriteContext } from "./types";
 
 import { cfgCompactionExperimentalContextManagement } from "../session/context-settings";
@@ -20,16 +20,16 @@ import { cfgCompactionExperimentalContextManagement } from "../session/context-s
  */
 export function sessionLocalProtocolOptions(
 	session: Pick<ToolSession, "localProtocolOptions" | "getArtifactsDir" | "getSessionId"> & {
-		/** A `SessionManager` supplies this so reads wait for a transition's artifact copy. */
-		waitForPendingArtifactCopy?: () => Promise<void>;
+		/** A `SessionManager` supplies this so reads capture the folder with its copy. */
+		captureLocalProtocolRoot?: () => LocalRootSnapshot;
 	},
 ): LocalProtocolOptions {
 	if (session.localProtocolOptions) return session.localProtocolOptions;
-	const waitForPendingArtifactCopy = session.waitForPendingArtifactCopy;
+	const captureLocalProtocolRoot = session.captureLocalProtocolRoot;
 	return {
 		getArtifactsDir: () => session.getArtifactsDir?.() ?? null,
 		getSessionId: () => session.getSessionId?.() ?? null,
-		ready: waitForPendingArtifactCopy ? () => waitForPendingArtifactCopy.call(session) : undefined,
+		captureRoot: captureLocalProtocolRoot ? () => captureLocalProtocolRoot.call(session) : undefined,
 	};
 }
 
