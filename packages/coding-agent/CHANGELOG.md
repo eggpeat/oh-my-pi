@@ -118,6 +118,8 @@
 - A later overlapping `edit` hunk no longer matches text an earlier hunk of the same call wrote (doubled prefixes such as `x.x.foo`)
 - `edit` matches ellipses that are part of the file's text (`……`, a trailing `…`) literally instead of rejecting or misreading them
 
+- A `/tan` clone's spills now live in the parent session's local folder, so `local://<N>.log` in the clone returns the clone's own output instead of the parent's unrelated file or an error ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+
 ## [19.6.1] - 2026-12-14
 
 ### Breaking Changes
