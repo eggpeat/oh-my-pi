@@ -9,7 +9,7 @@ describe("completion event retention", () => {
 					[process.execPath, path.join(import.meta.dir, "fixtures/completion-retention.ts"), completion, outcome],
 					{ stdout: "pipe", stderr: "pipe" },
 				);
-				const timeout = setTimeout(() => child.kill(), 10_000);
+				const timeout = setTimeout(() => child.kill(), 25_000);
 				try {
 					const [stdout, stderr, exitCode] = await Promise.all([
 						new Response(child.stdout).text(),
@@ -22,7 +22,7 @@ describe("completion event retention", () => {
 					child.kill();
 					await child.exited;
 				}
-			}, 15_000);
+			}, 30_000);
 		}
 	}
 });
