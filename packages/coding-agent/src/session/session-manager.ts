@@ -39,7 +39,7 @@ import type { SessionTreePosition } from "../modes/view-model/status-line/host";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { moveFileAcrossDevices } from "../utils/atomic-file";
 import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundled/annotate/draft-store";
-import { type LocalProtocolOptions, type LocalRootSnapshot, resolveLocalRoot } from "../internal-urls/local-root";
+import { type LocalProtocolOptions, resolveLocalRoot } from "../internal-urls/local-root";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { type ProjectPathMove, remapMovePath } from "./move-control";
 import { ProjectMoveWriter } from "./project-move-writer";
@@ -4382,23 +4382,25 @@ export class SessionManager {
 	}
 
 	/**
-	 * Capture this session's `local://` root and the copy that seeds it in one
-	 * step. An adopted parent root uses the manager's own readiness, so a child
-	 * waits for the parent's copy rather than its own copy of another folder.
+	 * The `local://` root once the copy that seeds it has landed. An adopted
+	 * parent root uses the manager's own directory and readiness together, so a
+	 * child waits for the parent's copy instead of resolving its own folder.
 	 */
-	captureLocalProtocolRoot(): LocalRootSnapshot {
+	async captureLocalProtocolRoot(): Promise<string> {
 		const adopted = this.#adoptedArtifactManager;
-		const artifactsDir = adopted ? adopted.sessionDir : artifactsDirectoryFor(this.#sessionFile);
+		if (adopted) {
+			const root = adopted.dir;
+			await adopted.whenReady?.call(adopted);
+			return root;
+		}
+		const sessionFile = this.#sessionFile;
+		const pending = this.#pendingArtifactCopy;
 		const root = resolveLocalRoot({
-			getArtifactsDir: () => artifactsDir,
+			getArtifactsDir: () => artifactsDirectoryFor(sessionFile),
 			getSessionId: () => this.#sessionId,
 		});
-		if (adopted) return { root, ready: adopted.whenReady() };
-		const pending = this.#pendingArtifactCopy;
-		return {
-			root,
-			ready: this.#sessionFile && pending?.sessionFile === this.#sessionFile ? pending.done : undefined,
-		};
+		if (sessionFile && pending?.sessionFile === sessionFile) await pending.done;
+		return root;
 	}
 
 	/** This session's `local://` mapping, including the hook that captures it with its seeding copy. */

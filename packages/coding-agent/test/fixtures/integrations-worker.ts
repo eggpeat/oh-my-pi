@@ -1,3 +1,5 @@
+import * as os from "node:os";
+import * as path from "node:path";
 import { type MessagePort, parentPort } from "node:worker_threads";
 import { Agent, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { ModelRegistry } from "../../src/config/model-registry";
@@ -8,6 +10,7 @@ import type { PreparedExtension } from "../../src/extensibility/extensions/types
 import { type LocalProtocolOptions, resolveLocalRoot } from "../../src/internal-urls/local-protocol";
 import { MCPManager } from "../../src/mcp/manager";
 import { AgentSession } from "../../src/session/agent-session";
+import { ArtifactManager } from "../../src/session/artifacts";
 import { SessionManager } from "../../src/session/session-manager";
 import { createMCPProxyTools, type ExecutorOptions } from "../../src/task/executor";
 import { setCurrentThreadId } from "../../src/thread/identity";
@@ -70,6 +73,12 @@ export interface IntegrationsProbe {
 	localRoot(options: LocalProtocolOptions): Promise<string>;
 	/** Await the captured local-protocol copy, then read `0.log` from the captured root. */
 	localReady(options: LocalProtocolOptions): Promise<string>;
+	/** Switch the folder the next worker-side local-protocol options report. */
+	setWorkerArtifacts(root: string): Promise<void>;
+	/** Release the artifact copy `openAgentSession` started for `scope`. */
+	releaseArtifactCopy(scope: string): Promise<void>;
+	/** Settle once that copy is being awaited by a main-side read. */
+	artifactCopyAwaited(scope: string): Promise<void>;
 	/** Bind prepared extensions in this thread and list the commands they registered. */
 	bindExtensions(prepared: PreparedExtension[], cwd: string): Promise<{ commands: string[]; errors: string[] }>;
 }
@@ -114,6 +123,8 @@ async function runTool(
 	}
 }
 
+let workerArtifacts = "/tmp/worker-artifacts";
+
 function workerContext(registry: ModelRegistry, onAbort: () => void): CustomToolContext {
 	return {
 		sessionManager: SessionManager.inMemory("/tmp/worker-cwd"),
@@ -122,12 +133,17 @@ function workerContext(registry: ModelRegistry, onAbort: () => void): CustomTool
 		isIdle: () => false,
 		hasQueuedMessages: () => true,
 		abort: onAbort,
-		localProtocolOptions: { getArtifactsDir: () => "/tmp/worker-artifacts", getSessionId: () => "worker-session" },
+		localProtocolOptions: {
+			getArtifactsDir: () => workerArtifacts,
+			getSessionId: () => "worker-session",
+			captureRoot: () => path.join(workerArtifacts, "local"),
+		},
 	};
 }
 
 /** The sessions `openAgentSession` built, kept for the worker's life: the session directory holds them weakly. */
 const agentSessions: AgentSession[] = [];
+const artifactCopies = new Map<string, { release: () => void; awaited: Promise<void> }>();
 
 function buildProbe(): IntegrationsProbe {
 	let unwatch: (() => void) | undefined;
@@ -203,6 +219,21 @@ function buildProbe(): IntegrationsProbe {
 			if (!manager) throw new Error("no MCP manager in worker");
 			const sessionManager = SessionManager.inMemory();
 			const scope = sessionManager.getSessionId();
+			const localDir = path.join(os.tmpdir(), `omp-integrations-owner-${scope}`);
+			const gate = Promise.withResolvers<void>();
+			const copy = (async () => {
+				await gate.promise;
+				await Bun.write(path.join(localDir, "owner-only.log"), "owner's spill");
+			})();
+			const artifacts = new ArtifactManager(localDir, null, copy);
+			const whenReady = artifacts.whenReady!.bind(artifacts);
+			const awaited = Promise.withResolvers<void>();
+			artifacts.whenReady = async () => {
+				awaited.resolve();
+				await whenReady();
+			};
+			sessionManager.adoptArtifactManager(artifacts);
+			artifactCopies.set(scope, { release: () => gate.resolve(), awaited: awaited.promise });
 			manager.openToolScope(scope);
 			const session = new AgentSession({
 				agent: new Agent(),
@@ -239,9 +270,17 @@ function buildProbe(): IntegrationsProbe {
 		}),
 		localRoot: async options => resolveLocalRoot(options),
 		localReady: async options => {
-			const snapshot = options.captureRoot ? await options.captureRoot() : { root: resolveLocalRoot(options) };
-			await snapshot.ready;
-			return Bun.file(`${snapshot.root}/0.log`).text();
+			const root = options.captureRoot ? await options.captureRoot() : resolveLocalRoot(options);
+			return Bun.file(`${root}/0.log`).text();
+		},
+		setWorkerArtifacts: async root => {
+			workerArtifacts = root;
+		},
+		releaseArtifactCopy: async scope => {
+			artifactCopies.get(scope)?.release();
+		},
+		artifactCopyAwaited: async scope => {
+			await artifactCopies.get(scope)?.awaited;
 		},
 		bindExtensions: async (prepared, cwd) => {
 			const result = await bindPreparedExtensions(prepared, cwd);

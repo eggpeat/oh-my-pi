@@ -64,7 +64,6 @@ import type { RawSseDebugDelta } from "../debug/raw-sse-buffer";
 import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "../session/session-entries";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
-import type { LocalRootSnapshot } from "../internal-urls/local-root";
 import type { TokenRateSnapshot } from "../utils/token-rate";
 import type { RemoteObject, RpcMethod } from "./rpc";
 
@@ -378,8 +377,8 @@ export type SessionHostProtocol = {
 	flushSession: RpcMethod<[], void>;
 	ensureOnDisk: RpcMethod<[], void>;
 	getArtifactPath: RpcMethod<[id: string], string | null>;
-	/** Capture the session's `local://` root together with the copy that seeds it. */
-	captureLocalProtocolRoot: RpcMethod<[], LocalRootSnapshot>;
+	/** The session's `local://` root once the copy that seeds it has landed. */
+	captureLocalProtocolRoot: RpcMethod<[], string>;
 	resume: RpcMethod<[], void>;
 	retry: RpcMethod<[], boolean>;
 	abortRetry: RpcMethod<[], void>;
@@ -445,8 +444,8 @@ export type SessionBridgeProtocol = {
 	read: RpcMethod<[session: AgentSessionHandle, fields: readonly PeerStateField[]], Partial<SessionMirrorState>>;
 	readMessages: RpcMethod<[session: AgentSessionHandle], AgentMessage[]>;
 	hasQueuedIrcFrom: RpcMethod<[session: AgentSessionHandle, from: string], boolean>;
-	/** Capture `session`'s `local://` root together with the copy that seeds it at its home. */
-	captureLocalProtocolRoot: RpcMethod<[session: AgentSessionHandle], LocalRootSnapshot>;
+	/** The `local://` root of `session` once the copy that seeds it has landed at its home. */
+	captureLocalProtocolRoot: RpcMethod<[session: AgentSessionHandle], string>;
 	subscribe: RpcMethod<[session: AgentSessionHandle, listener: AgentSessionEventListener], () => void>;
 	subscribeRunState: RpcMethod<[session: AgentSessionHandle, listener: (state: SessionRunState) => void], () => void>;
 	prompt: RpcMethod<[session: AgentSessionHandle, text: string, options?: PromptOptions], boolean>;

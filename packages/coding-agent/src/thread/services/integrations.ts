@@ -30,7 +30,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import type { CustomTool } from "../../extensibility/custom-tools/types";
 import { importExtensionModule } from "../../extensibility/extensions/loader";
 import type { ExtensionFactory, PreparedExtension } from "../../extensibility/extensions/types";
-import type { LocalProtocolOptions, LocalRootSnapshot } from "../../internal-urls/local-protocol";
+import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
 import {
 	MCPManager,
 	type MCPManagerApi,
@@ -151,7 +151,7 @@ export function bridgeIntegrationOptions(options: ExecutorOptions): ExecutorOpti
 // ─────────────────────────────────────────────────────────────────────────────
 
 interface WireCaptureRoot {
-	(): LocalRootSnapshot | Promise<LocalRootSnapshot>;
+	(): string | Promise<string>;
 }
 
 type WireLocalProtocolOptions =
@@ -185,21 +185,27 @@ function isLocalProtocolOptions(value: unknown): value is LocalProtocolOptions {
 
 function encodeLocalProtocolOptions(options: LocalProtocolOptions): WireLocalProtocolOptions {
 	const { getArtifactsDir, getSessionId, captureRoot } = options;
+	// Keep the object binding: an SDK hook may read this.getArtifactsDir().
+	const capture = captureRoot && (() => captureRoot.call(options));
 	if (isMainThread()) {
 		return {
 			mode: "live",
-			artifactsDir: getArtifactsDir && rpcSync(() => getArtifactsDir()),
-			sessionId: getSessionId && rpcSync(() => getSessionId()),
-			captureRoot,
+			artifactsDir: getArtifactsDir && rpcSync(() => getArtifactsDir.call(options)),
+			sessionId: getSessionId && rpcSync(() => getSessionId.call(options)),
+			captureRoot: capture,
 		};
 	}
 	// Main never blocks on a worker, so it gets the values current at send time.
-	return {
-		mode: "snapshot",
-		artifactsDir: getArtifactsDir?.() ?? null,
-		sessionId: getSessionId?.() ?? null,
-		captureRoot,
+	const snapshot = {
+		mode: "snapshot" as const,
+		artifactsDir: getArtifactsDir?.call(options) ?? null,
+		sessionId: getSessionId?.call(options) ?? null,
 	};
+	if (!capture) return snapshot;
+	// Capture now, then return a plain string from every later call. The captured
+	// promise stays on this thread, so repeated reads never share a remote waiter.
+	const captured = capture();
+	return { ...snapshot, captureRoot: async () => await captured };
 }
 
 function optionalGetter(value: unknown): (() => string | null) | undefined {
@@ -212,14 +218,15 @@ function optionalGetter(value: unknown): (() => string | null) | undefined {
 
 /**
  * A capture hook from the other thread: the imported call runs on its sender,
- * so the root and the copy that seeds it are captured there in one step.
+ * waits there for the copy, and returns the ready root.
  */
 function optionalCapture(value: unknown): LocalProtocolOptions["captureRoot"] {
 	if (typeof value !== "function") return undefined;
 	const capture = value as WireCaptureRoot;
 	return async () => {
-		const snapshot = await capture();
-		return { root: snapshot.root, ready: snapshot.ready };
+		const root: unknown = await capture();
+		if (typeof root !== "string") throw new Error("local-protocol-options: malformed root");
+		return root;
 	};
 }
 

@@ -13,6 +13,7 @@ import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "../../src/registry/agent-registry";
 import { AgentSession } from "../../src/session/agent-session";
 import type { AiuTotals } from "../../src/session/aiu-billing";
+import { ArtifactManager } from "../../src/session/artifacts";
 import { AuthStorage } from "../../src/session/auth-storage";
 import { convertToLlm } from "../../src/session/messages";
 import { SessionManager } from "../../src/session/session-manager";
@@ -232,6 +233,22 @@ describe("agent bridging across subagent workers", () => {
 	it("lets a worker read a main-homed session through one canonical peer handle", async () => {
 		const { probe } = await startWorker();
 		const main = await mainSession("Main");
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-bridge-local-"));
+		cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+		const ownerDir = path.join(dir, "owner-local");
+		const gate = Promise.withResolvers<void>();
+		const copy = (async () => {
+			await gate.promise;
+			await Bun.write(path.join(ownerDir, "owner-only.log"), "owner spill");
+		})();
+		const manager = new ArtifactManager(ownerDir, null, copy);
+		const whenReady = manager.whenReady!.bind(manager);
+		const awaited = Promise.withResolvers<void>();
+		manager.whenReady = async () => {
+			awaited.resolve();
+			await whenReady();
+		};
+		main.sessionManager.adoptArtifactManager(manager);
 		AgentRegistry.global().register({
 			id: "Main",
 			displayName: "Main",
@@ -249,9 +266,13 @@ describe("agent bridging across subagent workers", () => {
 			sessionFile: undefined,
 			canonical: true,
 			casBySession: true,
-			localRoot: expect.stringContaining("omp-local"),
 		});
 		expect(liveRef("Main").status).toBe("idle");
+
+		const reading = probe.peerLocalReady("Main", "owner-only.log");
+		await awaited.promise;
+		gate.resolve();
+		expect(await reading).toEqual(["owner spill", "owner spill"]);
 
 		await probe.peerSubscribe("Main");
 		expect(await probe.peerPrompt("Main", "hello from a worker")).toEqual({ accepted: true });

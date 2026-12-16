@@ -274,19 +274,12 @@ describe("integrations thread service", () => {
 		const local: LocalProtocolOptions = {
 			getArtifactsDir: () => artifacts,
 			getSessionId: () => "parent",
-			captureRoot: () => ({
-				root: localRoot,
-				ready: {
-					// oxlint-disable-next-line unicorn/no-thenable -- signals the exact moment the worker awaits the copy
-					then(onFulfilled: () => void) {
-						awaited.resolve();
-						return copyGate.promise.then(async () => {
-							await Bun.write(path.join(localRoot, "0.log"), "copied after wait");
-							onFulfilled();
-						});
-					},
-				} as unknown as Promise<void>,
-			}),
+			captureRoot: async () => {
+				awaited.resolve();
+				await copyGate.promise;
+				await Bun.write(path.join(localRoot, "0.log"), "copied after wait");
+				return localRoot;
+			},
 		};
 
 		const reading = probe.localReady(local);
@@ -297,6 +290,48 @@ describe("integrations thread service", () => {
 		expect(first).toBe("awaited");
 		copyGate.resolve();
 		expect(await reading).toBe("copied after wait");
+	}, 20_000);
+
+	it("forwards a capture hook bound to its options", async () => {
+		const artifacts = path.join(dir, "artifacts-bound");
+		const capturedRoot = path.join(artifacts, "sdk-local");
+		await Bun.write(path.join(capturedRoot, "0.log"), "bound spill");
+		const local: LocalProtocolOptions = {
+			getArtifactsDir: () => artifacts,
+			getSessionId: () => "bound",
+			captureRoot() {
+				const dir = this.getArtifactsDir?.();
+				if (!dir) throw new TypeError("capture hook lost its options");
+				return path.join(dir, "sdk-local");
+			},
+		};
+		expect(await probe.localReady(local)).toBe("bound spill");
+	}, 20_000);
+
+	it("captures a worker's folder when its options are sent, not when main reads them", async () => {
+		const workerA = path.join(dir, "worker-a");
+		const workerB = path.join(dir, "worker-b");
+		await probe.setWorkerArtifacts(workerA);
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const tool: CustomTool = {
+			name: "capture_local_root",
+			label: "capture_local_root",
+			description: "",
+			parameters: { type: "object", properties: {} },
+			async execute(_toolCallId, _params, _update, ctx) {
+				started.resolve();
+				await release.promise;
+				const root = await ctx.localProtocolOptions?.captureRoot?.();
+				return { content: [{ type: "text", text: root ?? "none" }], details: undefined };
+			},
+		};
+
+		const call = probe.customCall(toWorkerCustomTool(tool), registry, {});
+		await started.promise;
+		await probe.setWorkerArtifacts(workerB);
+		release.resolve();
+		expect((await call).text).toBe(path.join(workerA, "local"));
 	}, 20_000);
 
 	it("re-binds a parent-prepared extension against the worker's own ExtensionAPI", async () => {
@@ -421,10 +456,16 @@ describe("MCP tool views a worker opened on main", () => {
 			const { key, scope } = await worker.probe.openAgentSession(agentId, registry);
 			const mirror = findRemoteSession(key);
 			if (!(mirror instanceof RemoteAgentSession)) throw new Error(`main holds no mirror of ${agentId}'s session`);
-			// The mirrored handle captures local:// roots on the owning worker, copy included.
-			expect(await mirror.sessionManager.getLocalProtocolOptions?.().captureRoot?.()).toEqual(
-				expect.objectContaining({ root: expect.stringContaining("omp-local") }),
-			);
+			// Two reads through the mirrored handle wait for the owner's copy, then find its file.
+			const captureRoot = mirror.sessionManager.getLocalProtocolOptions?.().captureRoot;
+			if (!captureRoot) throw new Error("mirror has no local-protocol capture");
+			const firstRoot = captureRoot();
+			const secondRoot = captureRoot();
+			await worker.probe.artifactCopyAwaited(scope);
+			await worker.probe.releaseArtifactCopy(scope);
+			const [first, second] = await Promise.all([firstRoot, secondRoot]);
+			expect(first).toBe(second);
+			expect(await Bun.file(path.join(first, "owner-only.log")).text()).toBe("owner's spill");
 			// The agent's record holds the mirror and a session file, so the worker's exit parks it.
 			AgentRegistry.global().register({
 				id: agentId,

@@ -7,7 +7,7 @@ import type { ToolSession } from "../tools";
 import { owningSessionId } from "../tools/session-id";
 import { getExperimentalContextSession } from "../tools/context-notes";
 import type { MCPElicitHandler } from "../mcp/types";
-import type { LocalProtocolOptions, LocalRootSnapshot } from "./local-protocol";
+import type { LocalProtocolOptions } from "./local-protocol";
 import type { ResolveContext, WriteContext } from "./types";
 
 import { cfgCompactionExperimentalContextManagement } from "../session/context-settings";
@@ -21,7 +21,7 @@ import { cfgCompactionExperimentalContextManagement } from "../session/context-s
 export function sessionLocalProtocolOptions(
 	session: Pick<ToolSession, "localProtocolOptions" | "getArtifactsDir" | "getSessionId"> & {
 		/** A `SessionManager` supplies this so reads capture the folder with its copy. */
-		captureLocalProtocolRoot?: () => LocalRootSnapshot;
+		captureLocalProtocolRoot?: () => Promise<string>;
 	},
 ): LocalProtocolOptions {
 	if (session.localProtocolOptions) return session.localProtocolOptions;

@@ -168,15 +168,9 @@ function listCompletionFiles(localRoot: string): Promise<string[]> {
 	return listing;
 }
 
-/**
- * The root a read should inspect, together with the background copy that seeds
- * it. Both are captured before the wait, so a session switch while waiting
- * cannot pair one session's folder with another session's copy.
- */
+/** The root a read should inspect, after the copy that seeds it has landed. */
 async function localRootForRead(options: LocalProtocolOptions): Promise<string> {
-	const snapshot = await captureLocalRoot(options);
-	await snapshot.ready;
-	return path.resolve(snapshot.root);
+	return path.resolve(await captureLocalRoot(options));
 }
 
 async function buildListing(url: InternalUrl, localRoot: string): Promise<InternalResource> {

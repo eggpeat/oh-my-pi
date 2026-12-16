@@ -75,7 +75,7 @@ export interface ArtifactManagerApi {
 	/** Full path of a spill file, or null when it does not exist. */
 	getPath(id: string): Promise<string | null>;
 	/** Settles once the copy that seeded {@link dir} has landed (immediately when none was pending). */
-	whenReady(): Promise<void>;
+	whenReady?(): Promise<void>;
 }
 
 /**

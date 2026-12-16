@@ -4,6 +4,7 @@
  * probe service that hands the test functions driving real `AgentSession`s
  * homed on this worker.
  */
+import * as path from "node:path";
 import { MessagePort, parentPort } from "node:worker_threads";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { Effort } from "@oh-my-pi/pi-ai";
@@ -38,8 +39,6 @@ export interface PeerReport {
 	sessionFile: string | undefined;
 	canonical: boolean;
 	casBySession: boolean;
-	/** `local://` root captured through the peer handle, with its seeding copy. */
-	localRoot: string | undefined;
 }
 
 /** Identity and run options of a test worker session. */
@@ -78,6 +77,8 @@ export interface AgentsProbe {
 	cas(id: string, status: "idle" | "running"): Promise<{ grabbed: boolean; fresh: boolean; canonical: boolean }>;
 	/** Read a session homed elsewhere through its peer handle. */
 	peer(id: string): Promise<PeerReport>;
+	/** Read `name` from the peer's captured root twice, concurrently. */
+	peerLocalReady(id: string, name: string): Promise<string[]>;
 	/** Subscribe to events and run state of the session of `id` through its peer handle. */
 	peerSubscribe(id: string): Promise<void>;
 	/** Prompt the session of `id` through its peer handle (main routes it to the home thread). */
@@ -277,8 +278,15 @@ const probe: AgentsProbe = {
 			sessionFile: session.sessionFile,
 			canonical: session === registry.get(id)?.session,
 			casBySession: registry.setStatus(id, "idle", session),
-			localRoot: (await session.sessionManager.getLocalProtocolOptions?.().captureRoot?.())?.root,
 		};
+	},
+	peerLocalReady: async (id, name) => {
+		const session = AgentRegistry.global().get(id)?.session;
+		if (!session) throw new Error(`no session for ${id}`);
+		const captureRoot = session.sessionManager.getLocalProtocolOptions?.().captureRoot;
+		if (!captureRoot) throw new Error(`no local capture for ${id}`);
+		const [first, second] = await Promise.all([captureRoot(), captureRoot()]);
+		return Promise.all([Bun.file(path.join(first, name)).text(), Bun.file(path.join(second, name)).text()]);
 	},
 	peerSubscribe: async id => {
 		const session = AgentRegistry.global().get(id)?.session;

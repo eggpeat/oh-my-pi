@@ -7,41 +7,31 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { LOCAL_ROOT_DIR } from "../session/artifacts-dir-entries";
 
-/** A `local://` root and the background copy that seeds it, captured together. */
-export interface LocalRootSnapshot {
-	/** Absolute `local://` root. */
-	root: string;
-	/**
-	 * Settles once the copy that seeds {@link root} has landed. Reads wait on it
-	 * so a `local://` reference kept across a branch or session move resolves to
-	 * the copied file instead of a missing one.
-	 */
-	ready?: PromiseLike<void>;
-}
-
 export interface LocalProtocolOptions {
 	getArtifactsDir?: () => string | null;
 	getSessionId?: () => string | null;
 	/**
-	 * Capture {@link resolveLocalRoot}'s answer together with the copy that
-	 * seeds it in one step. Capturing both at once keeps a session switch from
-	 * pairing one session's folder with another session's copy. Async when the
-	 * session is homed on another thread.
+	 * The `local://` root once the background copy that seeds it has landed.
+	 * Capturing both at once keeps a session switch from pairing one session's
+	 * folder with another session's copy. Called on the options object, so a
+	 * hook may consult `this.getArtifactsDir()`. Async when the session is homed
+	 * on another thread.
 	 */
-	captureRoot?: () => LocalRootSnapshot | Promise<LocalRootSnapshot>;
+	captureRoot?: () => string | Promise<string>;
 }
 
 /**
- * Capture the current root and its seeding copy in one step. Options without a
- * {@link LocalProtocolOptions.captureRoot} hook have no copy to wait for.
+ * The root a read should inspect, after the copy that seeds it has landed.
+ * Options without a {@link LocalProtocolOptions.captureRoot} hook have no copy
+ * to wait for, so their getters are enough.
  */
 export async function captureLocalRoot(
 	options: LocalProtocolOptions,
 	platform: NodeJS.Platform = process.platform,
-): Promise<LocalRootSnapshot> {
+): Promise<string> {
 	const capture = options.captureRoot;
-	if (capture) return await capture();
-	return { root: resolveLocalRoot(options, platform) };
+	if (capture) return await capture.call(options);
+	return resolveLocalRoot(options, platform);
 }
 
 const WINDOWS_LOCAL_ROOT_MAX_CHARS = 180;
