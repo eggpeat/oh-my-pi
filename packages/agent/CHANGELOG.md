@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed continuing a run after a `!!` command or other context-excluded message skipping unanswered tool calls ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+
 ## [19.7.0] - 2026-12-15
 
 ### Breaking Changes
