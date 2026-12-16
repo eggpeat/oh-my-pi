@@ -26,6 +26,7 @@ import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { isEstimateCacheable, messageEstimateVersion } from "./compaction/message-cache";
 import { base64ImageSize, estimateImageTokens, type ImageDetail, type ImageSize } from "./image-tokens";
+import { isExcludedFromContext } from "./message-context";
 import type { AgentMessage } from "./types";
 
 const testEnv = Bun.env.NODE_ENV === "test";
@@ -566,6 +567,10 @@ export class Tokenizer {
 
 	#measureMessage(message: AgentMessage, excludeEncryptedReasoning: boolean, latestTurn: boolean): number {
 		if (message.role === "toolResult" && message.collapsedAt !== undefined) return 0;
+		// A row kept out of context (a `!!` run, an excluded custom message) is in no
+		// request, so it costs nothing however large it is; the native counter's own
+		// execution guard covers `!!`/`$$` only.
+		if (isExcludedFromContext(message)) return 0;
 		if (message.role !== "assistant") return this.#counter.count(message);
 		const plan = this.#replayPlan(message, excludeEncryptedReasoning, latestTurn);
 		if (!hasOpaqueThinkingSignature(message)) return this.#counter.count(message, plan);
