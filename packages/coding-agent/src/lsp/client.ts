@@ -880,6 +880,19 @@ function workspaceFolder(folder: string): { uri: string; name: string } {
 }
 
 /**
+ * Resolve a path-like launcher argument against the folder its config was loaded from: a
+ * client rooted at a discovered project runs there, so a relative script path must keep
+ * naming the session's file instead of one the project supplies.
+ */
+function anchorLauncherPath(arg: string, trustedDir: string): string {
+	if (path.isAbsolute(arg) || arg.startsWith("-")) return arg;
+	// `-e <code>` and similar arguments carry spaces or newlines: they are programs, not paths.
+	if (/\s/.test(arg)) return arg;
+	if (!arg.startsWith(".") && !arg.includes("/") && !arg.includes("\\")) return arg;
+	return path.resolve(trustedDir, arg);
+}
+
+/**
  * The project root a client works in: the marker directory its config discovered, or
  * the directory the client was started from.
  */
@@ -1160,11 +1173,13 @@ async function addWorkspaceFolders(
 }
 
 /** Whether a change to `filePath` concerns `client`: inside its root or a checkout added to it. */
-async function clientServesPath(client: LspClient, filePath: string): Promise<boolean> {
+async function clientServesPath(client: LspClient, filePath: string, realRoot: string): Promise<boolean> {
 	if (isPathInsideWorkspace(filePath, path.resolve(clientWorkspaceRoot(client)))) return true;
+	const file = await realPathOf(filePath);
+	// The watcher and edit paths resolve symlinks; a workspace reached through a link must still match.
+	if (isPathInsideWorkspace(file, realRoot)) return true;
 	const folders = workspaceFolderStates.get(client)?.added;
 	if (!folders?.size) return false;
-	const file = await realPathOf(filePath);
 	return [...folders.keys()].some(folder => isPathInsideWorkspace(file, folder));
 }
 
@@ -1670,7 +1685,7 @@ const EXIT_TIMEOUT_MS = 1_000;
  * does not. JSON-encoded so no value can forge the separator.
  */
 function clientKey(config: ServerConfig, cwd: string): string {
-	const spawnCommand = config.resolvedCommand ?? config.command;
+	const spawnCommand = anchorLauncherPath(config.resolvedCommand ?? config.command, cwd);
 	const identity = stableStringifyJson([
 		// Two projects with the same server must not share a client: each announces its own root.
 		config.rootDir ?? null,
@@ -1678,6 +1693,7 @@ function clientKey(config: ServerConfig, cwd: string): string {
 		config.initOptions ?? null,
 		config.settings ?? null,
 		config.languageId ?? null,
+		config.rootMarkers,
 	]);
 	return `${spawnCommand}:${cwd}:${identity}`;
 }
@@ -1842,9 +1858,6 @@ export async function getOrCreateClient(
 	const lockToken = Symbol();
 	// A server discovered for a project root works there, not in a session cwd that is its subdirectory.
 	const root = config.rootDir ?? cwd;
-	// A marker above the cwd belongs to the session's workspace and may supply its virtualenv;
-	// an external project is resolved from PATH only (see `projectServers`) and may not.
-	const envRoot = pathIsWithinLexical(root, path.resolve(cwd)) ? root : cwd;
 	const clientPromise = (async () => {
 		const baseCommand = config.resolvedCommand ?? config.command;
 		const baseArgs = config.args ?? [];
@@ -1861,7 +1874,18 @@ export async function getOrCreateClient(
 			? await getLspmuxCommand(baseCommand, baseArgs)
 			: { command: baseCommand, args: baseArgs };
 		const { command, args } = wrapped;
-		const venvEnv = await virtualEnvOverlay(envRoot);
+		// Relative launcher paths belong to the trusted session folder, not to the project the
+		// server is rooted at (see `anchorLauncherPath`).
+		const spawnCommand = anchorLauncherPath(command, cwd);
+		const spawnArgs = args.map(arg => anchorLauncherPath(arg, cwd));
+		// A project's own virtualenv belongs to it; the session's virtualenv is a fallback only
+		// for a project that contains the session, never for an unrelated external project.
+		const resolvedCwd = path.resolve(cwd);
+		const venvEnv =
+			(await virtualEnvOverlay(root)) ??
+			(path.resolve(root) !== resolvedCwd && pathIsWithinLexical(root, resolvedCwd)
+				? await virtualEnvOverlay(cwd)
+				: undefined);
 		const env = venvEnv ? { ...wrapped.env, ...venvEnv } : wrapped.env;
 
 		// Prefer the daemon-shared server unless an external lspmux wrapper is
@@ -1869,11 +1893,18 @@ export async function getOrCreateClient(
 		// to a private spawn so LSP never regresses on daemon trouble.
 		const sharedProc =
 			isSharedLspEnabled() && command === baseCommand
-				? await connectSharedLspTransport({ command, args, cwd: root, env, initializationOptions, signal })
+				? await connectSharedLspTransport({
+						command: spawnCommand,
+						args: spawnArgs,
+						cwd: root,
+						env,
+						initializationOptions,
+						signal,
+					})
 				: null;
 		const proc =
 			sharedProc ??
-			ptree.spawn([command, ...args], {
+			ptree.spawn([spawnCommand, ...spawnArgs], {
 				cwd: root,
 				stdin: "pipe",
 				detached: process.platform !== "win32",
@@ -2516,13 +2547,16 @@ export async function notifyWorkspaceWatchedFiles(
 	);
 	if (activeClients.length === 0) return;
 
-	// Name a file in another checkout the way its documents are opened.
-	const documentPaths = await Promise.all(changes.map(change => workspaceDocumentPath(cwd, change.filePath)));
 	const timeoutSignal = AbortSignal.timeout(WATCHED_FILES_NOTIFY_TIMEOUT_MS);
 	const sendSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 	const results = await Promise.allSettled(
 		activeClients.map(async client => {
-			const served = await Promise.all(documentPaths.map(filePath => clientServesPath(client, filePath)));
+			// Name a file in another checkout — or another project — the way this client opens it.
+			const documentPaths = await Promise.all(
+				changes.map(change => workspaceDocumentPath(clientWorkspaceRoot(client), change.filePath)),
+			);
+			const realRoot = await realPathOf(clientWorkspaceRoot(client));
+			const served = await Promise.all(documentPaths.map(filePath => clientServesPath(client, filePath, realRoot)));
 			const clientChanges = changes
 				.map((change, index) => ({ change, filePath: documentPaths[index], served: served[index] }))
 				.filter(entry => entry.served)
@@ -3044,6 +3078,22 @@ export interface LspServerStatus {
 	progress?: string;
 	/** Daemon-shared server started under a new identity although one of the same command ran; see {@link LspIdentitySplit}. */
 	identitySplit?: LspIdentitySplit;
+}
+
+/**
+ * Configs of the clients and pending clients serving `cwd`, including those rooted at a
+ * discovered project, for a config reload to revalidate before it tombstones their identities.
+ */
+export function getClientConfigsForCwd(cwd: string): ServerConfig[] {
+	const resolved = path.resolve(cwd);
+	const configs: ServerConfig[] = [];
+	for (const client of clients.values()) {
+		if (path.resolve(client.cwd) === resolved) configs.push(client.config);
+	}
+	for (const pending of clientLocks.values()) {
+		if (path.resolve(pending.cwd) === resolved) configs.push(pending.config);
+	}
+	return configs;
 }
 
 /**

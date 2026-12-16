@@ -59,7 +59,7 @@
 ### Fixed
 
 - Fixed `changes.jsonl` being reported as a subagent by `--restore`, anonymized dumps, and `history://` ([#22953](https://github.com/can1357/oh-my-pi/issues/22953))
-- `lsp` in a session started in a project subdirectory runs language servers from the project root above it (a `pyproject.toml`, `tsconfig.json`, `Cargo.toml`, …) instead of the subdirectory ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- `lsp` in a session started in a project subdirectory uses the project root above it (its workspace, environment and linters) instead of the subdirectory, and serves each external project from its own root ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 
 - The turn's time, tokens and cost line sits right under the answer with a clock icon instead of after a blank line
 - The tok/s and session title row stays on the composer when you paste or attach something; the attachment cards now show above it
