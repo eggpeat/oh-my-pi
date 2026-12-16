@@ -128,6 +128,20 @@ interface VcsSnapshot {
 	readonly activeRepoRoot?: string;
 }
 
+/**
+ * When recorded work on one message ended. An assistant `timestamp` is the
+ * request start, so only its `completedAt` (stamped at `message_end`) counts.
+ */
+function recordedActivityEnd(message: {
+	role?: string;
+	timestamp?: unknown;
+	completedAt?: unknown;
+}): number | undefined {
+	if (typeof message.completedAt === "number" && Number.isFinite(message.completedAt)) return message.completedAt;
+	if (message.role === "assistant") return undefined;
+	return typeof message.timestamp === "number" && Number.isFinite(message.timestamp) ? message.timestamp : undefined;
+}
+
 /** See the module docs. */
 export class SessionStatusLine implements StatusLineModel {
 	readonly #revision = signal(0);
@@ -498,15 +512,10 @@ export class SessionStatusLine implements StatusLineModel {
 		if (session !== this.#session) {
 			this.#session = session;
 			this.#startupContext = undefined;
-			const existing = this.#meters.get(session);
-			if (existing?.since !== undefined && session.runStartedAt === undefined && !session.isStreaming) {
-				this.#clearOpenMeterWatcher(session);
-				existing.activeMs += Math.max(0, Date.now() - existing.since);
-				existing.since = undefined;
-			}
 			this.#attach(session);
-			this.#syncClock();
 		}
+		this.#closeWindowOfEndedRun(session);
+		this.#syncClock();
 		this.refresh();
 	}
 
@@ -525,6 +534,7 @@ export class SessionStatusLine implements StatusLineModel {
 	/** Merge mode and badge facts the app owns. */
 	setModes(update: Partial<StatusModes>): void {
 		this.#modes.set({ ...this.#modes.peek(), ...update });
+		this.#syncClock();
 	}
 
 	setAutoCompactEnabled(enabled: boolean): void {
@@ -667,6 +677,36 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#streamBump.unref?.();
 	}
 
+	/**
+	 * Fold a window whose run ended while another session was on screen. The bar
+	 * never saw that session's end event, so an open window would restart the
+	 * activity timer for a session that is already idle. Credit stops at the
+	 * response's local finish (`completedAt`), not its request-start timestamp;
+	 * idle time after that finish is not counted.
+	 */
+	#closeWindowOfEndedRun(session: AgentViewSession): void {
+		const meter = this.#meters.get(session);
+		if (!meter || meter.since === undefined) return;
+		if (session.isStreaming || session.runStartedAt !== undefined) return;
+		this.#clearOpenMeterWatcher(session);
+		const endedAt = this.#lastRecordedActivity(session);
+		meter.activeMs += Math.max(0, Math.min(Date.now(), endedAt ?? meter.since) - meter.since);
+		meter.since = undefined;
+	}
+
+	/**
+	 * Latest known end of work on `session`. An assistant `timestamp` is the
+	 * request start; `completedAt` is the local finish stamped at `message_end`.
+	 */
+	#lastRecordedActivity(session: AgentViewSession): number | undefined {
+		let latest: number | undefined;
+		for (const message of session.messages) {
+			const at = recordedActivityEnd(message);
+			if (at !== undefined && (latest === undefined || at > latest)) latest = at;
+		}
+		return latest;
+	}
+
 	/** Tick the wall clock once a second while a segment shows time or a turn's active window is open. */
 	#syncClock(): void {
 		const segments = this.#segments();
@@ -675,6 +715,9 @@ export class SessionStatusLine implements StatusLineModel {
 			(segments.includes("time_spent") && this.#meter().since !== undefined) ||
 			this.#modes.peek().loop?.limit?.kind === "duration";
 		if (needs && !this.#clockTimer) {
+			// The interval first fires a second later. A countdown started after a long idle
+			// would otherwise show the stale construction time until that tick.
+			this.#clock.set(Date.now());
 			this.#clockTimer = setInterval(() => this.#clock.set(Date.now()), 1_000);
 			this.#clockTimer.unref?.();
 		} else if (!needs && this.#clockTimer) {
