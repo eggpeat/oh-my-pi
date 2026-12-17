@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Python Eval `wait(handles, raise_errors=False)` now keeps a schema parse failure in that handle's result slot instead of aborting the call, so the other handles' results are returned ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+
 ## [19.7.1] - 2026-12-17
 
 ### Breaking Changes
