@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- JS `eval` cells can now import installed project and workspace packages in compiled `omp` builds, and packages installed after the worker started are picked up on the next run ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+
 ## [19.7.1] - 2026-12-17
 
 ### Breaking Changes
