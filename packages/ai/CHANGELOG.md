@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Antigravity CLI now reports an oversized conversation replay as a context-overflow error, so automatic compaction starts instead of the turn failing ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat)).
+
 ## [19.7.1] - 2026-12-17
 
 ### Added
