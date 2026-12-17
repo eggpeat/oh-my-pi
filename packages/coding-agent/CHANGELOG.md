@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Spotlight no longer rewrites `read`, `bash`, or `eval` results that a program consumes through Eval or a shell tool command, so those calls receive their full output ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat)).
+
 ## [19.7.1] - 2026-12-17
 
 ### Breaking Changes
