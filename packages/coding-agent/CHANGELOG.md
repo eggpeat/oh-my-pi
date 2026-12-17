@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Retrying across fallback chains that point at each other now ends the turn with an error instead of switching models forever ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat)).
+
 ## [19.7.1] - 2026-12-17
 
 ### Breaking Changes
