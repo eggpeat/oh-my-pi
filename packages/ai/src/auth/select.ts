@@ -526,6 +526,10 @@ export class CredentialSelector {
 			usageChecked: true,
 			blockedUntil: this.#deps.blocks.blockedUntil(provider, providerKey, currentIndex, blockScopes),
 		};
+		// The read's refresh may have reconciled the block; re-read so a heal within this
+		// pass lifts the candidate instead of leaving it pinned to the pre-read block.
+		const blockedAfter = this.#deps.blocks.blockedUntil(provider, providerKey, selection.index, blockScopes);
+		return { selection, usage, usageChecked: true, blockedUntil: blockedAfter };
 	}
 
 	/** Fetch the report one candidate's ranking reads: a heal probe when blocked, else its plain report. */
