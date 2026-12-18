@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `lsp` `code_actions` sends only the diagnostics on the requested line, so applying a quick fix changes that line instead of an earlier one with the same fix title ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 ### Added
 
 - Agent Hub's `/` filter also matches each agent's task summary ([#23147](https://github.com/can1357/oh-my-pi/pull/23147) by [@Yahiro025](https://github.com/Yahiro025)).
