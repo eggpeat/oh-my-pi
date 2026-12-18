@@ -1071,6 +1071,23 @@ async function requestRemoteSummary(
 	return remote.summary;
 }
 
+/**
+ * Session routing a local summarization oneshot may inherit from the live
+ * conversation. A standalone summary is not a turn of that conversation:
+ * forwarding its `sessionId`/`providerSessionState` lets a stateful transport
+ * parked on the foreground turn (antigravity-acp's `AgyHost`, openai-responses'
+ * chain and transport lease) be hijacked or reset by the summary. Codex keeps
+ * both because its compaction metadata rides the live session identity, and
+ * `codexCompaction` already isolates its transport state.
+ */
+function localSummarySessionRouting(
+	model: Model,
+	options: SummaryOptions | undefined,
+): Pick<SimpleStreamOptions, "sessionId" | "providerSessionState"> {
+	if (!isCodexResponsesModel(model)) return { sessionId: undefined, providerSessionState: undefined };
+	return { sessionId: options?.sessionId, providerSessionState: options?.providerSessionState };
+}
+
 /** One local summarization completion of `promptText` at the session's compaction effort; `oneshotKind` labels its telemetry. */
 function completeSummaryPrompt(
 	promptText: string,
@@ -1095,9 +1112,8 @@ function completeSummaryPrompt(
 			initiatorOverride: options?.initiatorOverride,
 			metadata: options?.metadata,
 			fetch: options?.fetch,
-			sessionId: options?.sessionId,
+			...localSummarySessionRouting(model, options),
 			promptCacheKey: options?.promptCacheKey,
-			providerSessionState: options?.providerSessionState,
 			codexCompaction: localCodexCompaction(options),
 		},
 		{
@@ -1385,9 +1401,8 @@ async function generateShortSummary(
 					initiatorOverride: options?.initiatorOverride,
 					metadata: options?.metadata,
 					fetch: options?.fetch,
-					sessionId: options?.sessionId,
+					...localSummarySessionRouting(model, options),
 					promptCacheKey: options?.promptCacheKey,
-					providerSessionState: options?.providerSessionState,
 					codexCompaction: localCodexCompaction(options),
 				},
 				{

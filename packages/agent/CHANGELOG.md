@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed local compaction summaries reusing the foreground provider session, which could abandon a live antigravity-cli turn or reset an OpenAI Responses chain ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+
 ## [19.7.0] - 2026-12-15
 
 ### Breaking Changes
