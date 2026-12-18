@@ -2867,10 +2867,13 @@ export class TurnRecovery {
 			!!sourceModel &&
 			sourceModel.provider === latestAssistant.provider &&
 			sourceModel.id === latestAssistant.model;
-		// The request shape this hop leaves. Captured before any swap so the
-		// applied candidate's thinking level cannot leak into the key.
-		const currentThinkingLevel = parseRetryFallbackSelector(currentSelector, this.#host.modelRegistry)?.thinkingLevel;
-		const leftKey = sourceModel ? this.#fallbackWalkKey(sourceModel, currentThinkingLevel) : undefined;
+		// The request shape this hop leaves, keyed the way `#isNoOpRetryFallback`
+		// compares a candidate: the configured level (auto included), never the
+		// level `auto` happened to resolve to for this turn. Captured before any
+		// swap so the applied candidate's thinking level cannot leak into the key.
+		const leftKey = sourceModel
+			? this.#fallbackWalkKey(sourceModel, this.#host.configuredThinkingLevel())
+			: undefined;
 		for (const role of this.retryFallbackChainKeys(currentSelector)) {
 			for (const selector of this.findRetryFallbackCandidates(role, currentSelector, undefined, options)) {
 				if (this.isRetryFallbackSelectorSuppressed(selector)) continue;
@@ -3013,10 +3016,11 @@ export class TurnRecovery {
 
 	/**
 	 * Identity of one fallback-walk request shape: the routed model plus the
-	 * effective thinking level a request to it would run at (the clamp
-	 * {@link #isNoOpRetryFallback} applies). A hop that leaves a model at a
-	 * level is never routed back to that same shape in the saga; the same model
-	 * at a different effective level is a genuinely different request.
+	 * thinking level a request to it would run at, resolved the same way
+	 * {@link #isNoOpRetryFallback} compares a candidate — the configured level
+	 * (`auto` stays `auto`) unless the chain entry pins one. A hop that leaves a
+	 * model at a level is never routed back to that same shape in the saga; the
+	 * same model at a different level is a genuinely different request.
 	 */
 	#fallbackWalkKey(model: Model, requestedThinkingLevel: ConfiguredThinkingLevel | undefined): string {
 		const configured = this.#host.configuredThinkingLevel();
