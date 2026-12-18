@@ -3,7 +3,7 @@ import { createRequire, isBuiltin } from "node:module";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as vm from "node:vm";
-import { resolveNodePackageDependencyFromDir } from "../../../utils/node-package-resolution";
+import { readPackageManifest, resolveNodePackageDependencyFromDir } from "../../../utils/node-package-resolution";
 import { collectModuleSourceSpecifiers, stripTypeScriptSyntax } from "./rewrite-imports";
 
 interface LocalModuleEntry {
@@ -80,7 +80,7 @@ export class LocalModuleLoader {
 
 	async #resolveFromBase(baseDir: string, source: string): Promise<LocalImportResolution> {
 		const resolved = await resolveImportSpecifier(baseDir, source, this.#packageRoot);
-		if (isManagedLocalModulePath(resolved)) {
+		if (await isManagedEsmModulePath(resolved)) {
 			const module = await this.#loadLocalModule(resolved);
 			return { mode: "local", value: module.namespace };
 		}
@@ -114,7 +114,7 @@ export class LocalModuleLoader {
 		const localDeps = new Set<string>();
 		for (const specifier of await collectModuleSourceSpecifiers(stripped)) {
 			const resolved = await resolveImportSpecifier(moduleDir, specifier, this.#packageRoot);
-			if (isManagedLocalModulePath(resolved)) {
+			if (await isManagedEsmModulePath(resolved)) {
 				localDeps.add(resolved);
 			}
 		}
@@ -201,7 +201,7 @@ export class LocalModuleLoader {
 			throw new Error(`local module loader: unknown referrer while linking "${specifier}"`);
 		}
 		const resolved = await resolveImportSpecifier(path.dirname(referrerPath), specifier, this.#packageRoot);
-		if (isManagedLocalModulePath(resolved)) {
+		if (await isManagedEsmModulePath(resolved)) {
 			return (await this.#ensureLocalModule(resolved)).module;
 		}
 		return await this.#ensureExternalModule(normalizeImportTarget(resolved));
@@ -211,7 +211,7 @@ export class LocalModuleLoader {
 	// fully linked+evaluated module, so local targets are loaded as graph roots.
 	async #resolveDynamicImport(referrerPath: string, specifier: string): Promise<vm.Module> {
 		const resolved = await resolveImportSpecifier(path.dirname(referrerPath), specifier, this.#packageRoot);
-		if (isManagedLocalModulePath(resolved)) {
+		if (await isManagedEsmModulePath(resolved)) {
 			return await this.#loadLocalModule(resolved);
 		}
 		return await this.#ensureExternalModule(normalizeImportTarget(resolved));
@@ -473,6 +473,33 @@ function isManagedLocalModulePath(target: string): boolean {
 		LOCAL_MODULE_EXTENSIONS.has(path.extname(target)) &&
 		!target.includes(`${path.sep}node_modules${path.sep}`)
 	);
+}
+
+const MANAGED_ESM_MODULE_EXTENSIONS = new Set([".mjs", ".mts", ".ts", ".tsx"]);
+
+/**
+ * True when the vm loader must take this file. Plain `.js` files stay on Bun's
+ * loader unless their nearest package.json marks the package as a module, so a
+ * CommonJS entry keeps its `module.exports` interop; JSX stays on Bun for its
+ * transform. The vm loader evaluates ES modules and TypeScript only.
+ */
+async function isManagedEsmModulePath(target: string): Promise<boolean> {
+	if (!isManagedLocalModulePath(target)) return false;
+	const ext = path.extname(target).toLowerCase();
+	if (MANAGED_ESM_MODULE_EXTENSIONS.has(ext)) return true;
+	if (ext === ".jsx") return false;
+	return (await nearestPackageManifest(target))?.type === "module";
+}
+
+async function nearestPackageManifest(target: string): Promise<Record<string, unknown> | null> {
+	let dir = path.dirname(target);
+	for (;;) {
+		const manifest = await readPackageManifest(dir);
+		if (manifest) return manifest;
+		const parent = path.dirname(dir);
+		if (parent === dir) return null;
+		dir = parent;
+	}
 }
 
 function normalizeImportTarget(target: string): string {
