@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import { compact } from "@oh-my-pi/pi-agent-core/compaction";
 import {
 	completeSimple,
@@ -10,6 +10,7 @@ import {
 import { getOpenAIResponsesProviderSessionState } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { Api, ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import * as piUtils from "@oh-my-pi/pi-utils";
 import { makePreparation, textReply } from "./helpers/tagent2";
 
 // A local compaction summary is a standalone one-shot, not a turn of the live
@@ -18,6 +19,19 @@ import { makePreparation, textReply } from "./helpers/tagent2";
 // or reset (openai-responses' chain); only Codex keeps them for its metadata.
 
 const SESSION_ID = "demo-session";
+
+// The test pins Responses chaining on for the live turn regardless of the env
+// opt-out, so the chain isolation is exercised in every environment.
+beforeEach(() => {
+	const original = piUtils.$flag;
+	vi.spyOn(piUtils, "$flag").mockImplementation((name, fallback) =>
+		name === "PI_OPENAI_STATEFUL" ? true : original(name, fallback),
+	);
+});
+
+afterEach(() => {
+	vi.restoreAllMocks();
+});
 
 /** A catalog model for `api` on its real provider, built from the bundled rules. */
 function makeModel<TApi extends Api>(api: TApi, provider: string, baseUrl: string): Model<TApi> {
