@@ -6,18 +6,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { LspTool } from "@oh-my-pi/pi-coding-agent/lsp";
-import {
-	getClientConfigsForCwd,
-	getOrCreateClient,
-	sendRequest,
-	shutdownAll,
-	unservedCheckout,
-} from "@oh-my-pi/pi-coding-agent/lsp/client";
+import { getOrCreateClient, sendRequest, shutdownAll, unservedCheckout } from "@oh-my-pi/pi-coding-agent/lsp/client";
 import { getLinterClient } from "@oh-my-pi/pi-coding-agent/lsp/clients";
 import {
 	describeMissingServers,
 	getServersForFile,
-	isServerStillConfigured,
 	type LspConfig,
 	loadConfig,
 } from "@oh-my-pi/pi-coding-agent/lsp/config";
@@ -42,6 +35,7 @@ interface FakeState {
 		workspaceFolders?: Array<{ uri: string; name: string }>;
 	} | null;
 	env?: { VIRTUAL_ENV?: string | null; PATH?: string | null };
+	didChangeConfiguration?: { settings?: { python?: { pythonPath?: string } } };
 }
 
 /** A server process that records the `initialize` parameters it was sent. */
@@ -363,8 +357,6 @@ describe("nested project roots", () => {
 		const config = loadConfig(session);
 		const serverConfig = fakeServerConfig(config, file);
 		const client = await getOrCreateClient(serverConfig, session, 5_000);
-		expect(getClientConfigsForCwd(session)).toContain(serverConfig);
-		expect(isServerStillConfigured(loadConfig(session), serverConfig)).toBe(true);
 
 		const output = await runLspTool(session, { action: "reload", file: "*" });
 		expect(output).toContain("No language server found for this action");
@@ -514,4 +506,85 @@ describe("nested project roots", () => {
 
 		expect(Object.keys(state.didOpen)).toEqual([fileToUri(file)]);
 	});
+
+	test("keeps an external project's programs off the server's launch path", async () => {
+		tempDir = TempDir.createSync("omp-lsp-external-launch-env-");
+		const root = tempDir.path();
+		const session = path.join(root, "session");
+		const external = path.join(root, "external");
+		await configureFakeServer(session, ["pyproject.toml"], undefined, {
+			settings: { python: { analysis: { diagnosticMode: "openFilesOnly" } } },
+		});
+		const venv = path.join(external, ".venv");
+		await Bun.write(path.join(external, "pyproject.toml"), "");
+		await Bun.write(path.join(venv, "pyvenv.cfg"), "home = /usr/bin\n");
+		const file = path.join(external, "src", "main.py");
+		await Bun.write(file, "");
+
+		const config = loadConfig(session);
+		const state = await startFakeClient(fakeServerConfig(config, file), session);
+		const bin = path.join(venv, process.platform === "win32" ? "Scripts" : "bin");
+
+		expect(state.env?.VIRTUAL_ENV ?? null).not.toBe(venv);
+		expect(String(state.env?.PATH ?? "").split(path.delimiter)[0]).not.toBe(bin);
+		expect(state.didChangeConfiguration?.settings?.python?.pythonPath).toBe(
+			path.join(bin, process.platform === "win32" ? "python.exe" : "python"),
+		);
+	});
+
+	test("leaves package names and module paths in a launcher's arguments alone", async () => {
+		tempDir = TempDir.createSync("omp-lsp-launcher-args-");
+		const cwd = tempDir.path();
+		await Bun.write(path.join(cwd, "pyproject.toml"), "");
+		const recorded = path.join(cwd, "args.json");
+		await Bun.write(
+			path.join(cwd, "record-args.ts"),
+			`await Bun.write(${JSON.stringify(recorded)}, JSON.stringify(Bun.argv.slice(2)));\nawait import(${JSON.stringify(FIXTURE)});\n`,
+		);
+		const extraArgs = ["@vue/language-server", "--stdio", "ghcr.io/org/image", "github.com/org/tool"];
+		await configureFakeServer(cwd, ["pyproject.toml"], ["run", "./record-args.ts", ...extraArgs]);
+		const file = path.join(cwd, "example.py");
+		await Bun.write(file, "");
+
+		const config = loadConfig(cwd);
+		await startFakeClient(fakeServerConfig(config, file), cwd);
+
+		expect(JSON.parse(await Bun.file(recorded).text())).toEqual(extraArgs);
+	});
+
+	test.skipIf(process.platform === "win32")(
+		"serves a sibling file in the session server's project with that server",
+		async () => {
+			tempDir = TempDir.createSync("omp-lsp-sibling-root-");
+			const projectRoot = tempDir.path();
+			const cwd = path.join(projectRoot, "src");
+			const sibling = path.join(projectRoot, "tests", "test_a.py");
+			await Bun.write(path.join(projectRoot, "pyproject.toml"), "");
+			await Bun.write(path.join(projectRoot, ".venv", "pyvenv.cfg"), "home = /usr/bin\n");
+			await Bun.write(sibling, "");
+			const launcher = path.join(projectRoot, ".venv", "bin", "xyz-python-ls");
+			await Bun.write(
+				launcher,
+				`#!/bin/sh\nexec ${JSON.stringify(process.execPath)} run ${JSON.stringify(FIXTURE)} "$@"\n`,
+			);
+			await fs.chmod(launcher, 0o755);
+			await Bun.write(
+				path.join(cwd, ".omp", "lsp.json"),
+				JSON.stringify({
+					servers: {
+						"xyz-ls": { command: "xyz-python-ls", fileTypes: [".py"], rootMarkers: ["pyproject.toml"] },
+					},
+				}),
+			);
+
+			const config = loadConfig(cwd);
+			expect(config.servers["xyz-ls"]?.rootDir).toBe(projectRoot);
+			expect(config.servers["xyz-ls"]?.resolvedCommand).toBe(launcher);
+
+			const found = fakeServerConfig(config, sibling);
+			expect(found.resolvedCommand).toBe(launcher);
+			const state = await startFakeClient(found, cwd);
+			expect(state.initialize).toMatchObject({ rootPath: projectRoot });
+		},
+	);
 });

@@ -1,3 +1,4 @@
+import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -888,8 +889,11 @@ function anchorLauncherPath(arg: string, trustedDir: string): string {
 	if (path.isAbsolute(arg) || arg.startsWith("-")) return arg;
 	// `-e <code>` and similar arguments carry spaces or newlines: they are programs, not paths.
 	if (/\s/.test(arg)) return arg;
+	// Only a file that exists in the trusted folder is a launcher path. Package names
+	// (`@vue/language-server`), container images and module paths must reach the launcher as written.
 	if (!arg.startsWith(".") && !arg.includes("/") && !arg.includes("\\")) return arg;
-	return path.resolve(trustedDir, arg);
+	const candidate = path.resolve(trustedDir, arg);
+	return nodeFs.existsSync(candidate) ? candidate : arg;
 }
 
 /**
@@ -1196,9 +1200,10 @@ async function handleWorkspaceFoldersRequest(client: LspClient, message: LspJson
 async function handleConfigurationRequest(client: LspClient, message: LspJsonRpcRequest): Promise<void> {
 	const params = message.params as { items?: Array<{ section?: string }> };
 	const items = params?.items ?? [];
+	const settings = client.analysisSettings ?? client.config.settings;
 	const result = items.map(item => {
 		const section = item.section ?? "";
-		return client.config.settings?.[section] ?? null;
+		return settings?.[section] ?? null;
 	});
 	await sendResponse(client, message.id, result, "workspace/configuration");
 }
@@ -1776,19 +1781,39 @@ export function clearInitializationFailure(config: ServerConfig, cwd: string): v
 	initFailures.delete(clientKey(config, cwd));
 }
 
-/**
- * Environment that activates the Python virtual environment in `dir` (`.venv` or
- * `venv`), as `source <venv>/bin/activate` would. Python servers analyze against the
- * interpreter they find on PATH; pyright does not look for a project venv on its own.
- */
-async function virtualEnvOverlay(dir: string): Promise<Record<string, string> | undefined> {
+/** A Python virtual environment found in a project folder. */
+interface ProjectVirtualEnv {
+	/** Environment that activates the venv (`.venv` or `venv`), as `source <venv>/bin/activate` would. */
+	env: Record<string, string>;
+	/** Interpreter executable inside the venv. */
+	python: string;
+}
+
+async function findVirtualEnv(dir: string): Promise<ProjectVirtualEnv | undefined> {
 	for (const name of [".venv", "venv"]) {
 		const venv = path.join(dir, name);
 		if (!(await Bun.file(path.join(venv, "pyvenv.cfg")).exists())) continue;
 		const bin = path.join(venv, process.platform === "win32" ? "Scripts" : "bin");
-		return { VIRTUAL_ENV: venv, PATH: [bin, Bun.env.PATH].filter(Boolean).join(path.delimiter) };
+		return {
+			env: { VIRTUAL_ENV: venv, PATH: [bin, Bun.env.PATH].filter(Boolean).join(path.delimiter) },
+			python: path.join(bin, process.platform === "win32" ? "python.exe" : "python"),
+		};
 	}
 	return undefined;
+}
+
+/**
+ * Settings that tell a Python server which interpreter to analyze with. Pyright and basedpyright
+ * read `python.pythonPath`; a server without either settings section would ignore the key, so only
+ * one that already declares the section is given it.
+ */
+function pythonInterpreterSettings(
+	settings: Record<string, unknown> | undefined,
+	python: string,
+): Record<string, unknown> | undefined {
+	if (!settings || (!isRecord(settings.python) && !isRecord(settings.basedpyright))) return undefined;
+	const current = isRecord(settings.python) ? settings.python : {};
+	return { ...settings, python: { ...current, pythonPath: python } };
 }
 
 /**
@@ -1878,15 +1903,19 @@ export async function getOrCreateClient(
 		// server is rooted at (see `anchorLauncherPath`).
 		const spawnCommand = anchorLauncherPath(command, cwd);
 		const spawnArgs = args.map(arg => anchorLauncherPath(arg, cwd));
-		// A project's own virtualenv belongs to it; the session's virtualenv is a fallback only
-		// for a project that contains the session, never for an unrelated external project.
 		const resolvedCwd = path.resolve(cwd);
-		const venvEnv =
-			(await virtualEnvOverlay(root)) ??
-			(path.resolve(root) !== resolvedCwd && pathIsWithinLexical(root, resolvedCwd)
-				? await virtualEnvOverlay(cwd)
-				: undefined);
-		const env = venvEnv ? { ...wrapped.env, ...venvEnv } : wrapped.env;
+		// Only the session's project — the cwd itself, or a marker above it — may supply programs.
+		// An outside project's virtualenv stays off the launch path; its interpreter is offered to
+		// the server as an analysis setting instead.
+		const launchRoot = pathIsWithinLexical(root, resolvedCwd) ? root : undefined;
+		const launchVenv =
+			(launchRoot === undefined ? undefined : await findVirtualEnv(launchRoot)) ??
+			(launchRoot !== undefined && path.resolve(launchRoot) !== resolvedCwd ? await findVirtualEnv(cwd) : undefined);
+		const analysisVenv = launchRoot === undefined ? await findVirtualEnv(root) : undefined;
+		const analysisSettings = analysisVenv
+			? pythonInterpreterSettings(config.settings, analysisVenv.python)
+			: undefined;
+		const env = launchVenv ? { ...wrapped.env, ...launchVenv.env } : wrapped.env;
 
 		// Prefer the daemon-shared server unless an external lspmux wrapper is
 		// already multiplexing this command. Any shared-path failure falls back
@@ -1917,6 +1946,7 @@ export async function getOrCreateClient(
 			cwd,
 			proc,
 			config,
+			analysisSettings,
 			requestId: 0,
 			diagnostics: new EquivalentUriMap(),
 			publishedDiagnostics: new EquivalentUriMap(),
@@ -1997,7 +2027,7 @@ export async function getOrCreateClient(
 			await sendNotification(
 				client,
 				"workspace/didChangeConfiguration",
-				{ settings: config.settings ?? {} },
+				{ settings: client.analysisSettings ?? config.settings ?? {} },
 				startupSignal,
 			);
 

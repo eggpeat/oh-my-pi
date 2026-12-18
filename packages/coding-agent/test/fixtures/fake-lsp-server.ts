@@ -43,6 +43,7 @@ const workspaceFolders = new Set<string>();
 const watchedFileChanges: unknown[] = [];
 const willRenameFiles: unknown[] = [];
 const didRenameFiles: unknown[] = [];
+let didChangeConfiguration: unknown;
 let nextServerRequestId = 1;
 const pendingServerRequests = new Map<
 	string | number,
@@ -131,6 +132,7 @@ async function handleRequest(message: JsonRpcMessage): Promise<void> {
 				didChange: didChangeSnapshot,
 				didClose: [...didClose],
 				notifications: [...notifications],
+				didChangeConfiguration,
 				workspaceFolders: [...workspaceFolders],
 				watchedFileChanges: [...watchedFileChanges],
 				willRenameFiles: [...willRenameFiles],
@@ -177,6 +179,9 @@ function handleNotification(message: JsonRpcMessage): void {
 	notifications.push(message.method);
 
 	switch (message.method) {
+		case "workspace/didChangeConfiguration":
+			didChangeConfiguration = message.params;
+			break;
 		case "textDocument/didOpen": {
 			const params = message.params as OpenDocumentParams;
 			const { uri, version, text } = params.textDocument;

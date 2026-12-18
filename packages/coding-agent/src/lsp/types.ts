@@ -435,6 +435,11 @@ export interface LspClient {
 	name: string;
 	cwd: string;
 	config: ServerConfig;
+	/**
+	 * Settings sent to the server when its project's interpreter must reach it as analysis
+	 * configuration rather than through a launch environment (an external project's venv).
+	 */
+	analysisSettings?: Record<string, unknown>;
 	proc: LspTransport;
 	requestId: number;
 	diagnostics: Map<string, PublishedDiagnostics>;

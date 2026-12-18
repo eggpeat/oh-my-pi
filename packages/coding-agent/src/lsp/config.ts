@@ -792,18 +792,27 @@ export function getServersForFile(config: LspConfig, file: string): Array<[strin
 	activateNestedServers(config, filePath);
 	const matches = new Map<string, ServerConfig>();
 	// A file outside the cwd is served by its own project's servers. The session's copy of a
-	// server whose marker names that project is not used (it is rooted elsewhere); the session's
-	// other servers still serve checkouts of the same repository, which `getClientForFile` roots.
+	// server whose marker names a different project is not used (it is rooted elsewhere); the
+	// session's other servers still serve checkouts of the same repository, which
+	// `getClientForFile` roots.
 	const external = externalProjects(config, filePath);
-	const externalOwned = new Set(external.filter(([, , project]) => project !== null).map(([name]) => name));
+	const sessionCwd = config.nested?.cwd ?? "";
+	const projectRootOf = (server: ServerConfig) => path.resolve(server.rootDir ?? sessionCwd);
+	const externalServers = new Map(external.map(([name, , project]) => [name, project?.servers[name]] as const));
 	const insideCwd = config.nested === undefined || isInside(filePath, config.nested.cwd);
 	for (const [name, serverConfig] of Object.entries(config.servers)) {
-		if (!insideCwd && externalOwned.has(name)) continue;
+		const externalServer = externalServers.get(name);
+		// A file in the session server's own project is served by that server, which may be the
+		// only copy that resolved the project's installed binary.
+		if (!insideCwd && externalServer && projectRootOf(serverConfig) !== projectRootOf(externalServer)) continue;
 		if (serverHandlesFile(serverConfig, filePath)) matches.set(name, serverConfig);
 	}
 	for (const [name, , project] of external) {
 		const server = project?.servers[name];
-		if (server) matches.set(name, server);
+		if (!server) continue;
+		const sessionServer = config.servers[name];
+		if (!insideCwd && sessionServer && projectRootOf(sessionServer) === projectRootOf(server)) continue;
+		matches.set(name, server);
 	}
 
 	// Sort: primary servers (non-linters) first, then linters
