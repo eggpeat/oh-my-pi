@@ -843,8 +843,13 @@ function emitBufferedEvents(stream: AssistantMessageEventStream, events: Assista
 		stream.push(event);
 	}
 }
-function withInferenceSessionId(options?: SimpleStreamOptions): SimpleStreamOptions {
+function withInferenceSessionId(model: Model<Api>, options?: SimpleStreamOptions): SimpleStreamOptions {
 	if (options?.sessionId) return options;
+	// The ACP transport sends no inference headers, so a minted identity has no
+	// wire purpose there: the provider would only key a host on it and retain
+	// that host for its idle window instead of disposing after a one-off
+	// request. Its implicit path already owns the caller's own id.
+	if (model.api === "antigravity-acp") return options ?? {};
 	return { ...options, sessionId: crypto.randomUUID() };
 }
 
@@ -902,7 +907,7 @@ export function streamSimple<TApi extends Api>(
 	context: Context,
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream {
-	return withThinkingLoopGuard(model, context, withInferenceSessionId(options), (ctx, opts) =>
+	return withThinkingLoopGuard(model, context, withInferenceSessionId(model, options), (ctx, opts) =>
 		streamSimpleAttempt(model, ctx, opts),
 	);
 }

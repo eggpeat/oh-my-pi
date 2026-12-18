@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed one-off Antigravity CLI requests, such as compaction summaries, keeping a finished process and its conversation files alive instead of cleaning them up ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+
 ## [19.8.2] - 2026-12-18
 
 ### Added

@@ -2,12 +2,15 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import { compact } from "@oh-my-pi/pi-agent-core/compaction";
 import {
 	completeSimple,
+	type Context,
 	type FetchImpl,
 	type Model,
 	type ProviderSessionState,
 	type SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
 import { getOpenAIResponsesProviderSessionState } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import * as builtins from "@oh-my-pi/pi-ai/providers/register-builtins";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { Api, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import * as piUtils from "@oh-my-pi/pi-utils";
@@ -130,6 +133,7 @@ describe("local compaction summaries and provider session state", () => {
 				providerSessionState: liveState,
 				fetch: live.fetch,
 				disableReasoning: true,
+				cacheRetention: "short",
 			},
 		);
 		expect(warm.stopReason).toBe("stop");
@@ -165,16 +169,29 @@ describe("local compaction summaries and provider session state", () => {
 	});
 
 	test("does not hand antigravity-cli's live host to a local summary", async () => {
+		// Inspect the transport boundary, after `streamSimple` would have minted an
+		// inference session id: with no id the provider's implicit path disposes the
+		// one-off host instead of retaining it for the idle window.
 		const seen: SimpleStreamOptions[] = [];
 		const liveState = new Map<string, ProviderSessionState>();
+		vi.spyOn(builtins, "streamAntigravityCli").mockImplementation(((
+			_model: Model,
+			_context: Context,
+			options: SimpleStreamOptions,
+		) => {
+			seen.push(options);
+			const stream = new AssistantMessageEventStream();
+			stream.push({
+				type: "done",
+				reason: "stop",
+				message: textReply(seen.length === 1 ? "history summary" : "short summary"),
+			});
+			return stream;
+		}) as never);
 		const result = await compact(makePreparation(), antigravityModel(), "test-token", undefined, undefined, {
 			sessionId: SESSION_ID,
 			providerSessionState: liveState,
 			oneshotRetry: false,
-			completeImpl: async (_model, _context, options) => {
-				seen.push(options);
-				return textReply(seen.length === 1 ? "history summary" : "short summary");
-			},
 		});
 
 		expect(result.summary).toContain("history summary");
