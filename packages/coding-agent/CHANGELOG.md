@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Retrying across fallback chains that point at each other now ends the turn with an error instead of switching models forever ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat)).
 ### Added
 
 - Agent Hub's `/` filter also matches each agent's task summary ([#23147](https://github.com/can1357/oh-my-pi/pull/23147) by [@Yahiro025](https://github.com/Yahiro025)).
