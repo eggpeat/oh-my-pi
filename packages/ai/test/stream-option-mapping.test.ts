@@ -1,7 +1,11 @@
 import { gunzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "bun:test";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
-import { clearGitLabDuoDirectAccessCache, getGitLabDuoModels } from "@oh-my-pi/pi-ai/providers/gitlab-duo";
+import {
+	clearGitLabDuoDirectAccessCache,
+	getGitLabDuoModels,
+	streamGitLabDuo,
+} from "@oh-my-pi/pi-ai/providers/gitlab-duo";
 import type { Api, Context, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -224,6 +228,34 @@ describe("GitLab Duo unused persistent reasoning", () => {
 		expect(requests.indexOf(chat!)).toBeGreaterThan(direct);
 		expect(chat?.body).toMatchObject({ reasoning: { effort: "none" } });
 		expect(result.stopReason).toBe("stop");
+		expect(result.content).toContainEqual(expect.objectContaining({ type: "text", text: "sent" }));
+	});
+
+	it("sends the chat from the GitLab Duo transport when the persistent setting is still present", async () => {
+		// stream() and streamGitLabDuo bypass the pre-dispatch clear. Without the
+		// guard in the transport, the token is fetched and then the unused setting
+		// is rejected before the proxy chat.
+		clearGitLabDuoDirectAccessCache();
+		const { fetch, requests } = captureFetch(request => {
+			if (request.url.includes("/direct_access")) {
+				return Response.json({ token: "direct-access-token", headers: {} });
+			}
+			return responsesSse("sent");
+		});
+		const result = await streamGitLabDuo(duoModel("duo-chat-gpt-5-codex"), context, {
+			apiKey: "test-token",
+			reasoning: Effort.Persistent,
+			forceReasoningOff: true,
+			fetch,
+		}).result();
+
+		const direct = requests.findIndex(request => request.url.includes("/direct_access"));
+		const chat = requests.find(request => request.url.includes("/ai/v1/proxy/"));
+		expect(direct).toBeGreaterThanOrEqual(0);
+		expect(chat?.body).toMatchObject({ reasoning: { effort: "none" } });
+		expect(requests.indexOf(chat!)).toBeGreaterThan(direct);
+		expect(result.stopReason).toBe("stop");
+		expect(result.errorMessage).toBeUndefined();
 		expect(result.content).toContainEqual(expect.objectContaining({ type: "text", text: "sent" }));
 	});
 
