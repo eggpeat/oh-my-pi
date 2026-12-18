@@ -3,6 +3,13 @@ import { createRequire, isBuiltin } from "node:module";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as vm from "node:vm";
+import { isCompiledBinary } from "@oh-my-pi/pi-utils/env";
+import {
+	findInstalledPackageDir,
+	isBareSpecifier,
+	isLocalPathSpecifier,
+	resolveInstalledPackageModule,
+} from "@oh-my-pi/pi-utils/package-resolution";
 import { collectModuleSourceSpecifiers, stripTypeScriptSyntax } from "./rewrite-imports";
 
 interface LocalModuleEntry {
@@ -313,38 +320,71 @@ export class LocalModuleLoader {
 	}
 }
 
+interface RequireResolution {
+	resolved: string;
+	/** Load by the resolved filename instead of the original specifier (manifest fallback). */
+	direct: boolean;
+}
+
+/**
+ * Resolve a bare specifier for `require`, consulting the installed package's
+ * manifest when the Bun resolver cannot (or, in a compiled binary, might find
+ * its root `index.js` instead of the declared entry).
+ */
+function resolveBareForRequire(
+	req: NodeJS.Require,
+	id: string,
+	baseDir: string,
+	compiled: boolean,
+	options?: { paths?: string[] },
+): RequireResolution {
+	if (compiled) {
+		const manifestResolved = resolveInstalledPackageModule(id, baseDir, "require");
+		if (manifestResolved) return { resolved: manifestResolved, direct: true };
+	}
+	try {
+		return { resolved: req.resolve(id, options), direct: false };
+	} catch (error) {
+		if (!compiled) {
+			const manifestResolved = resolveInstalledPackageModule(id, baseDir, "require");
+			if (manifestResolved) return { resolved: manifestResolved, direct: true };
+		}
+		throw error;
+	}
+}
+
 function buildRequire(fromPath: string, packageRoot: string | undefined): NodeJS.Require {
 	const basePath = path.extname(fromPath) ? fromPath : path.join(fromPath, "[eval]");
 	const primary = createRequire(pathToFileURL(basePath).href);
-	if (!packageRoot) return primary;
-	const fallback = createRequire(pathToFileURL(path.join(packageRoot, "package.json")).href);
-	const requireWithFallback = ((id: string) => {
-		if (!isBareSpecifier(id)) return primary(id);
-		let primaryResolutionError: unknown;
+	const compiled = isCompiledBinary();
+	const fallback = packageRoot ? createRequire(pathToFileURL(path.join(packageRoot, "package.json")).href) : undefined;
+	const primaryDir = path.dirname(basePath);
+	const resolveBare = (
+		id: string,
+		options?: { paths?: string[] },
+	): { req: NodeJS.Require; resolution: RequireResolution } => {
 		try {
-			primary.resolve(id);
-		} catch (error) {
-			primaryResolutionError = error;
-		}
-		if (!primaryResolutionError) return primary(id);
-		try {
-			fallback.resolve(id);
-		} catch (fallbackError) {
-			throw packageFallbackError(primaryResolutionError, fallbackError, packageRoot);
-		}
-		return fallback(id);
-	}) as NodeJS.Require;
-	const resolve = ((id: string, options?: { paths?: string[] }) => {
-		try {
-			return primary.resolve(id, options);
+			return { req: primary, resolution: resolveBareForRequire(primary, id, primaryDir, compiled, options) };
 		} catch (primaryError) {
-			if (!isBareSpecifier(id)) throw primaryError;
+			if (!fallback || !packageRoot) throw primaryError;
 			try {
-				return fallback.resolve(id, options);
+				return {
+					req: fallback,
+					resolution: resolveBareForRequire(fallback, id, packageRoot, compiled, options),
+				};
 			} catch (fallbackError) {
 				throw packageFallbackError(primaryError, fallbackError, packageRoot);
 			}
 		}
+	};
+	const requireWithFallback = ((id: string) => {
+		if (!isBareSpecifier(id)) return primary(id);
+		const { req, resolution } = resolveBare(id);
+		return resolution.direct ? req(resolution.resolved) : req(id);
+	}) as NodeJS.Require;
+	const resolve = ((id: string, options?: { paths?: string[] }) => {
+		if (!isBareSpecifier(id)) return primary.resolve(id, options);
+		return resolveBare(id, options).resolution.resolved;
 	}) as NodeJS.Require["resolve"] & { paths(request: string): string[] | null };
 	resolve.paths = request => primary.resolve.paths(request);
 	Object.defineProperties(requireWithFallback, {
@@ -386,18 +426,29 @@ function resolveImportSpecifier(baseDir: string, source: string, packageRoot: st
 }
 
 function resolveBareSpecifierWithinProject(source: string, baseDir: string): string {
-	let resolved: string;
-	try {
-		resolved = Bun.resolveSync(source, baseDir);
-	} catch (error) {
-		const installed = findInstalledPackageDir(source, baseDir);
-		if (!installed || !String(error).includes("Cannot find package")) throw error;
-		// Bun caches node_modules listings per process: a package installed after this worker
-		// first looked there stays invisible to it until the worker restarts.
-		throw new Error(
-			`${error instanceof Error ? error.message : String(error)}\n${installed} exists on disk but was installed after this JS worker first resolved packages there; rerun the cell with reset: true to load it.`,
-			{ cause: error },
-		);
+	const compiled = isCompiledBinary();
+	let resolved = compiled ? resolveInstalledPackageModule(source, baseDir, "import") : undefined;
+	if (resolved === undefined) {
+		try {
+			resolved = Bun.resolveSync(source, baseDir);
+		} catch (error) {
+			if (!String(error).includes("Cannot find package")) throw error;
+			resolved = resolveInstalledPackageModule(source, baseDir, "import");
+			if (resolved === undefined) {
+				// A compiled binary reports the same failure for an installed package whose
+				// manifest points its entry at a nested file: its resolver only finds a root
+				// `index.js`, so the cached-listing message would be wrong.
+				if (compiled) throw error;
+				const installed = findInstalledPackageDir(source, baseDir);
+				if (!installed) throw error;
+				// Bun caches node_modules listings per process: a package installed after this worker
+				// first looked there stays invisible to it until the worker restarts.
+				throw new Error(
+					`${error instanceof Error ? error.message : String(error)}\n${installed} exists on disk but was installed after this JS worker first resolved packages there; rerun the cell with reset: true to load it.`,
+					{ cause: error },
+				);
+			}
+		}
 	}
 	if (!path.isAbsolute(resolved)) {
 		throw new Error(
@@ -422,20 +473,6 @@ function resolveBareSpecifierWithinProject(source: string, baseDir: string): str
 	);
 }
 
-/** The nearest `node_modules/<package>` directory with a manifest above `baseDir`, if any. */
-function findInstalledPackageDir(source: string, baseDir: string): string | undefined {
-	const segments = source.split("/");
-	const packageName = source.startsWith("@") ? segments.slice(0, 2) : segments.slice(0, 1);
-	let ancestor = path.resolve(baseDir);
-	for (;;) {
-		const candidate = path.join(ancestor, "node_modules", ...packageName);
-		if (fs.existsSync(path.join(candidate, "package.json"))) return candidate;
-		const parent = path.dirname(ancestor);
-		if (parent === ancestor) return undefined;
-		ancestor = parent;
-	}
-}
-
 function pathIsWithin(root: string, candidate: string): boolean {
 	const relative = path.relative(root, candidate);
 	return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
@@ -448,22 +485,6 @@ function packageFallbackError(projectError: unknown, fallbackError: unknown, pac
 		`${projectMessage}\nJS package environment fallback ${packageRoot} also failed: ${fallbackMessage}\n` +
 			"Install the missing dependency with %bun add (select %environment project only to modify the project).",
 		{ cause: projectError },
-	);
-}
-
-function isBareSpecifier(source: string): boolean {
-	return !isLocalPathSpecifier(source) && !/^[a-z][a-z0-9+.-]*:/i.test(source) && !isBuiltin(source);
-}
-
-function isLocalPathSpecifier(source: string): boolean {
-	return (
-		source.startsWith("./") ||
-		source.startsWith("../") ||
-		source === "." ||
-		source === ".." ||
-		source.startsWith("/") ||
-		source.startsWith("~/") ||
-		/^[a-zA-Z]:[\\/]/.test(source)
 	);
 }
 

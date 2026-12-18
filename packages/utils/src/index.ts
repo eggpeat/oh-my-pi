@@ -24,6 +24,7 @@ export * from "./materialize-string";
 export * from "./mermaid-ascii";
 export * from "./mime";
 export * from "./oom";
+export * from "./package-resolution";
 export * from "./path";
 export * from "./path-tree";
 export * from "./peek-file";
