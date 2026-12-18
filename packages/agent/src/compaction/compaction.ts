@@ -924,6 +924,17 @@ function minSummaryInputTokens(model: Model): number {
 }
 
 /**
+ * Next input budget after a provider overflow rejection: half of what was
+ * actually sent, never below the model's summary floor. Rethrows failures that
+ * shrinking cannot clear.
+ */
+function shrinkSummaryInputBudget(error: unknown, sent: number, model: Model): number {
+	const floor = minSummaryInputTokens(model);
+	if (!AIError.is(AIError.classify(error), AIError.Flag.ContextOverflow) || sent <= floor) throw error;
+	return Math.max(floor, Math.floor(sent / 2));
+}
+
+/**
  * Input available for the conversation and carried summary together, after
  * reserving output and discounting the window for prompt scaffolding and
  * differences between provider and local tokenizer counts.
@@ -1033,13 +1044,7 @@ export async function generateSummary(
 			// one tokenization is nothing against the provider round trip already lost.
 			const sentTokens = budget.exact ? budget.tokens : tokenizer.countTokens(text, "strict");
 			const sent = Math.min(budgetTokens, sentTokens);
-			if (
-				!AIError.is(AIError.classify(error), AIError.Flag.ContextOverflow) ||
-				sent <= minSummaryInputTokens(model)
-			) {
-				throw error;
-			}
-			inputBudget = carriedTokens + Math.max(minSummaryInputTokens(model), Math.floor(sent / 2));
+			inputBudget = carriedTokens + shrinkSummaryInputBudget(error, sent, model);
 			continue;
 		}
 		start = end;
@@ -2659,28 +2664,41 @@ async function generateTurnPrefixSummary(
 	const maxTokens = Math.min(Math.floor(0.5 * reserveTokens), MAX_SUMMARY_TOKENS); // Smaller budget for turn prefix
 
 	const llmMessages = (options?.convertToLlm ?? defaultConvertToLlm)(messages);
+	const tokenizer = new Tokenizer(model);
 	const conversationText = serializeConversationForSummary(
 		llmMessages,
 		preferredDialect(model.id),
 		resolveCatalogPolicy(model).classifierCotExtraction === true,
 	);
-	const promptText = `<conversation>\n${conversationText}\n</conversation>\n\n${formatAdditionalContext(options?.extraContext)}${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
-	const response = await completeSummaryPrompt(
-		promptText,
-		model,
-		maxTokens,
-		apiKey,
-		signal,
-		options,
-		"compaction_turn_prefix",
-	);
+	const conversationTokens = tokenizer.countTokens(conversationText, "strict");
+	// The turn prefix can be larger than the provider accepts even though the
+	// catalog window says it fits. Like the history fold, shrink the request
+	// after an overflow rejection instead of failing the whole compaction.
+	let inputBudget = conversationTokens;
+	for (;;) {
+		const text = clampConversationToBudget(conversationText, inputBudget, conversationTokens);
+		const promptText = `<conversation>\n${text}\n</conversation>\n\n${formatAdditionalContext(options?.extraContext)}${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
+		try {
+			const response = await completeSummaryPrompt(
+				promptText,
+				model,
+				maxTokens,
+				apiKey,
+				signal,
+				options,
+				"compaction_turn_prefix",
+			);
 
-	if (response.stopReason === "error") {
-		throw createSummarizationError("Turn prefix summarization failed", response);
-	}
-	if (response.stopReason === "length") {
-		throw new Error(incompleteOutputError("Turn prefix summarization failed"));
-	}
+			if (response.stopReason === "error") {
+				throw createSummarizationError("Turn prefix summarization failed", response);
+			}
+			if (response.stopReason === "length") {
+				throw new Error(incompleteOutputError("Turn prefix summarization failed"));
+			}
 
-	return joinTextContent(response.content);
+			return joinTextContent(response.content);
+		} catch (error) {
+			inputBudget = shrinkSummaryInputBudget(error, Math.min(inputBudget, conversationTokens), model);
+		}
+	}
 }
