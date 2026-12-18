@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `antigravity-cli` side requests (composer predictions, recaps) keeping their process and copied conversation after they finish, after a reset, after switching accounts, or if the app quits, restarts, or a client disconnects before every started removal has finished, without interrupting other chats; a deletion failure is reported instead of looking like success ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 ### Added
 
 - `Tool.editPayload` marks a tool whose arguments are a sloppy edit payload: requests offering it show every model that payload's header rows defused, and copies the model makes stay defused in that tool's arguments for its parser ([@radkawar](https://github.com/radkawar) reported the copied-header edit).

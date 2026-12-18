@@ -16,6 +16,7 @@ import * as path from "node:path";
 import { type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { OAuthError } from "@oh-my-pi/pi-ai/error";
+import { drainAgySideCleanups } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
 import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
@@ -1746,6 +1747,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// stdout froze the whole worker, stdin reader included. An fd write stream
 	// writes from the threadpool and reports backpressure, letting the writer spool.
 	const stdout = process.platform === "win32" ? fs.createWriteStream("", { fd: 1, autoClose: false }) : process.stdout;
+	// process.exit() skips the registered shutdown callback, so a slow agy exit
+	// would leave the copied chat on disk. Both RPC exits wait here first.
+	const exitAfterSideCleanup = async (code: number): Promise<never> => {
+		await drainAgySideCleanups();
+		process.exit(code);
+	};
 	// The writer can fail before the bridge is constructed.
 	let dictationBridge: RpcDictationBridge | undefined = undefined;
 	const outputWriter = new RpcOutputWriter(stdout, failure => {
@@ -1754,7 +1761,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		void session
 			.dispose()
 			.finally(() => disposeLocalMcpHost())
-			.finally(() => process.exit(1));
+			.finally(() => exitAfterSideCleanup(1));
 	});
 	outputWriter.write(
 		frameEncoder.encodeFrames({
@@ -2213,8 +2220,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			dictationBridge.dispose();
 			await liveBridge.stop();
 			await session.dispose();
-			// Releasing the session's leases starts private unit shutdown, but
-			// process.exit() cannot await the host's registered exit callback.
+			// Releasing the session's leases starts private unit shutdown.
 			await disposeLocalMcpHost();
 		} catch (error) {
 			if (!persistenceFailure || error !== persistenceFailure) throw error;
@@ -2227,12 +2233,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			} catch {
 				// A mirror that cannot be written must not cost the exit code.
 			}
-			process.exit(1);
+			return exitAfterSideCleanup(1);
 		}
 		// A failure that already reported and then recovered still leaves its notice
 		// queued here, so the success path drains the same queue before it exits.
 		await outputWriter.close();
-		process.exit(0);
+		return exitAfterSideCleanup(0);
 	};
 
 	const getAvailableCommands = async () => buildAvailableSlashCommands(session);
