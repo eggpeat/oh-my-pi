@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Gemini budget-thinking requests now keep the Google service tier you chose, and turning reasoning off stops Ollama and Devin from thinking and no longer drops a chat that still has an unused persistent setting ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 - Requests offering no tool-call markup to defuse are sent untouched, instead of gaining a zero-width space after every character of the system prompt and of replayed edit calls
 - The delta tunnel names a request's route without the path prefix of a server mounted behind a path-routing proxy, instead of every turn being refused and resent over HTTP.
 - The auth-gateway's `/v1/responses` stream no longer repeats a Gemini tool call's thought signature (often tens of KB) in every argument delta; the finished item still carries it for replay.
