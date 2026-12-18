@@ -9,8 +9,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { getOpenAIResponsesProviderSessionState } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import type { Api, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { makePreparation, textReply } from "./helpers/tagent2";
 
 // A local compaction summary is a standalone one-shot, not a turn of the live
@@ -20,13 +19,14 @@ import { makePreparation, textReply } from "./helpers/tagent2";
 
 const SESSION_ID = "demo-session";
 
-function responsesModel(): Model<"openai-responses"> {
-	const spec: ModelSpec<"openai-responses"> = {
-		id: "gpt-5",
-		name: "GPT-5",
-		api: "openai-responses",
-		provider: "openai",
-		baseUrl: "https://api.openai.com/v1",
+/** A catalog model for `api` on its real provider, built from the bundled rules. */
+function makeModel<TApi extends Api>(api: TApi, provider: string, baseUrl: string): Model<TApi> {
+	const spec: ModelSpec<TApi> = {
+		id: "test-model",
+		name: "Test Model",
+		api,
+		provider,
+		baseUrl,
 		reasoning: true,
 		input: ["text"],
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -35,6 +35,10 @@ function responsesModel(): Model<"openai-responses"> {
 	};
 	return buildModel(spec);
 }
+
+const responsesModel = () => makeModel("openai-responses", "openai", "https://api.openai.com/v1");
+const antigravityModel = () => makeModel("antigravity-acp", "antigravity-cli", "https://antigravity.invalid");
+const codexModel = () => makeModel("openai-codex-responses", "openai-codex", "https://chatgpt.example/backend-api");
 
 const userTurn = (text: string) => ({
 	role: "user" as const,
@@ -149,22 +153,15 @@ describe("local compaction summaries and provider session state", () => {
 	test("does not hand antigravity-cli's live host to a local summary", async () => {
 		const seen: SimpleStreamOptions[] = [];
 		const liveState = new Map<string, ProviderSessionState>();
-		const result = await compact(
-			makePreparation(),
-			getBundledModel("antigravity-cli", "gemini-4-argon"),
-			"test-token",
-			undefined,
-			undefined,
-			{
-				sessionId: SESSION_ID,
-				providerSessionState: liveState,
-				oneshotRetry: false,
-				completeImpl: async (_model, _context, options) => {
-					seen.push(options);
-					return textReply(seen.length === 1 ? "history summary" : "short summary");
-				},
+		const result = await compact(makePreparation(), antigravityModel(), "test-token", undefined, undefined, {
+			sessionId: SESSION_ID,
+			providerSessionState: liveState,
+			oneshotRetry: false,
+			completeImpl: async (_model, _context, options) => {
+				seen.push(options);
+				return textReply(seen.length === 1 ? "history summary" : "short summary");
 			},
-		);
+		});
 
 		expect(result.summary).toContain("history summary");
 		expect(seen.length).toBe(2);
@@ -177,29 +174,22 @@ describe("local compaction summaries and provider session state", () => {
 	test("keeps the live Codex session metadata on a local summary", async () => {
 		const seen: SimpleStreamOptions[] = [];
 		const liveState = new Map<string, ProviderSessionState>();
-		await compact(
-			makePreparation(),
-			getBundledModel("openai-codex", "gpt-6-astra"),
-			"test-token",
-			undefined,
-			undefined,
-			{
-				sessionId: SESSION_ID,
-				providerSessionState: liveState,
-				codexCompaction: {
-					operationId: "compaction-operation-1",
-					trigger: "auto",
-					reason: "context_limit",
-					phase: "standalone_turn",
-					strategy: "memento",
-				},
-				oneshotRetry: false,
-				completeImpl: async (_model, _context, options) => {
-					seen.push(options);
-					return textReply(seen.length === 1 ? "history summary" : "short summary");
-				},
+		await compact(makePreparation(), codexModel(), "test-token", undefined, undefined, {
+			sessionId: SESSION_ID,
+			providerSessionState: liveState,
+			codexCompaction: {
+				operationId: "compaction-operation-1",
+				trigger: "auto",
+				reason: "context_limit",
+				phase: "standalone_turn",
+				strategy: "memento",
 			},
-		);
+			oneshotRetry: false,
+			completeImpl: async (_model, _context, options) => {
+				seen.push(options);
+				return textReply(seen.length === 1 ? "history summary" : "short summary");
+			},
+		});
 
 		expect(seen.length).toBe(2);
 		for (const options of seen) {
