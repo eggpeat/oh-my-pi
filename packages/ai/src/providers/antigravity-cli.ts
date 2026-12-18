@@ -6,10 +6,12 @@
  */
 import * as path from "node:path";
 import type { StandardEffort } from "@oh-my-pi/pi-catalog/effort";
+import { logger } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import type { Context, Model, ProviderSessionState, StreamFunction, StreamOptions } from "../types";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { agyGeminiDir } from "./antigravity-cli/binary";
+import { sweepConversations } from "./antigravity-cli/conversation-store";
 import { agyCredentialKey, agyCredentialVersion, stageAgyCredentials } from "./antigravity-cli/credentials";
 import { AgyHost, type AgyHostOptions } from "./antigravity-cli/host";
 import { StepWriter } from "./antigravity-cli/step-writer";
@@ -24,7 +26,6 @@ type AgyHostFactory = (directory: string, options?: AgyHostOptions) => AgyHost;
 
 interface RetainedHost {
 	host: AgyHost;
-	account: string;
 	idle?: NodeJS.Timeout;
 	/** When the host first started waiting with an unresolved turn; bounded by MAX_PENDING_MS. */
 	idleSince?: number;
@@ -54,6 +55,9 @@ function sessionIdOf(key: string): string | undefined {
 
 function isSessionKey(key: string, sessionId: string): boolean {
 	return sessionIdOf(key) === sessionId;
+/** One host per session: an account rotation moves its conversation along instead of reseeding it. */
+function sessionKey(sessionId: string): string {
+	return `antigravity-acp:${sessionId}`;
 }
 
 /** Fingerprints of messages already held by this session's active Antigravity conversation. */
@@ -63,10 +67,8 @@ export function antigravityCliReplayedDigests(
 	sessionId: string,
 ): ReadonlySet<string> | undefined {
 	if (model?.api !== "antigravity-acp") return undefined;
-	for (const [key, state] of sessions) {
-		if (state instanceof AgyHost && isSessionKey(key, sessionId)) return state.replayedDigests();
-	}
-	return undefined;
+	const state = sessions.get(sessionKey(sessionId));
+	return state instanceof AgyHost ? state.replayedDigests() : undefined;
 }
 
 /**
@@ -122,6 +124,48 @@ export function createAntigravityCliStream(
 						: undefined;
 				host = openHost(directory, { sideSession });
 				sessions.set(key, host);
+async function runStep(
+	model: Model<"antigravity-acp">,
+	context: Context,
+	options: AntigravityCliOptions,
+	writer: StepWriter,
+): Promise<void> {
+	options.signal?.throwIfAborted();
+	if (!options.apiKey) throw new Error("Antigravity CLI requires sign-in. Run /login antigravity-cli.");
+	const root = agyGeminiDir();
+	sweepConversations(root).catch(error =>
+		logger.debug("Antigravity CLI conversation sweep failed", { error: String(error) }),
+	);
+	const directory = path.join(root, agyCredentialKey(options.apiKey));
+	await stageAgyCredentials(options.apiKey, directory);
+	const stepOptions = {
+		geminiDir: directory,
+		cwd: options.cwd,
+		reasoning: options.reasoning,
+		signal: options.signal,
+		credentialVersion: agyCredentialVersion(options.apiKey),
+	};
+	const sessions = options.providerSessionState;
+	const key = sessionKey(options.sessionId ?? "default");
+	if (sessions) {
+		const existing = sessions.get(key);
+		const host = existing instanceof AgyHost ? existing : new AgyHost();
+		if (host !== existing) sessions.set(key, host);
+		await host.step(model, context, stepOptions, writer);
+		return;
+	}
+
+	// SDK callers may omit a session-state map. A stable session id owns the
+	// host; otherwise the native conversation recorded on the last assistant
+	// step identifies the parked turn. This never requires a caller-visible key.
+	const latest = context.messages.findLast(message => message.role === "assistant");
+	const payload = latest?.role === "assistant" ? latest.providerPayload : undefined;
+	let implicitKey = options.sessionId ? key : undefined;
+	if (!implicitKey && payload?.type === "antigravityCli") {
+		for (const [candidate, entry] of implicitSessions) {
+			if (entry.host.conversationId === payload.conversationId) {
+				implicitKey = candidate;
+				break;
 			}
 			// Account rotation or a helper stream must not leave the previous account's
 			// ACP process resident for this session; close() kills the process but keeps
@@ -169,6 +213,24 @@ export function createAntigravityCliStream(
 				implicitSessions.delete(implicitKey);
 				await host.dispose();
 			}
+	}
+	implicitKey ??= `request:${crypto.randomUUID()}`;
+	const retained = implicitSessions.get(implicitKey);
+	clearTimeout(retained?.idle);
+	delete retained?.idleSince;
+	const host = retained?.host ?? new AgyHost();
+	const entry = retained ?? { host };
+	// Register before publishing any terminal event: callers can immediately
+	// start the next stream when toolUse resolves, before our finally runs.
+	implicitSessions.set(implicitKey, entry);
+	try {
+		await host.step(model, context, stepOptions, writer);
+	} finally {
+		if (host.hasPendingTurn || options.sessionId) {
+			retireWhenIdle(implicitKey, entry);
+		} else {
+			implicitSessions.delete(implicitKey);
+			await host.dispose();
 		}
 	}
 
