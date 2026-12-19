@@ -118,13 +118,20 @@ pub type SessionCommandFuture =
 
 /// Serves the session commands of a run.
 pub trait SessionCommandHandler: Send + Sync {
-	/// Serve `request`. Dropping the future abandons the call.
+	/// Serve `request`. `cancel` fires when this command is signalled or its
+	/// task is dropped (a job stop, a child deadline, `timeout`); a host that
+	/// runs the work elsewhere should stop that work then, without stopping
+	/// a sibling command. Dropping the future abandons the call.
 	///
 	/// # Errors
 	///
 	/// The reason the call failed; the command reports it on stderr with
 	/// status 1.
-	fn call(&self, request: SessionCommandRequest) -> SessionCommandFuture;
+	fn call(
+		&self,
+		request: SessionCommandRequest,
+		cancel: CancellationToken,
+	) -> SessionCommandFuture;
 }
 
 /// Commands a host provides for one run, and the handler serving them.
@@ -374,6 +381,9 @@ impl Call {
 			ended,
 			cancel,
 		} = self;
+		// The handler stops its own work from this copy; the select below keeps
+		// `cancel`.
+		let notify = cancel.clone();
 		let work = async {
 			let reply = tokio::select! {
 				biased;
@@ -381,7 +391,7 @@ impl Call {
 					status: FAILED,
 					reason: "the shell run that provided this command has ended".to_owned(),
 				}),
-				reply = serve(&name, argv, jobs, cwd, background_job, stdin, &*handler) => reply,
+				reply = serve(&name, argv, jobs, cwd, background_job, stdin, notify, &*handler) => reply,
 			};
 			match reply {
 				Ok(SessionCommandResult { stdout: out, stderr: err, exit_code }) => {
@@ -412,6 +422,7 @@ async fn serve(
 	cwd: String,
 	background_job: bool,
 	stdin: Option<FdRef>,
+	cancel: CancellationToken,
 	handler: &dyn SessionCommandHandler,
 ) -> Result<SessionCommandResult, Failure> {
 	let stdin = match stdin {
@@ -423,7 +434,7 @@ async fn serve(
 	let request =
 		SessionCommandRequest { name: name.to_owned(), argv, cwd, stdin, jobs, background_job };
 	handler
-		.call(request)
+		.call(request, cancel)
 		.await
 		.map_err(|reason| Failure { status: FAILED, reason })
 }

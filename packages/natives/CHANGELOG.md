@@ -5,6 +5,7 @@
 ### Added
 
 - Shell session command handlers now receive `backgroundJob`, which marks a command running in a background job that outlives the call that started it ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- A shell session command request now includes `signal`, aborted when that command is cancelled, so one stopped job does not leave its tool running or stop a sibling ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.8.3] - 2026-12-19
 

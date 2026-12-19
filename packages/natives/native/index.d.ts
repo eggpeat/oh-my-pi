@@ -5266,6 +5266,11 @@ export interface ShellCommandRequest {
    * prompt or tie the call to that run.
    */
   backgroundJob: boolean
+  /**
+   * Aborted when this command is cancelled (a job stop, a child deadline,
+   * `timeout`) or its task is dropped. Sibling commands keep their own.
+   */
+  signal: AbortSignal
 }
 
 /** Shell-composable response of a session command. */
