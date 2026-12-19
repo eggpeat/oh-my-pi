@@ -5268,7 +5268,9 @@ export interface ShellCommandRequest {
   backgroundJob: boolean
   /**
    * Aborted when this command is cancelled (a job stop, a child deadline,
-   * `timeout`) or its task is dropped. Sibling commands keep their own.
+   * `timeout`) or abandoned before the handler replies. A reply is not a
+   * cancellation, even though the shell drops the finished task. Sibling
+   * commands keep their own.
    */
   signal: AbortSignal
 }

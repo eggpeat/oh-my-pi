@@ -11,15 +11,17 @@
 //!   a [`ShellCommandResult`] fail the command with the reason on stderr.
 //! - A call the shell abandons (a cancelled run) stops waiting; the promise's
 //!   later settlement is ignored. The request's signal is aborted then, so the
-//!   handler can stop the work without stopping a sibling command.
+//!   handler can stop the work without stopping a sibling command. A handler
+//!   that has already replied is not cancelled when the shell later drops the
+//!   finished task.
 //! - The callback is held weakly, so an idle session never keeps the event loop
 //!   alive: every call happens while a shell run's pending promise holds the
 //!   loop open.
 
-use std::{collections::HashMap, ptr, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
 use napi::{
-	Status,
+	Env, Status,
 	bindgen_prelude::{Function, JsObjectValue, JsValue, Object, Promise, ToNapiValue, Unknown},
 	sys,
 	threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode},
@@ -52,52 +54,59 @@ pub struct ShellCommandRequest {
 	/// prompt or tie the call to that run.
 	pub background_job: bool,
 	/// Aborted when this command is cancelled (a job stop, a child deadline,
-	/// `timeout`) or its task is dropped. Sibling commands keep their own.
+	/// `timeout`) or abandoned before the handler replies. A reply is not a
+	/// cancellation, even though the shell drops the finished task. Sibling
+	/// commands keep their own.
 	#[napi(ts_type = "AbortSignal")]
 	pub signal:         CommandAbortSignal,
 }
 
-/// AbortSignal aborted when its command's cancel token fires. Built on the
-/// JS thread as the request is handed to the handler.
+/// AbortSignal aborted when its command is cancelled before the handler
+/// replies. Built on the JS thread as the request is handed to the handler.
 pub struct CommandAbortSignal {
-	token: CancellationToken,
+	cancel:  CancellationToken,
+	/// Cancelled once the handler has replied, so a later task drop does not
+	/// abort.
+	replied: CancellationToken,
 }
 
 impl CommandAbortSignal {
-	fn new(token: CancellationToken) -> Self {
-		Self { token }
+	/// `replied` is cancelled by the bridge once the handler answers.
+	fn arm(cancel: CancellationToken) -> (Self, CancellationToken) {
+		let replied = CancellationToken::new();
+		(Self { cancel, replied: replied.clone() }, replied)
 	}
 }
 
 impl ToNapiValue for CommandAbortSignal {
+	/// # Safety
+	///
+	/// `env` is the live env of the threadsafe callback converting this request.
 	unsafe fn to_napi_value(env: sys::napi_env, val: Self) -> napi::Result<sys::napi_value> {
-		// SAFETY: `env` is the live env of the threadsafe callback converting
-		// this request.
-		unsafe { command_abort_signal(env, val.token) }
+		command_abort_signal(env, val.cancel, val.replied)
 	}
 }
 
-/// `new AbortController()`, returning its signal and aborting it once `token`
-/// fires.
-///
-/// # Safety
-///
-/// `env` is a live env of the current JS-thread call.
-unsafe fn command_abort_signal(
+/// `new AbortController()`, returning its signal. The signal aborts if
+/// `cancel` fires before `replied`.
+fn command_abort_signal(
 	env: sys::napi_env,
-	token: CancellationToken,
+	cancel: CancellationToken,
+	replied: CancellationToken,
 ) -> napi::Result<sys::napi_value> {
-	let mut global = ptr::null_mut();
-	let status = unsafe { sys::napi_get_global(env, &mut global) };
-	napi::check_status!(status, "get global")?;
-	let global = Object::from_raw(env, global);
+	// `env` is the live env of the threadsafe callback converting this request.
+	let global = Env::from_raw(env).get_global()?;
 	let ctor: Function<(), Unknown> = global.get_named_property("AbortController")?;
-	let controller: Object = unsafe { ctor.new_instance(())?.cast() }?;
+	// `new AbortController()` returns an object.
+	let controller = Object::from_raw(env, ctor.new_instance(())?.raw());
 	let signal: Unknown = controller.get_named_property("signal")?;
 	let abort: Function<(), Unknown> = controller.get_named_property("abort")?;
 	let bound = abort.bind(controller)?;
-	if token.is_cancelled() {
+	if cancel.is_cancelled() && !replied.is_cancelled() {
 		bound.call(())?;
+		return Ok(signal.raw());
+	}
+	if replied.is_cancelled() {
 		return Ok(signal.raw());
 	}
 	let abort_later = bound
@@ -105,8 +114,13 @@ unsafe fn command_abort_signal(
 		.weak::<true>()
 		.build()?;
 	napi::bindgen_prelude::spawn(async move {
-		token.cancelled().await;
-		let _ = abort_later.call((), ThreadsafeFunctionCallMode::NonBlocking);
+		tokio::select! {
+			biased;
+			() = replied.cancelled() => {},
+			() = cancel.cancelled() => {
+				let _ = abort_later.call((), ThreadsafeFunctionCallMode::NonBlocking);
+			},
+		}
 	});
 	Ok(signal.raw())
 }
@@ -161,24 +175,36 @@ impl SessionCommandHandler for JsCommands {
 		Box::pin(async move {
 			let SessionCommandRequest { name, argv, cwd, stdin, jobs, background_job } = request;
 			let jobs = (!jobs.is_empty()).then(|| jobs.into_iter().collect());
-			let promise = handler
-				.call_async_catch(ShellCommandRequest {
-					name,
-					argv,
-					cwd,
-					stdin,
-					jobs,
-					background_job,
-					signal: CommandAbortSignal::new(cancel),
+			let (signal, replied) = CommandAbortSignal::arm(cancel);
+			let outcome = async {
+				let promise = handler
+					.call_async_catch(ShellCommandRequest {
+						name,
+						argv,
+						cwd,
+						stdin,
+						jobs,
+						background_job,
+						signal,
+					})
+					.await
+					.map_err(|err| err.reason)?;
+				let ShellCommandResult { stdout, stderr, exit_code } =
+					promise.await.map_err(|err| err.reason)?;
+				if !exit_code.is_finite() {
+					return Err(format!("handler returned exit code {exit_code}; expected 0..=255"));
+				}
+				Ok(SessionCommandResult {
+					stdout,
+					stderr,
+					exit_code: exit_code.clamp(0.0, 255.0) as i32,
 				})
-				.await
-				.map_err(|err| err.reason)?;
-			let ShellCommandResult { stdout, stderr, exit_code } =
-				promise.await.map_err(|err| err.reason)?;
-			if !exit_code.is_finite() {
-				return Err(format!("handler returned exit code {exit_code}; expected 0..=255"));
 			}
-			Ok(SessionCommandResult { stdout, stderr, exit_code: exit_code.clamp(0.0, 255.0) as i32 })
+			.await;
+			// Answered. Dropping the finished task still cancels `cancel`; that
+			// must not abort.
+			replied.cancel();
+			outcome
 		})
 	}
 }
