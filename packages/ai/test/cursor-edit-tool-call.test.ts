@@ -254,19 +254,25 @@ describe("cursor native editToolCall (StrReplace)", () => {
 		expect(run.toolCalls().map(call => call.name)).toEqual(calls);
 	});
 
-	/** Materialize `fullText` through a capped local read and return Cursor's decoded read result. */
-	async function materializeCappedRead(fullText: string) {
+	/** Materialize `fullText` through an unsafe local read and return Cursor's decoded read result. */
+	async function materializeRead(fullText: string, options: { spotlightShaped?: boolean } = {}) {
+		const spotlightShaped = options.spotlightShaped === true;
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "cursor-edit-full-"));
 		try {
 			const target = path.join(dir, "big.txt");
 			await Bun.write(target, fullText);
 			const run = harness({
 				read: async () => ({
-					...toolResult(EDIT_ID, "read", fullText.split("\n").slice(0, 300).join("\n")),
+					...toolResult(
+						EDIT_ID,
+						"read",
+						spotlightShaped ? "↺ :1-300\n… [301-1000]" : fullText.split("\n").slice(0, 300).join("\n"),
+					),
 					details: {
 						fileSize: Buffer.byteLength(fullText),
-						truncation: { truncated: true },
+						truncation: { truncated: !spotlightShaped },
 						meta: { source: { type: "path", value: target } },
+						...(spotlightShaped ? { spotlight: { steps: ["window"] } } : {}),
 					},
 				}),
 			});
@@ -285,14 +291,24 @@ describe("cursor native editToolCall (StrReplace)", () => {
 
 	it("provides the full file to StrReplace when the local raw read is capped", async () => {
 		const fullText = Array.from({ length: 1000 }, (_, index) => `line ${index + 1}`).join("\n") + "\n";
-		const result = await materializeCappedRead(fullText);
+		const result = await materializeRead(fullText);
+		if (result.case !== "success" || result.value.output.case !== "content") throw new Error("expected text content");
+		expect(result.value.truncated).toBe(false);
+		expect(result.value.output.value).toBe(fullText);
+	});
+
+	it("provides disk bytes to StrReplace when the local raw read was Spotlight-shaped", async () => {
+		const fullText = Array.from({ length: 120 }, (_, index) => `source line ${index + 1}: ${"x".repeat(24)}`).join(
+			"\n",
+		);
+		const result = await materializeRead(fullText, { spotlightShaped: true });
 		if (result.case !== "success" || result.value.output.case !== "content") throw new Error("expected text content");
 		expect(result.value.truncated).toBe(false);
 		expect(result.value.output.value).toBe(fullText);
 	});
 
 	it("fails StrReplace materialization instead of loading a file past the size cap", async () => {
-		const result = await materializeCappedRead(`${"x".repeat(1023)}\n`.repeat(4 * 1024 + 1));
+		const result = await materializeRead(`${"x".repeat(1023)}\n`.repeat(4 * 1024 + 1));
 		if (result.case !== "error") throw new Error(`expected read error, got ${result.case}`);
 		expect(result.value.error).toContain("line-range read");
 	});
