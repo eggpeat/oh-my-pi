@@ -226,7 +226,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/goog
 
 - **`generateContent` protocol**: System prompts are lifted into `{ systemInstruction: { parts: [{ text }] } }` in `buildGoogleGenerateContentParams`. Tools are formatted into `tools[].functionDeclarations` using `parametersJsonSchema` (sanitized via `normalizeSchemaForGoogle` in `packages/ai/src/utils/schema/normalize.ts`).
 - **`thinkingConfig` mapping**: `buildGoogleGenerateContentParams` sets `includeThoughts: !options.hideThinkingSummary`. Gemini 3 models map `options.thinking.level` to `thinkingLevel` (`THINKING_LEVEL_UNSPECIFIED`, `MINIMAL`, `LOW`, `MEDIUM`, `HIGH`). Gemini 2.x models map `options.thinking.budgetTokens` to `thinkingBudget`.
-- **Contiguous `functionResponse` rule**: Gemini requires parallel tool call results to reside in a single contiguous `user` role message. `convertMessages` in `google-shared.ts` inspects `lastContent` and merges `functionResponse` parts into existing `user` turns (`lastContent.parts.push(functionResponsePart)`). Gemini pairs id-less responses with calls by position, so `FunctionCallOrder` sorts each merged turn's responses (and Gemini < 3's buffered tool-result images) into call order. The agent loop already stores results in call order; this guards histories that arrive out of order (sessions saved before 18.4.2, SDK-built contexts). The Factory Droid Gemini wire does the same.
+- **Contiguous `functionResponse` rule**: Gemini requires parallel tool call results to reside in a single contiguous `user` role message. `convertMessages` in `google-shared.ts` inspects `lastContent` and merges `functionResponse` parts into existing `user` turns (`lastContent.parts.push(functionResponsePart)`). Gemini pairs id-less responses with calls by position, so `FunctionCallOrder` sorts each merged turn's responses (and Gemini < 3's buffered tool-result images) into call order. The agent loop already stores results in call order; this guards histories that arrive out of order (sessions saved before 18.4.2, SDK-built contexts).
 - **Safety settings & Prompt feedback**: Safety blocks in `PromptFeedback` (`blockReason`, `blockReasonMessage`) throw `AIError.ProviderResponseError` with `kind: "content-blocked"`. `FinishReason` values (`SAFETY`, `BLOCKLIST`, `PROHIBITED_CONTENT`, `SPII`, `IMAGE_SAFETY`, `RECITATION`, `MALFORMED_FUNCTION_CALL`, `UNEXPECTED_TOOL_CALL`, `NO_IMAGE`, `OTHER`) map to `stopReason: "error"` in `mapStopReason`.
 
 ### Stream behavior
@@ -2627,7 +2627,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/zhip
 ### Catalog model handling
 
 - **Provider entry (`typesafe`)**: `packages/catalog/src/compat/rules/providers/typesafe.kdl` declares default model `jev-1.14.0`. Environment keys: `TYPESAFE_API_KEY`.
-- **Authored seeds**: `jev-1.14.0`, `jev-latest`; bundle policy `always`. Limits, capabilities, and prices are authored alongside these rows. Live discovery lists only aliases, so seeded ids it omits are kept beside the discovered rows.
+- **Authored seeds**: `jev-1.14.0`, `jev-1.16.0`, `jev-latest`; bundle policy `always`. Limits, capabilities, and prices are authored alongside these rows. Live discovery lists only aliases, so seeded ids it omits are kept beside the discovered rows.
 - Runtime manager: `typesafeModelManagerOptions` in `packages/catalog/src/provider-models/special.ts`.
 
 ## Cloudflare Workers AI (`cloudflare-workers-ai`)
