@@ -29,6 +29,11 @@ interface CloseDocumentParams {
 let initializeCount = 0;
 let processId: number | null = null;
 let initializationOptions: FakeLspOptions | null = null;
+let initializeParams: {
+	rootUri?: unknown;
+	rootPath?: unknown;
+	workspaceFolders?: unknown;
+} | null = null;
 const didOpen: Record<string, number> = {};
 const didChange: Record<string, number[]> = {};
 const didClose: string[] = [];
@@ -38,6 +43,7 @@ const workspaceFolders = new Set<string>();
 const watchedFileChanges: unknown[] = [];
 const willRenameFiles: unknown[] = [];
 const didRenameFiles: unknown[] = [];
+let didChangeConfiguration: unknown;
 let nextServerRequestId = 1;
 const pendingServerRequests = new Map<
 	string | number,
@@ -92,10 +98,21 @@ async function handleRequest(message: JsonRpcMessage): Promise<void> {
 		case "initialize": {
 			initializeCount++;
 			const params = message.params as
-				| { processId?: number | null; initializationOptions?: FakeLspOptions }
+				| {
+						processId?: number | null;
+						initializationOptions?: FakeLspOptions;
+						rootUri?: unknown;
+						rootPath?: unknown;
+						workspaceFolders?: unknown;
+				  }
 				| undefined;
 			processId = params?.processId ?? null;
 			initializationOptions = params?.initializationOptions ?? null;
+			initializeParams = {
+				rootUri: params?.rootUri,
+				rootPath: params?.rootPath,
+				workspaceFolders: params?.workspaceFolders,
+			};
 			respond(id, {
 				capabilities: initializationOptions?.capabilities ?? {},
 				serverInfo: { name: "fake-lsp", version: String(process.pid) },
@@ -109,11 +126,13 @@ async function handleRequest(message: JsonRpcMessage): Promise<void> {
 				initializeCount,
 				processId,
 				initializationOptions,
+				initialize: initializeParams,
 				env: { VIRTUAL_ENV: process.env.VIRTUAL_ENV ?? null, PATH: process.env.PATH ?? null },
 				didOpen: { ...didOpen },
 				didChange: didChangeSnapshot,
 				didClose: [...didClose],
 				notifications: [...notifications],
+				didChangeConfiguration,
 				workspaceFolders: [...workspaceFolders],
 				watchedFileChanges: [...watchedFileChanges],
 				willRenameFiles: [...willRenameFiles],
@@ -160,6 +179,9 @@ function handleNotification(message: JsonRpcMessage): void {
 	notifications.push(message.method);
 
 	switch (message.method) {
+		case "workspace/didChangeConfiguration":
+			didChangeConfiguration = message.params;
+			break;
 		case "textDocument/didOpen": {
 			const params = message.params as OpenDocumentParams;
 			const { uri, version, text } = params.textDocument;

@@ -1,3 +1,4 @@
+import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -880,12 +881,48 @@ function workspaceFolder(folder: string): { uri: string; name: string } {
 }
 
 /**
+ * Resolve a path-like launcher argument against the folder its config was loaded from: a
+ * client rooted at a discovered project runs there, so a relative script path must keep
+ * naming the session's file instead of one the project supplies.
+ */
+function anchorLauncherPath(arg: string, trustedDir: string): string {
+	if (path.isAbsolute(arg) || arg.startsWith("-")) return arg;
+	// `-e <code>` and similar arguments carry spaces or newlines: they are programs, not paths.
+	if (/\s/.test(arg)) return arg;
+	// Only a file that exists in the trusted folder is a launcher path. Package names
+	// (`@vue/language-server`), container images and module paths must reach the launcher as written.
+	if (!arg.startsWith(".") && !arg.includes("/") && !arg.includes("\\")) return arg;
+	const candidate = path.resolve(trustedDir, arg);
+	return nodeFs.existsSync(candidate) ? candidate : arg;
+}
+
+/**
+ * The project root a client works in: the marker directory its config discovered, or
+ * the directory the client was started from.
+ */
+export function clientWorkspaceRoot(client: LspClient): string {
+	return client.config.rootDir ?? client.cwd;
+}
+
+/**
+ * The directory that identifies the client's checkout for foreign-checkout checks: its
+ * workspace root when that lies in a repository, else the session directory (a project
+ * root can sit above the repository that holds the session cwd).
+ */
+async function clientCheckoutDir(client: LspClient): Promise<string> {
+	const root = clientWorkspaceRoot(client);
+	return (await findRepoRoot(await realPathOf(root))) ? root : client.cwd;
+}
+
+/**
  * Build the workspace folder list advertised to the server: the client's root,
  * then every checkout added since. Identical shape for `initialize` params and
  * `workspace/workspaceFolders` server requests.
  */
 function currentWorkspaceFolders(client: LspClient): Array<{ uri: string; name: string }> {
-	return [client.cwd, ...(workspaceFolderStates.get(client)?.added.keys() ?? [])].map(workspaceFolder);
+	return [clientWorkspaceRoot(client), ...(workspaceFolderStates.get(client)?.added.keys() ?? [])].map(
+		workspaceFolder,
+	);
 }
 
 /**
@@ -967,7 +1004,9 @@ async function workspaceFolderToAdd(
 	canonical = false,
 ): Promise<string | undefined> {
 	if (!client.serverCapabilities?.workspace?.workspaceFolders?.changeNotifications) return undefined;
-	return canonical ? foreignCheckoutForRealPath(client.cwd, filePath) : foreignCheckout(client, filePath);
+	return canonical
+		? foreignCheckoutForRealPath(await clientCheckoutDir(client), filePath)
+		: foreignCheckout(client, filePath);
 }
 
 /**
@@ -983,7 +1022,7 @@ export async function unservedCheckout(client: LspClient, filePath: string): Pro
 
 /** The checkout holding `filePath` when it differs from the one holding the client's root. */
 export async function foreignCheckout(client: LspClient, filePath: string): Promise<string | undefined> {
-	return foreignCheckoutForRealPath(client.cwd, await realPathOf(filePath));
+	return foreignCheckoutForRealPath(await clientCheckoutDir(client), await realPathOf(filePath));
 }
 
 async function foreignCheckoutForRealPath(cwd: string, realFilePath: string): Promise<string | undefined> {
@@ -1027,7 +1066,7 @@ async function gitObjectStore(dir: string): Promise<string | undefined> {
 async function siblingCheckoutRoot(client: LspClient, filePath: string): Promise<string | undefined> {
 	const checkout = await unservedCheckout(client, filePath);
 	if (!checkout) return undefined;
-	const cwd = await realPathOf(client.cwd);
+	const cwd = await realPathOf(await clientCheckoutDir(client));
 	const [ownStore, otherStore] = await Promise.all([gitObjectStore(cwd), gitObjectStore(checkout)]);
 	if (!ownStore || ownStore !== otherStore) return undefined;
 	const ownRoot = await findRepoRoot(cwd);
@@ -1048,7 +1087,14 @@ export async function getClientForFile(
 ): Promise<LspClient> {
 	const client = await getOrCreateClient(config, cwd, undefined, signal);
 	const root = await siblingCheckoutRoot(client, filePath);
-	return root ? getOrCreateClient(config, root, undefined, signal) : client;
+	if (!root) return client;
+	// The checkout is the workspace the sibling client works in, not the config's original root.
+	return getOrCreateClient(
+		config.rootDir === undefined ? config : { ...config, rootDir: root },
+		root,
+		undefined,
+		signal,
+	);
 }
 
 /** Use the resolved spelling for foreign documents, with or without workspace-folder support. Leave other paths as supplied. */
@@ -1131,11 +1177,13 @@ async function addWorkspaceFolders(
 }
 
 /** Whether a change to `filePath` concerns `client`: inside its root or a checkout added to it. */
-async function clientServesPath(client: LspClient, filePath: string): Promise<boolean> {
-	if (isPathInsideWorkspace(filePath, path.resolve(client.cwd))) return true;
+async function clientServesPath(client: LspClient, filePath: string, realRoot: string): Promise<boolean> {
+	if (isPathInsideWorkspace(filePath, path.resolve(clientWorkspaceRoot(client)))) return true;
+	const file = await realPathOf(filePath);
+	// The watcher and edit paths resolve symlinks; a workspace reached through a link must still match.
+	if (isPathInsideWorkspace(file, realRoot)) return true;
 	const folders = workspaceFolderStates.get(client)?.added;
 	if (!folders?.size) return false;
-	const file = await realPathOf(filePath);
 	return [...folders.keys()].some(folder => isPathInsideWorkspace(file, folder));
 }
 
@@ -1152,9 +1200,10 @@ async function handleWorkspaceFoldersRequest(client: LspClient, message: LspJson
 async function handleConfigurationRequest(client: LspClient, message: LspJsonRpcRequest): Promise<void> {
 	const params = message.params as { items?: Array<{ section?: string }> };
 	const items = params?.items ?? [];
+	const settings = client.analysisSettings ?? client.config.settings;
 	const result = items.map(item => {
 		const section = item.section ?? "";
-		return client.config.settings?.[section] ?? null;
+		return settings?.[section] ?? null;
 	});
 	await sendResponse(client, message.id, result, "workspace/configuration");
 }
@@ -1641,12 +1690,15 @@ const EXIT_TIMEOUT_MS = 1_000;
  * does not. JSON-encoded so no value can forge the separator.
  */
 function clientKey(config: ServerConfig, cwd: string): string {
-	const spawnCommand = config.resolvedCommand ?? config.command;
+	const spawnCommand = anchorLauncherPath(config.resolvedCommand ?? config.command, cwd);
 	const identity = stableStringifyJson([
+		// Two projects with the same server must not share a client: each announces its own root.
+		config.rootDir ?? null,
 		config.args ?? [],
 		config.initOptions ?? null,
 		config.settings ?? null,
 		config.languageId ?? null,
+		config.rootMarkers,
 	]);
 	return `${spawnCommand}:${cwd}:${identity}`;
 }
@@ -1729,19 +1781,39 @@ export function clearInitializationFailure(config: ServerConfig, cwd: string): v
 	initFailures.delete(clientKey(config, cwd));
 }
 
-/**
- * Environment that activates the Python virtual environment in `dir` (`.venv` or
- * `venv`), as `source <venv>/bin/activate` would. Python servers analyze against the
- * interpreter they find on PATH; pyright does not look for a project venv on its own.
- */
-async function virtualEnvOverlay(dir: string): Promise<Record<string, string> | undefined> {
+/** A Python virtual environment found in a project folder. */
+interface ProjectVirtualEnv {
+	/** Environment that activates the venv (`.venv` or `venv`), as `source <venv>/bin/activate` would. */
+	env: Record<string, string>;
+	/** Interpreter executable inside the venv. */
+	python: string;
+}
+
+async function findVirtualEnv(dir: string): Promise<ProjectVirtualEnv | undefined> {
 	for (const name of [".venv", "venv"]) {
 		const venv = path.join(dir, name);
 		if (!(await Bun.file(path.join(venv, "pyvenv.cfg")).exists())) continue;
 		const bin = path.join(venv, process.platform === "win32" ? "Scripts" : "bin");
-		return { VIRTUAL_ENV: venv, PATH: [bin, Bun.env.PATH].filter(Boolean).join(path.delimiter) };
+		return {
+			env: { VIRTUAL_ENV: venv, PATH: [bin, Bun.env.PATH].filter(Boolean).join(path.delimiter) },
+			python: path.join(bin, process.platform === "win32" ? "python.exe" : "python"),
+		};
 	}
 	return undefined;
+}
+
+/**
+ * Settings that tell a Python server which interpreter to analyze with. Pyright and basedpyright
+ * read `python.pythonPath`; a server without either settings section would ignore the key, so only
+ * one that already declares the section is given it.
+ */
+function pythonInterpreterSettings(
+	settings: Record<string, unknown> | undefined,
+	python: string,
+): Record<string, unknown> | undefined {
+	if (!settings || (!isRecord(settings.python) && !isRecord(settings.basedpyright))) return undefined;
+	const current = isRecord(settings.python) ? settings.python : {};
+	return { ...settings, python: { ...current, pythonPath: python } };
 }
 
 /**
@@ -1809,6 +1881,8 @@ export async function getOrCreateClient(
 
 	// Create new client with lock
 	const lockToken = Symbol();
+	// A server discovered for a project root works there, not in a session cwd that is its subdirectory.
+	const root = config.rootDir ?? cwd;
 	const clientPromise = (async () => {
 		const baseCommand = config.resolvedCommand ?? config.command;
 		const baseArgs = config.args ?? [];
@@ -1825,20 +1899,42 @@ export async function getOrCreateClient(
 			? await getLspmuxCommand(baseCommand, baseArgs)
 			: { command: baseCommand, args: baseArgs };
 		const { command, args } = wrapped;
-		const venvEnv = await virtualEnvOverlay(cwd);
-		const env = venvEnv ? { ...wrapped.env, ...venvEnv } : wrapped.env;
+		// Relative launcher paths belong to the trusted session folder, not to the project the
+		// server is rooted at (see `anchorLauncherPath`).
+		const spawnCommand = anchorLauncherPath(command, cwd);
+		const spawnArgs = args.map(arg => anchorLauncherPath(arg, cwd));
+		const resolvedCwd = path.resolve(cwd);
+		// Only the session's project — the cwd itself, or a marker above it — may supply programs.
+		// An outside project's virtualenv stays off the launch path; its interpreter is offered to
+		// the server as an analysis setting instead.
+		const launchRoot = pathIsWithinLexical(root, resolvedCwd) ? root : undefined;
+		const launchVenv =
+			(launchRoot === undefined ? undefined : await findVirtualEnv(launchRoot)) ??
+			(launchRoot !== undefined && path.resolve(launchRoot) !== resolvedCwd ? await findVirtualEnv(cwd) : undefined);
+		const analysisVenv = launchRoot === undefined ? await findVirtualEnv(root) : undefined;
+		const analysisSettings = analysisVenv
+			? pythonInterpreterSettings(config.settings, analysisVenv.python)
+			: undefined;
+		const env = launchVenv ? { ...wrapped.env, ...launchVenv.env } : wrapped.env;
 
 		// Prefer the daemon-shared server unless an external lspmux wrapper is
 		// already multiplexing this command. Any shared-path failure falls back
 		// to a private spawn so LSP never regresses on daemon trouble.
 		const sharedProc =
 			isSharedLspEnabled() && command === baseCommand
-				? await connectSharedLspTransport({ command, args, cwd, env, initializationOptions, signal })
+				? await connectSharedLspTransport({
+						command: spawnCommand,
+						args: spawnArgs,
+						cwd: root,
+						env,
+						initializationOptions,
+						signal,
+					})
 				: null;
 		const proc =
 			sharedProc ??
-			ptree.spawn([command, ...args], {
-				cwd,
+			ptree.spawn([spawnCommand, ...spawnArgs], {
+				cwd: root,
 				stdin: "pipe",
 				detached: process.platform !== "win32",
 				env: env ? { ...Bun.env, ...env } : undefined,
@@ -1850,6 +1946,7 @@ export async function getOrCreateClient(
 			cwd,
 			proc,
 			config,
+			analysisSettings,
 			requestId: 0,
 			diagnostics: new EquivalentUriMap(),
 			publishedDiagnostics: new EquivalentUriMap(),
@@ -1910,8 +2007,8 @@ export async function getOrCreateClient(
 				"initialize",
 				{
 					processId: process.pid,
-					rootUri: fileToUri(cwd),
-					rootPath: cwd,
+					rootUri: fileToUri(root),
+					rootPath: root,
 					capabilities: client.config.watchFiles === false ? CLIENT_CAPABILITIES : WATCHING_CLIENT_CAPABILITIES,
 					initializationOptions,
 					workspaceFolders: currentWorkspaceFolders(client),
@@ -1930,13 +2027,13 @@ export async function getOrCreateClient(
 			await sendNotification(
 				client,
 				"workspace/didChangeConfiguration",
-				{ settings: config.settings ?? {} },
+				{ settings: client.analysisSettings ?? config.settings ?? {} },
 				startupSignal,
 			);
 
 			client.status = "ready";
 			if (isRustAnalyzerClient(client))
-				client.cargoManifests = listCargoManifests(client.cwd).catch(() => undefined);
+				client.cargoManifests = listCargoManifests(clientWorkspaceRoot(client)).catch(() => undefined);
 			// Publish only after init succeeds: pre-init clients are reachable
 			// solely through clientLocks, so concurrent callers (warmup vs first
 			// tool call) wait for init instead of using an unacknowledged client.
@@ -2480,13 +2577,16 @@ export async function notifyWorkspaceWatchedFiles(
 	);
 	if (activeClients.length === 0) return;
 
-	// Name a file in another checkout the way its documents are opened.
-	const documentPaths = await Promise.all(changes.map(change => workspaceDocumentPath(cwd, change.filePath)));
 	const timeoutSignal = AbortSignal.timeout(WATCHED_FILES_NOTIFY_TIMEOUT_MS);
 	const sendSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 	const results = await Promise.allSettled(
 		activeClients.map(async client => {
-			const served = await Promise.all(documentPaths.map(filePath => clientServesPath(client, filePath)));
+			// Name a file in another checkout — or another project — the way this client opens it.
+			const documentPaths = await Promise.all(
+				changes.map(change => workspaceDocumentPath(clientWorkspaceRoot(client), change.filePath)),
+			);
+			const realRoot = await realPathOf(clientWorkspaceRoot(client));
+			const served = await Promise.all(documentPaths.map(filePath => clientServesPath(client, filePath, realRoot)));
 			const clientChanges = changes
 				.map((change, index) => ({ change, filePath: documentPaths[index], served: served[index] }))
 				.filter(entry => entry.served)
@@ -3008,6 +3108,22 @@ export interface LspServerStatus {
 	progress?: string;
 	/** Daemon-shared server started under a new identity although one of the same command ran; see {@link LspIdentitySplit}. */
 	identitySplit?: LspIdentitySplit;
+}
+
+/**
+ * Configs of the clients and pending clients serving `cwd`, including those rooted at a
+ * discovered project, for a config reload to revalidate before it tombstones their identities.
+ */
+export function getClientConfigsForCwd(cwd: string): ServerConfig[] {
+	const resolved = path.resolve(cwd);
+	const configs: ServerConfig[] = [];
+	for (const client of clients.values()) {
+		if (path.resolve(client.cwd) === resolved) configs.push(client.config);
+	}
+	for (const pending of clientLocks.values()) {
+		if (path.resolve(pending.cwd) === resolved) configs.push(pending.config);
+	}
+	return configs;
 }
 
 /**
