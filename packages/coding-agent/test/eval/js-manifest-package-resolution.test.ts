@@ -144,4 +144,64 @@ describe("JS eval bare package resolution", () => {
 			runtime.dispose();
 		}
 	});
+
+	test("keeps an unmarked local JavaScript file on the eval loader so it can import a managed package", async () => {
+		using project = TempDir.createSync("omp-js-local-entry-");
+		using managed = TempDir.createSync("omp-js-local-managed-");
+		await writeJson(path.join(project.path(), "package.json"), { name: "local-project" });
+		const managedPkg = path.join(managed.path(), "node_modules", "managed-only");
+		await writeJson(path.join(managedPkg, "package.json"), {
+			name: "managed-only",
+			type: "module",
+			exports: { ".": { import: "./index.js" } },
+		});
+		await Bun.write(path.join(managedPkg, "index.js"), "export const value = 5;\n");
+		await Bun.write(path.join(project.path(), "entry.js"), 'export { value } from "managed-only";\n');
+
+		const runtime = new JsRuntime({
+			initialCwd: project.path(),
+			sessionId: `local-entry:${crypto.randomUUID()}`,
+			packageRoot: managed.path(),
+		});
+		try {
+			const imported = await runtime.run('(await import("./entry.js")).value', undefined, hooks());
+			expect(imported).toBe(5);
+		} finally {
+			runtime.dispose();
+		}
+	});
+
+	test("loads an unmarked workspace JavaScript module that imports a managed package", async () => {
+		using root = TempDir.createSync("omp-js-ws-esm-");
+		using managed = TempDir.createSync("omp-js-ws-managed-");
+		await writeJson(path.join(root.path(), "package.json"), {
+			name: "workspace-root",
+			private: true,
+			workspaces: ["packages/*"],
+		});
+		const packageDir = path.join(root.path(), "packages", "ws-esm");
+		await writeJson(path.join(packageDir, "package.json"), { name: "ws-esm", main: "index.js" });
+		await Bun.write(path.join(packageDir, "index.js"), 'export { value } from "managed-only";\n');
+		await fs.promises.mkdir(path.join(root.path(), "node_modules"), { recursive: true });
+		await fs.promises.symlink(packageDir, path.join(root.path(), "node_modules", "ws-esm"), "junction");
+		const managedPkg = path.join(managed.path(), "node_modules", "managed-only");
+		await writeJson(path.join(managedPkg, "package.json"), {
+			name: "managed-only",
+			type: "module",
+			exports: { ".": { import: "./index.js" } },
+		});
+		await Bun.write(path.join(managedPkg, "index.js"), "export const value = 6;\n");
+
+		const runtime = new JsRuntime({
+			initialCwd: root.path(),
+			sessionId: `ws-esm:${crypto.randomUUID()}`,
+			packageRoot: managed.path(),
+		});
+		try {
+			const imported = await runtime.run('(await import("ws-esm")).value', undefined, hooks());
+			expect(imported).toBe(6);
+		} finally {
+			runtime.dispose();
+		}
+	});
 });

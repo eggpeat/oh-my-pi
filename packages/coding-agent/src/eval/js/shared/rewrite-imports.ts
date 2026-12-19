@@ -434,6 +434,25 @@ export async function collectModuleSourceSpecifiers(code: string): Promise<strin
 	return sources;
 }
 
+const ESM_MODULE_NODE_TYPES = new Set([
+	"ImportDeclaration",
+	"ExportNamedDeclaration",
+	"ExportDefaultDeclaration",
+	"ExportAllDeclaration",
+	"ImportExpression",
+]);
+
+/** True when `code` uses import or export syntax, rather than only CommonJS assignments. */
+export async function hasEsmModuleSyntax(code: string): Promise<boolean> {
+	const ast = await parseProgram(code);
+	if (!ast) return false;
+	let found = false;
+	walkNodes(ast, node => {
+		if (ESM_MODULE_NODE_TYPES.has(node.type)) found = true;
+	});
+	return found;
+}
+
 function collectBindingNames(pattern: unknown, names: string[]): void {
 	if (!pattern || typeof pattern !== "object") return;
 	const node = pattern as BabelBindingPattern & { parameter?: unknown };

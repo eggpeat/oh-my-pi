@@ -4,7 +4,8 @@
 
 ### Fixed
 
-- JS `eval` cells can now import installed project and workspace packages in compiled `omp` builds, and packages installed after the worker started are picked up on the next run ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- JS `eval` cells can now import installed project and workspace packages in compiled `omp` builds. A package installed after the worker started, including with `%bun add`, is picked up on the next run without clearing variables ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+
 ### Added
 
 - Agent Hub's `/` filter also matches each agent's task summary ([#23147](https://github.com/can1357/oh-my-pi/pull/23147) by [@Yahiro025](https://github.com/Yahiro025)).
