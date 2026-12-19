@@ -254,15 +254,8 @@ describe("claude usage-block healing", () => {
 		expect(scopes.some(scope => scope.blockScope === "tier:opus")).toBe(false);
 	});
 
-	it("heals a stale Fable block on direct selection when live usage is immediately available", async () => {
-		const h = await fixture(healthyReport());
-		expect(await h.key()).toBe("access-1");
-		expect(h.clearedScopes).toEqual([fableScope]);
-	});
-
-	it.each([false, true])(
-		"does not apply a credential's usage to its healthy neighbor after an earlier removal (target blocked=%s)",
-		async targetAlreadyBlocked => {
+	for (const targetAlreadyBlocked of [false, true]) {
+		it(`does not apply a credential's usage to its healthy neighbor after an earlier removal (target blocked=${targetAlreadyBlocked})`, async () => {
 			const h = await fixture(healthyReport(), fableScope, {
 				reports: [healthyReport(), claudeReport(usage(1, 1, 1)), healthyReport()],
 				blockedCredentialId: 2,
@@ -275,8 +268,8 @@ describe("claude usage-block healing", () => {
 			expect(await h.key()).toBe("access-3");
 			expect(h.blocks.has(`2:${fableScope}`)).toBe(true);
 			expect(h.blocks.has(`3:${fableScope}`)).toBe(false);
-		},
-	);
+		});
+	}
 
 	it("blocks the exhausted allowed account, not an earlier account outside the session restriction", async () => {
 		const h = await fixture(healthyReport(), fableScope, {
@@ -321,6 +314,7 @@ describe("claude usage-block healing", () => {
 
 	it.each([
 		["healthy live evidence", healthyReport, true, true],
+		["healthy on direct selection", healthyReport, false, true],
 		["spent shared 5-hour window", () => claudeReport(usage(1, 0.2, 0)), true, false],
 		["missing shared gate", () => claudeReport(usage(undefined, 0.2, 0)), true, false],
 		[
