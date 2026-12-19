@@ -146,10 +146,11 @@ async function runStep(
 		credentialVersion: agyCredentialVersion(options.apiKey),
 	};
 	const sessions = options.providerSessionState;
-	const key = sessionKey(options.sessionId ?? "default");
+	const sessionId = options.sessionId ?? "default";
+	const key = sessionKey(sessionId);
 	if (sessions) {
 		const existing = sessions.get(key);
-		const host = existing instanceof AgyHost ? existing : new AgyHost();
+		const host = existing instanceof AgyHost ? existing : new AgyHost({}, { id: sessionId, key, states: sessions });
 		if (host !== existing) sessions.set(key, host);
 		await host.step(model, context, stepOptions, writer);
 		return;
@@ -216,10 +217,15 @@ async function runStep(
 	}
 	implicitKey ??= `request:${crypto.randomUUID()}`;
 	const retained = implicitSessions.get(implicitKey);
-	clearTimeout(retained?.idle);
-	delete retained?.idleSince;
 	const host = retained?.host ?? new AgyHost();
 	const entry = retained ?? { host };
+	// The host rejects an overlapping step; it must not touch the running request's idle deadline.
+	if (host.hasActiveStep) {
+		await host.step(model, context, stepOptions, writer);
+		return;
+	}
+	clearTimeout(retained?.idle);
+	delete retained?.idleSince;
 	// Register before publishing any terminal event: callers can immediately
 	// start the next stream when toolUse resolves, before our finally runs.
 	implicitSessions.set(implicitKey, entry);
@@ -249,6 +255,25 @@ async function runStep(
 		});
 		return stream;
 	};
+/**
+ * Close and forget an implicit host once its idle deadline passes. A parked
+ * tool renews that deadline until MAX_PENDING_MS, then the host is closed
+ * even if the tool is still unanswered. Closing settles the held call and
+ * stops the process without deleting on-disk history. A stale timer does not
+ * retire a replacement session.
+ */
+function retireWhenIdle(key: string, entry: RetainedHost): void {
+	const idleSince = (entry.idleSince ??= Date.now());
+	entry.idle = setTimeout(() => {
+		if (implicitSessions.get(key) !== entry) return;
+		if (entry.host.hasPendingTurn && Date.now() - idleSince < MAX_PENDING_MS) {
+			retireWhenIdle(key, entry);
+			return;
+		}
+		entry.host.close();
+		implicitSessions.delete(key);
+	}, IDLE_MS);
+	entry.idle.unref();
 }
 
 /** Streams one assistant step while retaining agy's unfinished turn across tool results. */
