@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Background jobs started by a `bash` call keep running their tool commands when the call returns instead of losing them to an abort ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes

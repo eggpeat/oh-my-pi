@@ -81,19 +81,23 @@ const READ_CHUNK: usize = 64 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionCommandRequest {
 	/// Command name as invoked.
-	pub name:  String,
+	pub name:           String,
 	/// Arguments after the command name.
-	pub argv:  Vec<String>,
+	pub argv:           Vec<String>,
 	/// The shell's working directory at invocation time (a `scheme://` URL
 	/// when the shell is in one).
-	pub cwd:   String,
+	pub cwd:            String,
 	/// Stdin read to end of file when an argument is a bare `-`; empty
 	/// otherwise.
-	pub stdin: String,
+	pub stdin:          String,
 	/// Arguments that are job specs naming a job of the invoking shell that
 	/// runs a program, each with that program's OS pid (`jobs -x`'s
 	/// substitution); empty when none is.
-	pub jobs:  Vec<(String, u32)>,
+	pub jobs:           Vec<(String, u32)>,
+	/// Whether the command runs in a background job (or a process it left)
+	/// rather than the run's foreground: nobody waits on the run that started
+	/// it, so it must not prompt for approval or end with that run.
+	pub background_job: bool,
 }
 
 /// What a session command writes and the status it ends with.
@@ -220,6 +224,7 @@ impl SessionCommands {
 			stdin,
 			stdout,
 			stderr,
+			background_job: inv.background_job,
 			handler: Arc::clone(&self.handler),
 			ended: self.ended.clone(),
 			cancel: cancel.clone(),
@@ -331,17 +336,20 @@ pub fn reserved_command_names() -> Vec<&'static str> {
 
 /// One invocation, owned by its task on the runtime.
 struct Call {
-	name:    String,
-	argv:    Vec<String>,
-	jobs:    Vec<(String, u32)>,
-	cwd:     String,
+	name:           String,
+	argv:           Vec<String>,
+	jobs:           Vec<(String, u32)>,
+	cwd:            String,
 	/// `None` when no argument is `-`: stdin is never read.
-	stdin:   Option<FdRef>,
-	stdout:  FdRef,
-	stderr:  FdRef,
-	handler: Arc<dyn SessionCommandHandler>,
-	ended:   CancellationToken,
-	cancel:  CancellationToken,
+	stdin:          Option<FdRef>,
+	stdout:         FdRef,
+	stderr:         FdRef,
+	/// Whether the command runs in a background job
+	/// ([`SessionCommandRequest::background_job`]).
+	background_job: bool,
+	handler:        Arc<dyn SessionCommandHandler>,
+	ended:          CancellationToken,
+	cancel:         CancellationToken,
 }
 
 /// Why a command ended without a reply to write.
@@ -353,7 +361,19 @@ struct Failure {
 impl Call {
 	/// The command, to its status.
 	async fn run(self) -> i32 {
-		let Self { name, argv, jobs, cwd, stdin, stdout, stderr, handler, ended, cancel } = self;
+		let Self {
+			name,
+			argv,
+			jobs,
+			cwd,
+			stdin,
+			stdout,
+			stderr,
+			background_job,
+			handler,
+			ended,
+			cancel,
+		} = self;
 		let work = async {
 			let reply = tokio::select! {
 				biased;
@@ -361,7 +381,7 @@ impl Call {
 					status: FAILED,
 					reason: "the shell run that provided this command has ended".to_owned(),
 				}),
-				reply = serve(&name, argv, jobs, cwd, stdin, &*handler) => reply,
+				reply = serve(&name, argv, jobs, cwd, background_job, stdin, &*handler) => reply,
 			};
 			match reply {
 				Ok(SessionCommandResult { stdout: out, stderr: err, exit_code }) => {
@@ -390,6 +410,7 @@ async fn serve(
 	argv: Vec<String>,
 	jobs: Vec<(String, u32)>,
 	cwd: String,
+	background_job: bool,
 	stdin: Option<FdRef>,
 	handler: &dyn SessionCommandHandler,
 ) -> Result<SessionCommandResult, Failure> {
@@ -399,7 +420,8 @@ async fn serve(
 			.map_err(|reason| Failure { status: BAD_STDIN, reason })?,
 		None => String::new(),
 	};
-	let request = SessionCommandRequest { name: name.to_owned(), argv, cwd, stdin, jobs };
+	let request =
+		SessionCommandRequest { name: name.to_owned(), argv, cwd, stdin, jobs, background_job };
 	handler
 		.call(request)
 		.await

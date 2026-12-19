@@ -5260,6 +5260,12 @@ export interface ShellCommandRequest {
    * absent when no argument is one.
    */
   jobs?: Record<string, number>
+  /**
+   * Whether the command runs in a background job (or a process it left):
+   * nobody waits on the call that started the job, so the handler must not
+   * prompt or tie the call to that run.
+   */
+  backgroundJob: boolean
 }
 
 /** Shell-composable response of a session command. */

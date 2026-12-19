@@ -28,18 +28,22 @@ use omp_shell::{
 #[napi(object, object_from_js = false)]
 pub struct ShellCommandRequest {
 	/// Command name as invoked.
-	pub name:  String,
+	pub name:           String,
 	/// Arguments after the command name.
-	pub argv:  Vec<String>,
+	pub argv:           Vec<String>,
 	/// Shell working directory at invocation time.
-	pub cwd:   String,
+	pub cwd:            String,
 	/// UTF-8 stdin read to EOF, only when `argv` contains a bare `-`; empty
 	/// otherwise.
-	pub stdin: String,
+	pub stdin:          String,
 	/// Arguments that are job specs (`%1`, `%%`, `%name`) naming a job of the
 	/// invoking shell that runs a program, mapped to that program's OS pid;
 	/// absent when no argument is one.
-	pub jobs:  Option<HashMap<String, u32>>,
+	pub jobs:           Option<HashMap<String, u32>>,
+	/// Whether the command runs in a background job (or a process it left):
+	/// nobody waits on the call that started the job, so the handler must not
+	/// prompt or tie the call to that run.
+	pub background_job: bool,
 }
 
 /// Shell-composable response of a session command.
@@ -86,10 +90,10 @@ impl SessionCommandHandler for JsCommands {
 	fn call(&self, request: SessionCommandRequest) -> SessionCommandFuture {
 		let handler = Arc::clone(&self.handler);
 		Box::pin(async move {
-			let SessionCommandRequest { name, argv, cwd, stdin, jobs } = request;
+			let SessionCommandRequest { name, argv, cwd, stdin, jobs, background_job } = request;
 			let jobs = (!jobs.is_empty()).then(|| jobs.into_iter().collect());
 			let promise = handler
-				.call_async_catch(ShellCommandRequest { name, argv, cwd, stdin, jobs })
+				.call_async_catch(ShellCommandRequest { name, argv, cwd, stdin, jobs, background_job })
 				.await
 				.map_err(|err| err.reason)?;
 			let ShellCommandResult { stdout, stderr, exit_code } =
