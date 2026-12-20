@@ -4,7 +4,12 @@ import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as vm from "node:vm";
 import { readPackageManifest, resolveNodePackageDependencyFromDir } from "../../../utils/node-package-resolution";
-import { collectModuleSourceSpecifiers, hasEsmModuleSyntax, stripTypeScriptSyntax } from "./rewrite-imports";
+import {
+	collectModuleSourceSpecifiers,
+	hasEsmModuleSyntax,
+	hasStaticEsmModuleSyntax,
+	stripTypeScriptSyntax,
+} from "./rewrite-imports";
 
 interface LocalModuleEntry {
 	version: number;
@@ -480,26 +485,41 @@ const MANAGED_ESM_MODULE_EXTENSIONS = new Set([".mjs", ".mts", ".ts", ".tsx"]);
 /**
  * True when the vm loader must take this file.
  *
- * A project file imported by path stays here even when its package.json sets no
- * type, so its imports still search the managed package folder. A package entry
- * stays here when it is TypeScript, explicitly an ES module, or an unmarked
- * `.js` file that uses import or export. CommonJS package entries stay on Bun
- * so `module.exports` keeps working, and JSX stays on Bun for its transform.
+ * A `.js` file imported by path stays here only when it has a static import or
+ * export, so those imports still search the managed package folder. CommonJS,
+ * including a relative `module.exports` file, stays on Bun so its default export
+ * survives. A package entry stays here when it is TypeScript, explicitly an ES
+ * module, or an unmarked `.js` file that uses import or export. JSX stays on Bun
+ * for its transform.
  */
 async function shouldLoadWithEvalLoader(specifier: string, target: string): Promise<boolean> {
 	if (!isManagedLocalModulePath(target)) return false;
 	const ext = path.extname(target).toLowerCase();
 	if (ext === ".jsx") return false;
 	if (MANAGED_ESM_MODULE_EXTENSIONS.has(ext)) return true;
-	if (isLocalPathSpecifier(specifier)) return true;
 	if ((await nearestPackageManifest(target))?.type === "module") return true;
 	if (ext !== ".js") return false;
+	// A relative `.js` file is not an ES module just because it was imported by
+	// path. CommonJS must stay on Bun; only a static import or export needs the
+	// eval loader.
+	if (isLocalPathSpecifier(specifier)) return fileHasStaticEsmSyntax(target);
 	return fileHasEsmModuleSyntax(target);
 }
 
+async function fileHasStaticEsmSyntax(filePath: string): Promise<boolean> {
+	return fileMatchesModuleSyntax(filePath, hasStaticEsmModuleSyntax);
+}
+
 async function fileHasEsmModuleSyntax(filePath: string): Promise<boolean> {
+	return fileMatchesModuleSyntax(filePath, hasEsmModuleSyntax);
+}
+
+async function fileMatchesModuleSyntax(
+	filePath: string,
+	matches: (code: string) => Promise<boolean>,
+): Promise<boolean> {
 	try {
-		return await hasEsmModuleSyntax(fs.readFileSync(filePath, "utf8"));
+		return await matches(fs.readFileSync(filePath, "utf8"));
 	} catch {
 		return false;
 	}

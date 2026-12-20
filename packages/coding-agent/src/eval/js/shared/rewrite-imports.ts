@@ -434,21 +434,31 @@ export async function collectModuleSourceSpecifiers(code: string): Promise<strin
 	return sources;
 }
 
-const ESM_MODULE_NODE_TYPES = new Set([
+const STATIC_ESM_MODULE_NODE_TYPES = new Set([
 	"ImportDeclaration",
 	"ExportNamedDeclaration",
 	"ExportDefaultDeclaration",
 	"ExportAllDeclaration",
-	"ImportExpression",
 ]);
+
+const ESM_MODULE_NODE_TYPES = new Set([...STATIC_ESM_MODULE_NODE_TYPES, "ImportExpression"]);
+
+/** True when `code` has a static import or export, not only a dynamic `import()` or CommonJS assignment. */
+export async function hasStaticEsmModuleSyntax(code: string): Promise<boolean> {
+	return moduleSyntaxIncludes(code, STATIC_ESM_MODULE_NODE_TYPES);
+}
 
 /** True when `code` uses import or export syntax, rather than only CommonJS assignments. */
 export async function hasEsmModuleSyntax(code: string): Promise<boolean> {
+	return moduleSyntaxIncludes(code, ESM_MODULE_NODE_TYPES);
+}
+
+async function moduleSyntaxIncludes(code: string, types: ReadonlySet<string>): Promise<boolean> {
 	const ast = await parseProgram(code);
 	if (!ast) return false;
 	let found = false;
 	walkNodes(ast, node => {
-		if (ESM_MODULE_NODE_TYPES.has(node.type)) found = true;
+		if (types.has(node.type)) found = true;
 	});
 	return found;
 }

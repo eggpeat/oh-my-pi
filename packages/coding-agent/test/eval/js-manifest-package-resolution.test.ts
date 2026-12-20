@@ -145,6 +145,61 @@ describe("JS eval bare package resolution", () => {
 		}
 	});
 
+	test("keeps a CommonJS file's default export when an ES module imports it by path", async () => {
+		using root = TempDir.createSync("omp-js-cjs-by-path-");
+		await writeJson(path.join(root.path(), "package.json"), {
+			name: "workspace-root",
+			private: true,
+			workspaces: ["packages/*"],
+		});
+		const packageDir = path.join(root.path(), "packages", "mixed-pkg");
+		await writeJson(path.join(packageDir, "package.json"), { name: "mixed-pkg", main: "index.mjs" });
+		await Bun.write(path.join(packageDir, "lib.js"), "module.exports = { answer: 7 };\n");
+		await Bun.write(
+			path.join(packageDir, "index.mjs"),
+			'import lib from "./lib.js";\nexport const answer = lib.answer;\n',
+		);
+		await fs.promises.mkdir(path.join(root.path(), "node_modules"), { recursive: true });
+		await fs.promises.symlink(packageDir, path.join(root.path(), "node_modules", "mixed-pkg"), "junction");
+
+		const runtime = new JsRuntime({ initialCwd: root.path(), sessionId: `cjs-by-path:${crypto.randomUUID()}` });
+		try {
+			const imported = await runtime.run('(await import("mixed-pkg")).answer', undefined, hooks());
+			expect(imported).toBe(7);
+		} finally {
+			runtime.dispose();
+		}
+	});
+
+	test("keeps a CommonJS default export when the file only calls import() inside a function", async () => {
+		using root = TempDir.createSync("omp-js-cjs-dynamic-import-");
+		await writeJson(path.join(root.path(), "package.json"), {
+			name: "workspace-root",
+			private: true,
+			workspaces: ["packages/*"],
+		});
+		const packageDir = path.join(root.path(), "packages", "dynamic-cjs");
+		await writeJson(path.join(packageDir, "package.json"), { name: "dynamic-cjs", main: "index.mjs" });
+		await Bun.write(path.join(packageDir, "lib.js"), 'module.exports = () => import("node:fs");\n');
+		await Bun.write(
+			path.join(packageDir, "index.mjs"),
+			'import load from "./lib.js";\nexport const kind = typeof load;\n',
+		);
+		await fs.promises.mkdir(path.join(root.path(), "node_modules"), { recursive: true });
+		await fs.promises.symlink(packageDir, path.join(root.path(), "node_modules", "dynamic-cjs"), "junction");
+
+		const runtime = new JsRuntime({
+			initialCwd: root.path(),
+			sessionId: `cjs-dynamic:${crypto.randomUUID()}`,
+		});
+		try {
+			const imported = await runtime.run('(await import("dynamic-cjs")).kind', undefined, hooks());
+			expect(imported).toBe("function");
+		} finally {
+			runtime.dispose();
+		}
+	});
+
 	test("keeps an unmarked local JavaScript file on the eval loader so it can import a managed package", async () => {
 		using project = TempDir.createSync("omp-js-local-entry-");
 		using managed = TempDir.createSync("omp-js-local-managed-");
