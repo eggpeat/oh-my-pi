@@ -167,6 +167,45 @@ describe("Python runner request dispatch", () => {
 		expect((await runner.cell("verify", "assert kept == 2")).at(-1)?.status).toBe("ok");
 	});
 
+	it.skipIf(!posix)("does not run a cancelled retry that reuses the queued cell's id", async () => {
+		await using runner = spawnRunner();
+		const setupCode = [
+			"import threading",
+			"from types import SimpleNamespace",
+			"kept = 1",
+			"gate = threading.Event()",
+			"__omp_tools__ = {'release': SimpleNamespace(fn=lambda: gate.set())}",
+		].join("\n");
+		expect((await runner.cell("setup", setupCode)).at(-1)?.status).toBe("ok");
+
+		// `block` holds the main thread, so both attempts stay queued until it returns.
+		runner.send({ id: "block", code: "print('blocking', flush=True)\ngate.wait()\nkept = 2" });
+		while (true) {
+			const frame = await runner.nextFrame();
+			if (frame.type === "stdout" && frame.id === "block" && frame.data?.includes("blocking")) break;
+		}
+		// Cancel id "b", then cancel a retry that reuses "b", both while `block` is stuck. One shared mark
+		// would be used up by the first skip, and the retry would assign `kept = 99` once the loop runs.
+		runner.send({ id: "b", code: "kept = 0" });
+		runner.send({ id: "b", type: "interrupt" });
+		runner.send({ id: "b", code: "kept = 99" });
+		runner.send({ id: "b", type: "interrupt" });
+		runner.send({ id: "release", type: "tool", op: "call", name: "release", args: {} });
+
+		const cancelled: RunnerFrame[] = [];
+		let blockDone: RunnerFrame | undefined;
+		while (!blockDone) {
+			const frame = await runner.nextFrame();
+			if (frame.type === "done" && frame.id === "b") cancelled.push(frame);
+			if (frame.type === "done" && frame.id === "block") blockDone = frame;
+		}
+		expect(cancelled).toHaveLength(2);
+		expect(cancelled.every(frame => frame.status === "error" && frame.cancelled === true)).toBe(true);
+		expect(blockDone).toMatchObject({ status: "ok", cancelled: false });
+		// Neither cancelled attempt ran, so the blocked cell's assignment is what remains.
+		expect((await runner.cell("verify", "assert kept == 2")).at(-1)?.status).toBe("ok");
+	});
+
 	it("runs a cell whose session cwd no longer exists, with a warning", async () => {
 		await using runner = spawnRunner();
 		const frames = await runner.cell("gone", "print('ran')", { cwd: "/nonexistent/omp-missing-cwd" });
