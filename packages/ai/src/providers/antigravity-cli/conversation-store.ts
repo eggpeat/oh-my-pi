@@ -220,8 +220,6 @@ export async function deleteConversation(geminiDir: string, id: string): Promise
 	const store = conversationStorePath(geminiDir, id);
 	const appDir = path.join(geminiDir, "antigravity-cli");
 	const removals = await Promise.allSettled([
-		...["", "-wal", "-shm", ".checkpoints"].map(suffix => fs.rm(`${store}${suffix}`, { force: true })),
-	await Promise.all([
 		...["", "-wal", "-shm", ...SIDECARS].map(suffix => fs.rm(`${store}${suffix}`, { force: true })),
 		fs.rm(path.join(appDir, "brain", id), { recursive: true, force: true }),
 		fs.rm(path.join(appDir, "annotations", `${id}.pbtxt`), { force: true }),

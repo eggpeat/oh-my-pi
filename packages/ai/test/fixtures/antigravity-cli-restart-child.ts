@@ -16,7 +16,6 @@ import {
 import {
 	AgyHost,
 	type AgyConnection,
-	type AgyHostOptions,
 	type AgyTransport,
 	type AgyTransportOptions,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
@@ -81,7 +80,7 @@ async function main(): Promise<void> {
 	vi.spyOn(agyCredentials, "agyCredentialVersion").mockReturnValue("1");
 	vi.spyOn(agyCredentials, "stageAgyCredentials").mockResolvedValue(undefined);
 
-	const stream = createAntigravityCliStream((directory, options) => {
+	const stream = createAntigravityCliStream((options, session) => {
 		const startTransport = (transportOptions: AgyTransportOptions): Promise<AgyTransport> => {
 			const connection = {
 				signal: new AbortController().signal,
@@ -103,16 +102,19 @@ async function main(): Promise<void> {
 			transports.push(transport);
 			return Promise.resolve(transport);
 		};
-		return new AgyHost(directory, {
-			...options,
-			startTransport,
-			cancelTimeoutMs,
-			schedule: (delayMs, callback) => {
-				const timer = { delayMs, callback, cancelled: false, cancel: () => (timer.cancelled = true) };
-				timers.push(timer);
-				return timer;
+		return new AgyHost(
+			{
+				...options,
+				startTransport,
+				cancelTimeoutMs,
+				schedule: (delayMs, callback) => {
+					const timer = { delayMs, callback, cancelled: false, cancel: () => (timer.cancelled = true) };
+					timers.push(timer);
+					return timer;
+				},
 			},
-		} satisfies AgyHostOptions);
+			session,
+		);
 	});
 
 	const model = testModel("antigravity-acp", "antigravity-cli", "agy-test");
@@ -138,7 +140,7 @@ async function main(): Promise<void> {
 	const mainStore = seedStore(directory, payload.conversationId);
 	payload.checkpoint = readConversationCheckpoint(directory, payload.conversationId, payload.digest);
 	await request([first, mainReply, user("predict my next message")], sideId, mainId);
-	const sideHost = states.get(`antigravity-acp:${account}:${sideId}`);
+	const sideHost = states.get(`antigravity-acp:${sideId}`);
 	if (!(sideHost instanceof AgyHost) || !sideHost.conversationId) throw new Error("Missing side host");
 	const forkStore = conversationStorePath(directory, sideHost.conversationId);
 

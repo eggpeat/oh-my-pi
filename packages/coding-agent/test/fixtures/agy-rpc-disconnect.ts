@@ -88,7 +88,7 @@ async function main(): Promise<void> {
 		contextWindow: 200_000,
 		reasoning: false,
 	});
-	const stream = createAntigravityCliStream((directory, options) => {
+	const stream = createAntigravityCliStream((options, session) => {
 		const startTransport = (transportOptions: AgyTransportOptions): Promise<AgyTransport> => {
 			const connection = {
 				signal: new AbortController().signal,
@@ -123,11 +123,14 @@ async function main(): Promise<void> {
 			transports.push(transport);
 			return Promise.resolve(transport);
 		};
-		return new AgyHost(directory, {
-			...options,
-			startTransport,
-			schedule: (delayMs, callback) => ({ delayMs, callback, cancelled: false, cancel() {} }),
-		});
+		return new AgyHost(
+			{
+				...options,
+				startTransport,
+				schedule: (delayMs, callback) => ({ delayMs, callback, cancelled: false, cancel() {} }),
+			},
+			session,
+		);
 	});
 
 	const cwd = root;
@@ -173,7 +176,7 @@ async function main(): Promise<void> {
 	const mainStore = seedStore(directory, payload.conversationId);
 	payload.checkpoint = readConversationCheckpoint(directory, payload.conversationId, payload.digest);
 	await request([first, mainReply, user("predict my next message")], sideId, mainId);
-	const sideHost = states.get(`antigravity-acp:${account}:${sideId}`);
+	const sideHost = states.get(`antigravity-acp:${sideId}`);
 	if (!(sideHost instanceof AgyHost) || !sideHost.conversationId) throw new Error("Missing side host");
 	const forkStore = seedStore(directory, sideHost.conversationId);
 	fs.writeFileSync(path.join(root, "paths.json"), JSON.stringify({ forkStore, mainStore }));
