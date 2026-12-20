@@ -69,12 +69,54 @@ function resolveFileTarget(pkgDir: string, relative: string): string | null {
 	return null;
 }
 
+/** A star pattern matched, but its target is not a file. Do not fall through to another file. */
+const EXPORT_PATTERN_MISS: unique symbol = Symbol("export-pattern-miss");
+
+/**
+ * Most specific `*` pattern in an `exports` map: a longer prefix wins, then
+ * the longer pattern. The captured text replaces `*` in the target.
+ */
+function matchExportsPattern(
+	key: string,
+	entries: Record<string, unknown>,
+): { target: unknown; wildcard: string } | null {
+	let bestKey: string | undefined;
+	let bestPrefixLength = -1;
+	for (const pattern in entries) {
+		const star = pattern.indexOf("*");
+		if (star === -1) continue;
+		const prefix = pattern.slice(0, star);
+		const suffix = pattern.slice(star + 1);
+		if (key.length < prefix.length + suffix.length || !key.startsWith(prefix) || !key.endsWith(suffix)) {
+			continue;
+		}
+		if (
+			bestKey === undefined ||
+			star > bestPrefixLength ||
+			(star === bestPrefixLength && pattern.length > bestKey.length)
+		) {
+			bestKey = pattern;
+			bestPrefixLength = star;
+		}
+	}
+	if (bestKey === undefined) return null;
+	return {
+		target: entries[bestKey],
+		wildcard: key.slice(bestPrefixLength, key.length - (bestKey.length - bestPrefixLength - 1)),
+	};
+}
+
+function applyExportWildcard(target: string, wildcard: string): string | null {
+	const substituted = target.includes("*") ? target.replaceAll("*", wildcard) : target;
+	return substituted.startsWith("./") ? substituted : null;
+}
+
 function resolveExportsEntry(
 	pkgDir: string,
 	exports: Record<string, unknown>,
 	subpath: string | undefined,
 	conditions: Readonly<Record<string, true>>,
-): string | null {
+): string | null | typeof EXPORT_PATTERN_MISS {
 	let subpathMap = false;
 	for (const key in exports) {
 		subpathMap = key === "." || key.startsWith("./");
@@ -82,9 +124,18 @@ function resolveExportsEntry(
 	}
 	if (subpathMap) {
 		const key = subpath ? `./${subpath}` : ".";
-		if (!(key in exports)) return null;
-		const target = selectConditionalTarget(exports[key], conditions);
-		return target ? resolveFileTarget(pkgDir, target) : null;
+		if (key in exports) {
+			const target = selectConditionalTarget(exports[key], conditions);
+			return target ? resolveFileTarget(pkgDir, target) : null;
+		}
+		if (!subpath) return null;
+		const match = matchExportsPattern(key, exports);
+		if (!match) return null;
+		const selected = selectConditionalTarget(match.target, conditions);
+		if (!selected) return EXPORT_PATTERN_MISS;
+		const relative = applyExportWildcard(selected, match.wildcard);
+		if (!relative) return EXPORT_PATTERN_MISS;
+		return resolveFileTarget(pkgDir, relative) ?? EXPORT_PATTERN_MISS;
 	}
 	// A bare condition map only describes the package root, so a subpath
 	// request falls through to plain path joining at the call site.
@@ -130,6 +181,7 @@ export function resolvePackageModule(packageDir: string, specifier: string, kind
 	if (typeof exports === "string" || isRecord(exports)) {
 		const map = typeof exports === "string" ? { ".": exports } : exports;
 		const resolved = resolveExportsEntry(packageDir, map, subpath, conditions);
+		if (resolved === EXPORT_PATTERN_MISS) return null;
 		if (resolved) return resolved;
 	}
 	if (subpath) return resolveFileTarget(packageDir, subpath);

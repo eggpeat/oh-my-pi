@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Package export names that use a star now open the file that pattern names ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+
 ## [19.8.1] - 2026-12-18
 
 ### Fixed

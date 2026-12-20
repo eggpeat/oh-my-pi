@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import * as utilsEnv from "@oh-my-pi/pi-utils/env";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { LocalModuleLoader } from "../../src/eval/js/shared/local-module-loader";
@@ -97,6 +97,73 @@ describe("LocalModuleLoader bare package resolution", () => {
 			mode: "external",
 			target: pathToFileURL(path.join(managed, "node_modules/plain-dep/dist/index.js")).href,
 		});
+	});
+
+	it("rewrites an installed package's bare imports to the nested entry before the file runs", async () => {
+		const root = await project();
+		await installPackage(
+			root,
+			"plain-dep",
+			{
+				type: "module",
+				exports: { ".": { import: "./dist/index.js", require: "./dist/index.cjs" } },
+				main: "./dist/index.cjs",
+			},
+			{
+				"dist/index.js": "export const value = 1;\n",
+				"dist/index.cjs": "module.exports = { value: 1 };\n",
+			},
+		);
+		const plainImport = path.join(root, "node_modules/plain-dep/dist/index.js").replaceAll("\\", "/");
+		const plainRequire = path.join(root, "node_modules/plain-dep/dist/index.cjs").replaceAll("\\", "/");
+		await installPackage(
+			root,
+			"outer",
+			{ type: "module", exports: { ".": "./dist/index.js" }, main: "./dist/index.js" },
+			{
+				"dist/index.js": [
+					'export { value } from "plain-dep";',
+					'export { local } from "./local.js";',
+					'import { createRequire } from "node:module";',
+					"const require = createRequire(import.meta.url);",
+					'export const required = require("plain-dep");',
+					'export function load(require) { return require("plain-dep"); }',
+					"",
+				].join("\n"),
+				"dist/local.js": "export const local = 7;\n",
+			},
+		);
+		await installPackage(
+			root,
+			"outer-cjs",
+			{ exports: { ".": { require: "./index.cjs" } }, main: "./index.cjs" },
+			{
+				"index.cjs": 'module.exports = { value: require("plain-dep").value, local: require("./side.js") };\n',
+				"side.js": "module.exports = 7;\n",
+			},
+		);
+		spyOn(utilsEnv, "isCompiledBinary").mockReturnValue(true);
+		const loader = new LocalModuleLoader("package-import-rewrite");
+
+		const resolution = await loader.resolveForRun(root, "outer");
+		expect(resolution.mode).toBe("external");
+		if (resolution.mode !== "external") return;
+		const rewritten = await Bun.file(fileURLToPath(resolution.target)).text();
+		expect(rewritten).toContain(plainImport);
+		expect(rewritten).toContain(plainRequire);
+		expect(rewritten).toContain(path.join(root, "node_modules/outer/dist/local.js").replaceAll("\\", "/"));
+		expect(rewritten).toContain('return require("plain-dep")');
+		const imported = await import(resolution.target);
+		expect(imported.value).toBe(1);
+		expect(imported.local).toBe(7);
+		expect(imported.required).toEqual({ value: 1 });
+
+		const require = loader.requireForFile(undefined, root);
+		const required = require.resolve("outer-cjs");
+		const cjs = await Bun.file(required).text();
+		expect(cjs).toContain(plainRequire);
+		expect(cjs).toContain(path.join(root, "node_modules/outer-cjs/side.js").replaceAll("\\", "/"));
+		expect(require("outer-cjs")).toEqual({ value: 1, local: 7 });
 	});
 
 	it("requires a package whose manifest points its entry at a nested file", async () => {

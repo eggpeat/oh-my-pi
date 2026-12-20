@@ -10,6 +10,7 @@ import {
 	isLocalPathSpecifier,
 	resolveInstalledPackageModule,
 } from "@oh-my-pi/pi-utils/package-resolution";
+import { rewriteInstalledPackageFile } from "./package-resolver";
 import { collectModuleSourceSpecifiers, stripTypeScriptSyntax } from "./rewrite-imports";
 
 interface LocalModuleEntry {
@@ -90,7 +91,8 @@ export class LocalModuleLoader {
 			const module = await this.#loadLocalModule(resolved);
 			return { mode: "local", value: module.namespace };
 		}
-		return { mode: "external", target: normalizeImportTarget(resolved) };
+		const file = isCompiledBinary() ? rewriteInstalledPackageFile(resolved) : resolved;
+		return { mode: "external", target: normalizeImportTarget(file) };
 	}
 
 	async #ensureLocalModule(modulePath: string): Promise<LocalModuleEntry> {
@@ -340,7 +342,7 @@ function resolveBareForRequire(
 ): RequireResolution {
 	if (compiled) {
 		const manifestResolved = resolveInstalledPackageModule(id, baseDir, "require");
-		if (manifestResolved) return { resolved: manifestResolved, direct: true };
+		if (manifestResolved) return { resolved: rewriteInstalledPackageFile(manifestResolved), direct: true };
 	}
 	try {
 		return { resolved: req.resolve(id, options), direct: false };
