@@ -4,7 +4,6 @@ import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { ToolSession } from "../tools";
 import { ToolAbortError } from "../tools/tool-errors";
 import { ToolError } from "../tools/tool-errors";
-import { type EvalAgentHandleEntry, getEvalAgentHandle } from "./agent-bridge";
 import { withBridgeTimeoutPause } from "./bridge-timeout";
 import { type CompletionAttempt, getCompletionHandle, type CompletionHandleEntry } from "./completion-bridge";
 import type { JsStatusEvent } from "./js/shared/types";
@@ -43,7 +42,6 @@ interface EvalHandleBridgeOptions {
 
 type ResolvedHandle =
 	| { ref: EvalHandleRef; job: AsyncJob; manager: AsyncJobManagerApi }
-	| { ref: EvalHandleRef; agent: EvalAgentHandleEntry }
 	| { ref: EvalHandleRef; completion: CompletionHandleEntry };
 
 function parseRef(value: unknown): EvalHandleRef {
@@ -84,17 +82,10 @@ function resolveHandle(ref: EvalHandleRef, options: EvalHandleBridgeOptions): Re
 	if (ref.kind === "agent") {
 		const manager = options.session.asyncJobManager;
 		const job = manager?.getJob(ref.id);
-		if (job && manager) {
-			if (job.ownerId !== ownerId) {
-				throw new ToolError(`unknown agent handle ${ref.id}; result expired — read agent://${ref.id}`);
-			}
-			return { ref, job, manager };
-		}
-		const agent = getEvalAgentHandle(ref.id);
-		if (!agent || agent.ownerId !== ownerId) {
+		if (!manager || !job || job.ownerId !== ownerId) {
 			throw new ToolError(`unknown agent handle ${ref.id}; result expired — read agent://${ref.id}`);
 		}
-		return { ref, agent };
+		return { ref, job, manager };
 	}
 	const completion = getCompletionHandle(ref.id);
 	if (!completion || completion.ownerId !== ownerId) {
@@ -135,31 +126,16 @@ function completionSnapshot(ref: EvalHandleRef, entry: CompletionHandleEntry): E
 	return snapshot;
 }
 
-function evalAgentSnapshot(ref: EvalHandleRef, entry: EvalAgentHandleEntry): EvalHandleSnapshot {
-	if (!entry.settled) return { ...ref, status: "running" };
-	if (entry.status === "failed" || entry.status === "cancelled") {
-		return {
-			...ref,
-			status: entry.status,
-			error: entry.error || (entry.status === "cancelled" ? "Agent cancelled" : "Agent failed"),
-		};
-	}
-	const result: EvalHandleSnapshot = { ...ref, status: "completed", text: entry.result?.text ?? "" };
-	if (entry.result && Object.hasOwn(entry.result, "data")) result.data = entry.result.data;
-	return result;
-}
-
 function snapshot(resolved: ResolvedHandle): EvalHandleSnapshot {
-	if ("job" in resolved) return agentSnapshot(resolved.ref, resolved.job);
-	if ("agent" in resolved) return evalAgentSnapshot(resolved.ref, resolved.agent);
-	return completionSnapshot(resolved.ref, resolved.completion);
+	return "job" in resolved
+		? agentSnapshot(resolved.ref, resolved.job)
+		: completionSnapshot(resolved.ref, resolved.completion);
 }
 
 function cancelResolved(resolved: ResolvedHandle, reason?: unknown): boolean {
 	if ("job" in resolved) {
 		return resolved.manager.cancel(resolved.job.id, { ownerId: resolved.job.ownerId });
 	}
-	if ("agent" in resolved) return false;
 	if (resolved.completion.settled) return false;
 	resolved.completion.controller.abort(reason);
 	return true;
@@ -217,9 +193,7 @@ async function waitForSettlement(
 	signal: AbortSignal | undefined,
 ): Promise<"settled" | "timeout" | "aborted"> {
 	const waiting = Promise.allSettled(
-		resolved.map(handle =>
-			"job" in handle ? handle.job.promise : "agent" in handle ? handle.agent.promise : handle.completion.promise,
-		),
+		resolved.map(handle => ("job" in handle ? handle.job.promise : handle.completion.promise)),
 	).then((): "settled" => "settled");
 	const races: Array<Promise<"settled" | "timeout" | "aborted">> = [waiting];
 	let timeout: NodeJS.Timeout | undefined;
@@ -278,6 +252,7 @@ export async function runEvalWait(
 	}
 	const liveHandles = resolved.filter((handle): handle is ResolvedHandle => handle !== undefined);
 	if (liveHandles.length === 0) {
+		if (options.signal?.aborted) throw new ToolAbortError(undefined, { cause: options.signal.reason });
 		return { items: items.map((_, index) => unresolvedSnapshots.get(index)!) };
 	}
 	// Worker job rows are snapshots: re-read each row when it settles, before
@@ -329,13 +304,7 @@ export async function runEvalWait(
 			if (outcome === "aborted") {
 				for (const handle of liveHandles) cancelResolved(handle, options.signal?.reason);
 				await Promise.allSettled(
-					liveHandles.map(handle =>
-						"job" in handle
-							? handle.job.promise
-							: "agent" in handle
-								? handle.agent.promise
-								: handle.completion.promise,
-					),
+					liveHandles.map(handle => ("job" in handle ? handle.job.promise : handle.completion.promise)),
 				);
 				throw new ToolAbortError(undefined, { cause: options.signal?.reason });
 			}
