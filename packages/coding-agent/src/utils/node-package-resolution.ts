@@ -6,11 +6,11 @@ import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 /**
  * Manifest-backed resolution for bare package specifiers.
  *
- * Bun's runtime resolver cannot see `node_modules` packages in compiled
- * binaries (`autoloadPackageJson: false`), and it caches directory listings
- * per process, so a package installed after startup stays invisible to it.
- * Both the legacy extension loader and the JS eval module loader resolve the
- * package entry from the on-disk manifest instead.
+ * Compiled binaries (`autoloadPackageJson: false`) skip `package.json`
+ * `exports`/`module`/`main` fields during `Bun.resolveSync`, and Bun caches
+ * `node_modules` directory listings per process so packages installed after
+ * startup stay invisible to it. Both the legacy extension loader and the JS
+ * eval module loader resolve package source entries from on-disk manifests.
  */
 
 const SOURCE_MODULE_EXTENSIONS = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"] as const;

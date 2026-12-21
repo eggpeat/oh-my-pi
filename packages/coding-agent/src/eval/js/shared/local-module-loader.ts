@@ -402,9 +402,10 @@ async function resolveBareSpecifierWithinProject(source: string, baseDir: string
 	} catch (error) {
 		if (!String(error).includes("Cannot find package")) throw error;
 		// Bun caches node_modules listings per process, so a package installed after this worker
-		// first looked there stays invisible to it; compiled binaries (`autoloadPackageJson: false`)
-		// cannot resolve project node_modules at all. Resolve the entry from the on-disk manifest
-		// instead of telling the caller to rerun with `reset: true`, which would fail the same way.
+		// first looked there stays invisible to it, and compiled binaries (`autoloadPackageJson: false`)
+		// skip `package.json` `exports`/`module`/`main` entries unless running under `BUN_BE_BUN`.
+		// Resolve the entry from the on-disk manifest instead of telling the caller to rerun with
+		// `reset: true`.
 		const installed = await resolveNodePackageDependencyFromDir(source, baseDir);
 		if (!installed) throw error;
 		resolved = installed;

@@ -4,8 +4,7 @@
 
 ### Fixed
 
-- JS `eval` cells can now import installed project and workspace packages in compiled `omp` builds. A package installed after the worker started, including with `%bun add`, is picked up on the next run without clearing variables ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
-- A JavaScript file that sets `module.exports` still provides its default export when another file in the package imports it by path ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- JS `eval` `import`s now resolve project, workspace, and newly installed packages (including `%bun add` installs and subdirectory manifest entries) from on-disk `package.json` files without restarting the worker or clearing variables ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 
 ### Added
 

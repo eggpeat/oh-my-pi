@@ -6,7 +6,11 @@ import { JsRuntime, type RuntimeHooks } from "../../src/eval/js/shared/runtime";
 
 const realResolveSync = Bun.resolveSync.bind(Bun);
 
-/** Reproduces the compiled binary's resolver: on-disk packages are invisible to `Bun.resolveSync`. */
+/**
+ * Reproduces `Bun.resolveSync` missing an on-disk package entry — e.g. a
+ * subdirectory `exports`/`main` entry skipped under `autoloadPackageJson: false`,
+ * or a package installed after the worker cached `node_modules`.
+ */
 function hideFromBun(...packageNames: string[]): void {
 	const hidden = new Set(packageNames);
 	spyOn(Bun, "resolveSync").mockImplementation((specifier: string, from: string) => {
