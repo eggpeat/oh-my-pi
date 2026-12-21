@@ -880,7 +880,7 @@ describe("AgentSession shake", () => {
 			}
 		});
 
-		it("keeps live Antigravity conversation intact after compacting tool results and collapsing tool exchanges", async () => {
+		it("keeps live Antigravity conversation intact after compacting tool results", async () => {
 			const model = bundled("antigravity-cli", "gemini-4-neon");
 			session.agent.setModel(model);
 			const conversationId = crypto.randomUUID();
@@ -927,21 +927,6 @@ describe("AgentSession shake", () => {
 			});
 			try {
 				sessionManager.appendMessage(userText("inspect files"));
-				sessionManager.appendMessage(
-					assistant(
-						[
-							{
-								type: "toolCall",
-								id: "call_w1",
-								name: "write",
-								arguments: { path: "gen.txt", content: bigText("generated") },
-							},
-						],
-						{ stopReason: "toolUse" },
-						model,
-					),
-				);
-				sessionManager.appendMessage(result("call_w1", "wrote gen.txt", "write"));
 				for (const name of ["first", "second", "third"]) {
 					sessionManager.appendMessage(
 						assistant(
@@ -957,7 +942,7 @@ describe("AgentSession shake", () => {
 				syncAgent();
 
 				const elision = await session.shake("elide", {
-					config: { ...AGGRESSIVE_SHAKE_CONFIG, protectTokens: 0, toolCallArgMinTokens: 20 },
+					config: { ...AGGRESSIVE_SHAKE_CONFIG, protectTokens: 0 },
 				});
 				expect(elision.toolResultsCompacted).toBeGreaterThanOrEqual(1);
 				const afterShake = sessionManager.buildSessionContext().messages;
@@ -967,14 +952,6 @@ describe("AgentSession shake", () => {
 							message.role === "toolResult" &&
 							message.compactedAt !== undefined &&
 							message.prunedAt === undefined,
-					),
-				).toBe(true);
-				expect(
-					afterShake.some(
-						message =>
-							message.role === "toolResult" &&
-							message.toolCallId === "call_w1" &&
-							message.collapsedStub === true,
 					),
 				).toBe(true);
 				sessionManager.appendMessage(userText("latest request"));

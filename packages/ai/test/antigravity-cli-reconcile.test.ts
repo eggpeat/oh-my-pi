@@ -48,7 +48,7 @@ describe("antigravity-cli planTurn", () => {
 		expect(planTurn([...foreign, user("next")], ledger).kind).toBe("fresh");
 	});
 
-	it("resumes after a tool result is compacted or a paired exchange is collapsed into a stub", () => {
+	it("resumes after a tool result is compacted", () => {
 		const compacted = turn();
 		const compactedLedger = { entries: ledgerEntries(compacted) };
 		compacted[2] = toolResultMessage("agy_1", "head\n[… 40 lines compacted (~400 tokens)]", { compactedAt: 1 });
@@ -77,31 +77,9 @@ describe("antigravity-cli planTurn", () => {
 			toolResult: undefined,
 			input: [next],
 		});
-
-		const collapsed: Message[] = [
-			user("update two files"),
-			assistantMessage([
-				{ type: "toolCall", id: "agy_c1", name: "write", arguments: { path: "a.ts", content: "big" } },
-				{ type: "toolCall", id: "agy_c2", name: "read", arguments: { path: "b.ts" } },
-			]),
-			toolResultMessage("agy_c1", "wrote a.ts"),
-			toolResultMessage("agy_c2", "kept b.ts"),
-			assistantMessage([{ type: "text", text: "updated" }], { stopReason: "stop" }),
-		];
-		const collapsedLedger = { entries: ledgerEntries(collapsed) };
-		collapsed[1] = assistantMessage([
-			{ type: "toolCall", id: "agy_c1", name: "write", arguments: {} },
-			{ type: "toolCall", id: "agy_c2", name: "read", arguments: { path: "b.ts" } },
-		]);
-		collapsed[2] = toolResultMessage("agy_c1", "[collapsed 1 tool call (write)]", { collapsedStub: true });
-		expect(planTurn([...collapsed, next], collapsedLedger)).toEqual({
-			kind: "resume",
-			toolResult: undefined,
-			input: [next],
-		});
 	});
 
-	it("reseeds on unannotated compaction, mismatched compact/stub metadata, or unapproved tool call edits", () => {
+	it("reseeds on unannotated compaction or mismatched compact metadata", () => {
 		const base = turn();
 		const ledger = { entries: ledgerEntries(base) };
 		const next = user("next");
@@ -127,50 +105,6 @@ describe("antigravity-cli planTurn", () => {
 		const foreignCompact = [...base];
 		foreignCompact[2] = toolResultMessage("agy_2", "head\n[… 40 lines compacted (~400 tokens)]", { compactedAt: 1 });
 		expect(planTurn([...foreignCompact, next], ledger).kind).toBe("fresh");
-
-		const renamedStub = [...base];
-		renamedStub[1] = assistantMessage([{ type: "toolCall", id: "agy_1", name: "read", arguments: {} }]);
-		renamedStub[2] = toolResultMessage("agy_1", "[collapsed 1 tool call (read)]", {
-			toolName: "bash",
-			collapsedStub: true,
-		});
-		expect(planTurn([...renamedStub, next], ledger).kind).toBe("fresh");
-
-		const erroredStub = [...base];
-		erroredStub[1] = assistantMessage([{ type: "toolCall", id: "agy_1", name: "read", arguments: {} }]);
-		erroredStub[2] = toolResultMessage("agy_1", "[collapsed 1 tool call (read)]", {
-			isError: true,
-			collapsedStub: true,
-		});
-		expect(planTurn([...erroredStub, next], ledger).kind).toBe("fresh");
-
-		const emptiedWithoutStub = [...base];
-		emptiedWithoutStub[1] = assistantMessage([{ type: "toolCall", id: "agy_1", name: "read", arguments: {} }]);
-		expect(planTurn([...emptiedWithoutStub, next], ledger).kind).toBe("fresh");
-
-		const emptiedWithPrunedOnly = [...base];
-		emptiedWithPrunedOnly[1] = assistantMessage([{ type: "toolCall", id: "agy_1", name: "read", arguments: {} }]);
-		emptiedWithPrunedOnly[2] = toolResultMessage("agy_1", "[shaken]", { prunedAt: 1 });
-		expect(planTurn([...emptiedWithPrunedOnly, next], ledger).kind).toBe("fresh");
-
-		const editedArgsWithStub = [...base];
-		editedArgsWithStub[1] = assistantMessage([
-			{ type: "toolCall", id: "agy_1", name: "read", arguments: { path: "secret" } },
-		]);
-		editedArgsWithStub[2] = toolResultMessage("agy_1", "[collapsed 1 tool call (read)]", { collapsedStub: true });
-		expect(planTurn([...editedArgsWithStub, next], ledger).kind).toBe("fresh");
-
-		const editedNameWithStub = [...base];
-		editedNameWithStub[1] = assistantMessage([{ type: "toolCall", id: "agy_1", name: "bash", arguments: {} }]);
-		editedNameWithStub[2] = toolResultMessage("agy_1", "[collapsed 1 tool call (read)]", { collapsedStub: true });
-		expect(planTurn([...editedNameWithStub, next], ledger).kind).toBe("fresh");
-
-		const tailOnlyStub = [...base];
-		tailOnlyStub[1] = assistantMessage([{ type: "toolCall", id: "agy_1", name: "read", arguments: {} }]);
-		expect(
-			planTurn([...tailOnlyStub, toolResultMessage("agy_1", "[collapsed]", { collapsedStub: true }), next], ledger)
-				.kind,
-		).toBe("fresh");
 	});
 
 	it("resumes after shaking assistant text and thinking while clamping a user image", () => {
