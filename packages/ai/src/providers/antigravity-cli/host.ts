@@ -51,6 +51,7 @@ import {
 	lateToolResultPrompt,
 	latestConversationId,
 	ledgerEntries,
+	ledgerForkInput,
 	planTurn,
 	replayPrompt,
 	toolResultDelivery,
@@ -322,6 +323,14 @@ export class AgyHost implements ProviderSessionState {
 			const credentialChanged = agy?.credentialVersion !== options.credentialVersion;
 			const reattached = !this.#ledger && this.#reattach(context.messages);
 			let plan = planTurn(context.messages, this.#ledger);
+			if (reattached) {
+				// A side request that arrived mid-tool-loop may not be resumable, but its
+				// saved ledger still matches the prefix; fork the whole conversation and
+				// send only its trailing input instead of replaying the transcript.
+				const forkInput = ledgerForkInput(context.messages, this.#ledger);
+				const forkId = forkInput ? latestConversationId(context.messages) : undefined;
+				if (forkInput && forkId) plan = { kind: "fork", conversationId: forkId, input: forkInput };
+			}
 			if (reattached && plan.kind === "resume") {
 				// A failed prompt may have left its input in the store; a checkpoint at the ledger's end rewinds it exactly.
 				const exact = planTurn(context.messages, undefined);
@@ -368,6 +377,15 @@ export class AgyHost implements ProviderSessionState {
 					logger.debug("Antigravity CLI checkpoint unavailable; replaying the supplied transcript");
 					plan = { kind: "fresh", replay: [...context.messages] };
 				}
+			} else if (plan.kind === "fork") {
+				try {
+					const from = locateConversation(this.#geminiDir, plan.conversationId);
+					if (!from) throw new Error("Antigravity CLI checkpoint store is missing");
+					loadId = this.#own(forkConversation(from, plan.conversationId, this.#geminiDir));
+				} catch {
+					logger.debug("Antigravity CLI conversation unavailable; replaying the supplied transcript");
+					plan = { kind: "fresh", replay: [...context.messages] };
+				}
 			}
 			if (loadId) {
 				try {
@@ -380,7 +398,12 @@ export class AgyHost implements ProviderSessionState {
 					plan = { kind: "fresh", replay: [...context.messages] };
 				}
 			}
-			const replay = plan.kind === "resume" ? undefined : replayPrompt(plan.replay);
+			const replay =
+				plan.kind === "resume"
+					? undefined
+					: plan.kind === "fork"
+						? plan.input.flatMap(inputBlocks)
+						: replayPrompt(plan.replay);
 			if (plan.kind === "fresh") {
 				await this.#setup(this.#unloadConversation());
 				const created = await this.#setup(

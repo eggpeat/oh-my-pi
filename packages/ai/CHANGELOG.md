@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `/btw` failing during a long Antigravity CLI tool loop when the conversation was too large to replay; side requests now fork the saved conversation instead ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+
 ## [19.8.5] - 2026-12-20
 
 ### Changed

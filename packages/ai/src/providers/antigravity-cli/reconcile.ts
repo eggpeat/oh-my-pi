@@ -54,7 +54,34 @@ export type TurnPlan =
 			checkpoint: AntigravityCliCheckpoint;
 			replay: Message[];
 	  }
+	| { kind: "fork"; conversationId: string; input: InputMessage[] }
 	| { kind: "fresh"; replay: Message[] };
+
+/**
+ * Trailing input for a side request that arrived while the live conversation was parked on a
+ * tool call, or after the tool result was delivered but before the next assistant message
+ * finished. The saved ledger still matches the transcript prefix, but the tail is not a
+ * resume: the result is missing, or a partial assistant message sits between the ledger and
+ * the new input. Forking the whole saved conversation and sending only this trailing input
+ * keeps the main turn and its pending tool state intact. Returns undefined when the tail is
+ * a plain resume or the prefix does not match.
+ */
+export function ledgerForkInput(messages: readonly Message[], ledger: Ledger | undefined): InputMessage[] | undefined {
+	if (!ledger || ledger.pendingToolCallId === undefined) return undefined;
+	if (messages.length <= ledger.entries.length) return undefined;
+	if (!ledger.entries.every((entry, index) => holds(entry, messages[index]!))) return undefined;
+	let start = messages.length;
+	while (start > ledger.entries.length && isInputMessage(messages[start - 1]!)) start--;
+	if (start === messages.length) return undefined;
+	const first = messages[ledger.entries.length]!;
+	if (
+		start === ledger.entries.length + 1 &&
+		first.role === "toolResult" &&
+		first.toolCallId === ledger.pendingToolCallId
+	)
+		return undefined;
+	return messages.slice(start) as InputMessage[];
+}
 
 /** Reuse only a visible prefix the live conversation holds; otherwise fork a recorded turn end or reseed. */
 export function planTurn(messages: readonly Message[], ledger: Ledger | undefined): TurnPlan {
