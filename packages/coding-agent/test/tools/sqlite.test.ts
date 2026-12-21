@@ -188,6 +188,15 @@ describe("SQLite tool support", () => {
 		});
 	});
 
+	it("rejects query parameters without a table selector or combined with a row lookup", () => {
+		expect(() => parseSqliteSelector("", "limit=5")).toThrow(
+			"SQLite query parameters require a table selector or q=SELECT...",
+		);
+		expect(() => parseSqliteSelector("users:42", "limit=5")).toThrow(
+			"SQLite row lookups cannot be combined with query parameters",
+		);
+	});
+
 	it("preserves literal + in ?q= and ?where= selectors while decoding percent escapes", async () => {
 		expect(parseSqliteSelector("", "q=SELECT id+10 FROM users")).toEqual({
 			kind: "raw",
