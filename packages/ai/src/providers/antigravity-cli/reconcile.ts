@@ -54,7 +54,6 @@ export type TurnPlan =
 			checkpoint: AntigravityCliCheckpoint;
 			replay: Message[];
 	  }
-	| { kind: "fork"; conversationId: string; input: InputMessage[] }
 	| { kind: "fresh"; replay: Message[] };
 
 /**

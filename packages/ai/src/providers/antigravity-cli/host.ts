@@ -47,6 +47,7 @@ import {
 import { type McpCallHandler, McpBridge, type McpToolDefinition, type McpToolOutput } from "./mcp-bridge";
 import {
 	inputBlocks,
+	type InputMessage,
 	type Ledger,
 	lateToolResultPrompt,
 	latestConversationId,
@@ -323,13 +324,18 @@ export class AgyHost implements ProviderSessionState {
 			const credentialChanged = agy?.credentialVersion !== options.credentialVersion;
 			const reattached = !this.#ledger && this.#reattach(context.messages);
 			let plan = planTurn(context.messages, this.#ledger);
+			// A side request that arrived mid-tool-loop may not be resumable, but its
+			// saved ledger still matches the prefix; fork the whole conversation and
+			// send only its trailing input instead of replaying the transcript.
+			let forkInput: InputMessage[] | undefined;
+			let forkId: string | undefined;
 			if (reattached) {
-				// A side request that arrived mid-tool-loop may not be resumable, but its
-				// saved ledger still matches the prefix; fork the whole conversation and
-				// send only its trailing input instead of replaying the transcript.
-				const forkInput = ledgerForkInput(context.messages, this.#ledger);
-				const forkId = forkInput ? latestConversationId(context.messages) : undefined;
-				if (forkInput && forkId) plan = { kind: "fork", conversationId: forkId, input: forkInput };
+				const candidate = ledgerForkInput(context.messages, this.#ledger);
+				const id = candidate ? latestConversationId(context.messages) : undefined;
+				if (candidate && id) {
+					forkInput = candidate;
+					forkId = id;
+				}
 			}
 			if (reattached && plan.kind === "resume") {
 				// A failed prompt may have left its input in the store; a checkpoint at the ledger's end rewinds it exactly.
@@ -363,7 +369,18 @@ export class AgyHost implements ProviderSessionState {
 				await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
 			}
 			let loadId: string | undefined;
-			if (plan.kind === "resume") {
+			let forked = false;
+			if (forkInput && forkId) {
+				try {
+					const from = locateConversation(this.#geminiDir, forkId);
+					if (!from) throw new Error("Antigravity CLI checkpoint store is missing");
+					loadId = this.#own(forkConversation(from, forkId, this.#geminiDir));
+					forked = true;
+				} catch {
+					logger.debug("Antigravity CLI conversation unavailable; replaying the supplied transcript");
+					plan = { kind: "fresh", replay: [...context.messages] };
+				}
+			} else if (plan.kind === "resume") {
 				const conversation = this.#conversation;
 				if (!conversation) throw new Error("Antigravity CLI conversation was lost");
 				if (!conversation.loaded || conversation.systemKey !== systemKey) loadId = conversation.id;
@@ -377,15 +394,6 @@ export class AgyHost implements ProviderSessionState {
 					logger.debug("Antigravity CLI checkpoint unavailable; replaying the supplied transcript");
 					plan = { kind: "fresh", replay: [...context.messages] };
 				}
-			} else if (plan.kind === "fork") {
-				try {
-					const from = locateConversation(this.#geminiDir, plan.conversationId);
-					if (!from) throw new Error("Antigravity CLI checkpoint store is missing");
-					loadId = this.#own(forkConversation(from, plan.conversationId, this.#geminiDir));
-				} catch {
-					logger.debug("Antigravity CLI conversation unavailable; replaying the supplied transcript");
-					plan = { kind: "fresh", replay: [...context.messages] };
-				}
 			}
 			if (loadId) {
 				try {
@@ -396,13 +404,14 @@ export class AgyHost implements ProviderSessionState {
 					this.#stopProcess();
 					await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
 					plan = { kind: "fresh", replay: [...context.messages] };
+					forked = false;
 				}
 			}
 			const replay =
 				plan.kind === "resume"
 					? undefined
-					: plan.kind === "fork"
-						? plan.input.flatMap(inputBlocks)
+					: forked && forkInput
+						? forkInput.flatMap(inputBlocks)
 						: replayPrompt(plan.replay);
 			if (plan.kind === "fresh") {
 				await this.#setup(this.#unloadConversation());
