@@ -315,6 +315,11 @@ export class PythonKernel extends BaseKernel {
 		else this.#windowsActive = false;
 	}
 
+	/**
+	 * Serialize cell execution on the host on Windows, where `_serve_windows` reads stdin only between cells and
+	 * `interrupt()` signals a process-wide event: holding queued cells here lets an aborted or timed-out waiter
+	 * settle immediately without signalling the active cell or arming `BaseKernel`'s escalation kill.
+	 */
 	async #executeWindowsSerialized(code: string, options?: KernelExecuteOptions): Promise<KernelExecuteResult> {
 		if (!this.isAlive()) {
 			return await super.execute(code, options);
@@ -378,7 +383,7 @@ export class PythonKernel extends BaseKernel {
 				return {
 					status: "error",
 					cancelled: true,
-					timedOut: false,
+					timedOut: Boolean(options?.signal?.aborted && isTimeoutReason(options.signal.reason)),
 					stdinRequested: false,
 					kernelKilled: true,
 				};
