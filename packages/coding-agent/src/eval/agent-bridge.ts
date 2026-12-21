@@ -65,6 +65,36 @@ export interface EvalAgentHandleResult {
 	agent: string;
 }
 
+export type EvalAgentHandleStatus = "running" | "completed" | "failed" | "cancelled";
+
+/** Process-local state retained for one eval `agent()` handle across job-row eviction. */
+export interface EvalAgentHandleEntry {
+	ownerId: string;
+	promise: Promise<void>;
+	settled: boolean;
+	status: EvalAgentHandleStatus;
+	result?: Pick<EvalAgentResult, "text" | "data">;
+	error?: string;
+	evictionTimer?: NodeJS.Timeout;
+}
+
+const AGENT_HANDLE_RETENTION_MS = 30 * 60 * 1000;
+const agentHandles = new Map<string, EvalAgentHandleEntry>();
+
+/** Resolve a retained eval `agent()` handle by id. */
+export function getEvalAgentHandle(id: string): EvalAgentHandleEntry | undefined {
+	return agentHandles.get(id);
+}
+
+/** Forget every retained eval `agent()` handle owned by an agent session. */
+export function releaseEvalAgentHandles(ownerId: string): void {
+	for (const [id, entry] of agentHandles) {
+		if (entry.ownerId !== ownerId) continue;
+		clearTimeout(entry.evictionTimer);
+		agentHandles.delete(id);
+	}
+}
+
 export interface EvalAgentResult {
 	text: string;
 	/** Parsed structured data returned by the child executor. */
@@ -212,10 +242,20 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 		}
 		const id = await reserveStructuredSubagentId(options.session, { label: parsed.label });
 		const ownerId = options.session.getAgentId?.() ?? MAIN_AGENT_ID;
+		const entry: EvalAgentHandleEntry = {
+			ownerId,
+			promise: Promise.resolve(),
+			settled: false,
+			status: "running",
+		};
+		let capturedResult: Pick<EvalAgentResult, "text" | "data"> | undefined;
+		let capturedError: string | undefined;
+		let jobSignal: AbortSignal | undefined;
 		manager.register(
 			"task",
 			id,
 			async ({ signal, reportProgress, markRunning }) => {
+				jobSignal = signal;
 				markRunning();
 				let latestProgress: AgentProgress | undefined;
 				try {
@@ -239,18 +279,59 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 						},
 					});
 					const result = await buildEvalAgentResult(execution);
+					capturedResult = Object.hasOwn(result, "data")
+						? { text: result.text, data: result.data }
+						: { text: result.text };
 					await reportProgress(result.text, {
 						progress: latestProgress ? [latestProgress] : [],
 						evalResult: result,
 					});
 					return result.text;
 				} catch (error) {
-					if (error instanceof StructuredSubagentError) throw new ToolError(error.message);
-					throw error;
+					capturedResult = undefined;
+					const normalized = error instanceof StructuredSubagentError ? new ToolError(error.message) : error;
+					capturedError = normalized instanceof Error ? normalized.message : String(normalized);
+					throw normalized;
 				}
 			},
 			{ id, agentId: id, ownerId },
 		);
+		const registeredJob = manager.getJob(id);
+		const finalizeEntry = (): void => {
+			const settledJob = manager.getJob(id);
+			if (settledJob && settledJob.status !== "running") {
+				entry.status = settledJob.status;
+				if (settledJob.status === "completed") {
+					entry.result = capturedResult ?? { text: settledJob.resultText ?? "" };
+				} else if (settledJob.status === "cancelled") {
+					entry.error = settledJob.errorText || settledJob.resultText || capturedError || "Agent cancelled";
+				} else {
+					entry.error = settledJob.errorText || capturedError || "Agent failed";
+				}
+			} else if (capturedResult && !jobSignal?.aborted) {
+				entry.status = "completed";
+				entry.result = capturedResult;
+			} else if (jobSignal?.aborted) {
+				entry.status = "cancelled";
+				entry.error = capturedError || "Agent cancelled";
+			} else {
+				entry.status = "failed";
+				entry.error = capturedError || "Agent failed";
+			}
+			entry.settled = true;
+			if (agentHandles.get(id) !== entry) return;
+			const timer = setTimeout(() => {
+				if (agentHandles.get(id) === entry) agentHandles.delete(id);
+			}, AGENT_HANDLE_RETENTION_MS);
+			timer.unref?.();
+			entry.evictionTimer = timer;
+		};
+		const previous = agentHandles.get(id);
+		if (previous) clearTimeout(previous.evictionTimer);
+		agentHandles.set(id, entry);
+		entry.promise = registeredJob
+			? registeredJob.promise.then(finalizeEntry, finalizeEntry)
+			: Promise.resolve().then(finalizeEntry);
 		return { id, agent: policy.agentName };
 	} catch (error) {
 		if (error instanceof StructuredSubagentError) throw new ToolError(error.message);
