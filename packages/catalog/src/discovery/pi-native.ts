@@ -13,11 +13,13 @@
  * are selectable without being bundled in the client.
  */
 import { toModelSpec } from "../provider-models/bundled-references";
-import type { Api, FetchImpl, Model, ModelSpec } from "../types";
+import type { Api, FetchImpl, Model, ModelSpec, PriorityLane } from "../types";
 import { discoveryFetch, isRecord } from "../utils";
 
-/** One routable model on the `/v1/pi/models` wire. */
-export type PiNativeModelSpec = Pick<
+/** Client-visible part of a priority lane: its id and price, without the gateway's wire-id routes. */
+export type PiNativePriorityLane = Pick<PriorityLane, "id" | "cost">;
+
+type PiNativeSpecFields = Pick<
 	ModelSpec<Api>,
 	| "id"
 	| "name"
@@ -43,14 +45,17 @@ export type PiNativeModelSpec = Pick<
 	| "isRecommended"
 >;
 
+/** One routable model on the `/v1/pi/models` wire. */
+export type PiNativeModelSpec = PiNativeSpecFields & { priorityLane?: PiNativePriorityLane };
+
 /** `GET /v1/pi/models` response body. */
 export interface PiNativeModelsResponse {
 	models: PiNativeModelSpec[];
 }
 
 /** The {@link PiNativeModelSpec} fields of `spec`; both ends drop everything else. */
-function pickPiNativeSpec(spec: PiNativeModelSpec): PiNativeModelSpec {
-	return {
+function pickPiNativeSpec(spec: PiNativeSpecFields & { priorityLane?: PriorityLane }): PiNativeModelSpec {
+	const picked: PiNativeModelSpec = {
 		id: spec.id,
 		name: spec.name,
 		kind: spec.kind,
@@ -74,6 +79,15 @@ function pickPiNativeSpec(spec: PiNativeModelSpec): PiNativeModelSpec {
 		isBeta: spec.isBeta,
 		isRecommended: spec.isRecommended,
 	};
+	if (
+		typeof spec.priorityLane === "object" &&
+		spec.priorityLane !== null &&
+		typeof spec.priorityLane.id === "string" &&
+		spec.priorityLane.cost !== undefined
+	) {
+		picked.priorityLane = { id: spec.priorityLane.id, cost: spec.priorityLane.cost };
+	}
+	return picked;
 }
 
 /**
@@ -131,7 +145,13 @@ export async function fetchPiNativeModels(options: PiNativeModelDiscoveryOptions
 		) {
 			continue;
 		}
-		models.push({ ...pickPiNativeSpec(row), baseUrl });
+		const picked = pickPiNativeSpec(row);
+		const hasPriorityLane = picked.priorityLane !== undefined;
+		if (hasPriorityLane && !picked.serviceTiers?.includes("priority")) {
+			picked.serviceTiers = [...(picked.serviceTiers ?? []), "priority"];
+		}
+		const { priorityLane: _priorityLane, ...model } = picked;
+		models.push({ ...model, baseUrl });
 	}
 	return models;
 }
