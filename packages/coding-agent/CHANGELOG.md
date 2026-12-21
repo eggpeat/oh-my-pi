@@ -19,7 +19,7 @@
 
 ### Fixed
 
-- Model fallback, primary-model restoration after cooldown, and overflow compaction recovery now account for Antigravity CLI's 150 KB conversation replay limit instead of switching to or retrying an Antigravity CLI model whose replay would fail ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- Model fallback and primary-model restoration after cooldown (including for advisors) now account for Antigravity CLI's 150 KB conversation replay limit instead of switching to an Antigravity CLI model whose replay would fail ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 - A snapcompact archive redrawn for another model now sends every frame that model's request budget allows, instead of dropping frames past 3 MB ([#23689](https://github.com/can1357/oh-my-pi/pull/23689) by [@materemias](https://github.com/materemias))
 - Fixed new sessions failing to start on Bun 1.5.0 with a missing `streamSimple` export from the legacy Pi compatibility module.
 - In Tern, a chat woken from hibernation keeps showing its conversation until it is back, instead of switching to an empty chat with only the welcome card while omp loads.

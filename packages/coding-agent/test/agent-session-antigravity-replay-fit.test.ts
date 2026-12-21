@@ -1,13 +1,12 @@
 /**
  * End-to-end session coverage for Antigravity CLI's 150,000-byte conversation
  * replay limit across retry fallback selection, cooldown-expiry primary
- * restoration, overflow compaction recovery, and advisor fallback/restore.
+ * restoration, pending messages, and advisor fallback/restore.
  */
 import { beforeEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { ToolCall } from "@oh-my-pi/pi-ai";
-import * as AIError from "@oh-my-pi/pi-ai/error";
 import { planTurn, replayPrompt, transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { fixedAdvisorTools } from "./helpers/agent-session-setup";
 import {
@@ -245,182 +244,6 @@ describe("AgentSession Antigravity CLI replay fit", () => {
 
 		expect(requested).toEqual([SONNET, GPT4O]);
 		expect(sel(session.model!)).toBe(GPT4O);
-	});
-
-	it.each([
-		{
-			label: "a multi-turn summarized compaction whose kept tail still exceeds REPLAY_TEXT_LIMIT",
-			keepRecentTokens: 20_000,
-		},
-		{ label: "a sub-keepRecentTokens branch where nothing sits ahead of the cut point", keepRecentTokens: 60_000 },
-	])("rescues $label via dead-end elide before retrying", async ({ keepRecentTokens }) => {
-		const advance = frozenClock();
-		const tool = growAndWaitTool(advance);
-		let agyMainCalls = 0;
-		const { session } = h.fallback({
-			model: AGY_CARBON,
-			chains: [],
-			settings: {
-				"compaction.enabled": true,
-				"compaction.methodOrder": ["soft"],
-				"compaction.keepRecentTokens": keepRecentTokens,
-				"retry.modelFallback": false,
-			},
-			agent: { state: { tools: [tool] } },
-			session: {
-				toolRegistry: registryOf([tool]),
-				sideStreamFn: model => textStream(model, "Short summary of turn 1."),
-			},
-			respond: (model, { context }) => {
-				agyMainCalls++;
-				if (agyMainCalls === 1) return { content: ["turn one history ".repeat(500)] };
-				if (agyMainCalls === 2) return { content: [stepCall("big-read", 0, REPLAY_TEXT_LIMIT + 20_000)] };
-				// Calls >= 3 must actually fit REPLAY_TEXT_LIMIT, or throw the real replay overflow.
-				try {
-					replayPrompt(context.messages);
-				} catch {
-					return errorStream(model, {
-						errorMessage: `Antigravity CLI conversation replay is 175000 bytes, above the ${REPLAY_TEXT_LIMIT}-byte limit. Compact the conversation or start a new session; the prompt was not sent.`,
-						errorId: AIError.create(AIError.Flag.ContextOverflow),
-					});
-				}
-				return { content: ["Recovered after post-compaction elide!"] };
-			},
-		});
-
-		await turn(session, "Seed turn 1 so prepareCompaction has older history to summarize");
-		await turn(session, "Run turn 2 with a 170 KB tool output that stays in the kept tail");
-
-		expect(lastAssistant(session).stopReason).toBe("stop");
-		expect(lastAssistant(session).content).toEqual([
-			{ type: "text", text: "Recovered after post-compaction elide!" },
-		]);
-	});
-
-	it("blocks automatic retry when a post-compaction antigravity-acp tail still exceeds REPLAY_TEXT_LIMIT and cannot be elided", async () => {
-		let agyMainCalls = 0;
-		const { session, events } = h.fallback({
-			model: AGY_CARBON,
-			chains: [],
-			settings: {
-				"compaction.enabled": true,
-				"compaction.methodOrder": ["soft"],
-				"compaction.keepRecentTokens": 20_000,
-				"retry.modelFallback": false,
-			},
-			session: {
-				sideStreamFn: model => textStream(model, "Short summary of turn 1."),
-			},
-			respond: (model, { context }) => {
-				agyMainCalls++;
-				if (agyMainCalls === 1) return { content: ["turn one history ".repeat(500)] };
-				try {
-					replayPrompt(context.messages);
-				} catch {
-					return errorStream(model, {
-						errorMessage: `Antigravity CLI conversation replay is 165000 bytes, above the ${REPLAY_TEXT_LIMIT}-byte limit. Compact the conversation or start a new session; the prompt was not sent.`,
-						errorId: AIError.create(AIError.Flag.ContextOverflow),
-					});
-				}
-				return { content: ["unexpected success"] };
-			},
-		});
-
-		await turn(session, "Seed turn 1");
-		await turn(session, OVERSIZED_TEXT);
-
-		// Summarizing turn 1 commits the compaction entry, but keeps the latest user prompt (160 KB >
-		// REPLAY_TEXT_LIMIT), which cannot be elided; #compactionCreatedRetryFit detects the remaining
-		// overflow, stamps the warning, and blocks a doomed retry.
-		expect(session.sessionManager.getLatestCompaction()?.warning).toBeDefined();
-		expect(agyMainCalls).toBe(2);
-		expect(events("notice").some(n => n.source === "compaction" && n.level === "warning")).toBe(true);
-	});
-
-	it("blocks automatic retry when shake-only compaction reclaims content without fitting REPLAY_TEXT_LIMIT", async () => {
-		const advance = frozenClock();
-		const tool = growAndWaitTool(advance);
-		let agyMainCalls = 0;
-		const { session, events } = h.fallback({
-			model: AGY_CARBON,
-			chains: [],
-			settings: {
-				"compaction.enabled": true,
-				"compaction.methodOrder": ["shake"],
-				"retry.modelFallback": false,
-			},
-			agent: { state: { tools: [tool] } },
-			session: { toolRegistry: registryOf([tool]) },
-			respond: (model, { context }) => {
-				agyMainCalls++;
-				if (agyMainCalls === 1) return { content: [stepCall("shakeable-only", 0, 20_000)] };
-				if (agyMainCalls === 2) return { content: ["ok"] };
-				if (agyMainCalls === 3) return { content: ["p".repeat(REPLAY_TEXT_LIMIT + 10_000)] };
-				try {
-					replayPrompt(context.messages);
-				} catch {
-					return errorStream(model, {
-						errorMessage: `Antigravity CLI conversation replay is 185000 bytes, above the ${REPLAY_TEXT_LIMIT}-byte limit. Compact the conversation or start a new session; the prompt was not sent.`,
-						errorId: AIError.create(AIError.Flag.ContextOverflow),
-					});
-				}
-				return { content: ["unexpected success"] };
-			},
-		});
-
-		await turn(session, "Turn 1 tool output");
-		await turn(session, "Turn 2 oversized prose");
-		await turn(session, "Turn 3 overflows REPLAY_TEXT_LIMIT with shake-only compaction");
-
-		expect(agyMainCalls).toBe(4);
-		expect(events("notice").some(n => n.source === "compaction" && n.level === "warning")).toBe(true);
-	});
-
-	it("advances Auto-shake to summarization when shake reclaims content without fitting REPLAY_TEXT_LIMIT", async () => {
-		const advance = frozenClock();
-		const tool = growAndWaitTool(advance);
-		let agyMainCalls = 0;
-		const { session } = h.fallback({
-			model: AGY_CARBON,
-			chains: [],
-			settings: {
-				"compaction.enabled": true,
-				"compaction.methodOrder": ["shake", "soft"],
-				"compaction.keepRecentTokens": 20_000,
-				"retry.modelFallback": false,
-			},
-			agent: { state: { tools: [tool] } },
-			session: {
-				toolRegistry: registryOf([tool]),
-				sideStreamFn: model => textStream(model, "Concise summary of older prose and tool calls."),
-			},
-			respond: (model, { context }) => {
-				agyMainCalls++;
-				if (agyMainCalls === 1) return { content: [stepCall("shakeable", 0, 20_000)] };
-				if (agyMainCalls === 2) return { content: ["ok after tool"] };
-				if (agyMainCalls === 3) return { content: ["p".repeat(REPLAY_TEXT_LIMIT + 10_000)] };
-				try {
-					replayPrompt(context.messages);
-				} catch {
-					return errorStream(model, {
-						errorMessage: `Antigravity CLI conversation replay is 185000 bytes, above the ${REPLAY_TEXT_LIMIT}-byte limit. Compact the conversation or start a new session; the prompt was not sent.`,
-						errorId: AIError.create(AIError.Flag.ContextOverflow),
-					});
-				}
-				return { content: ["Recovered after shake fell back to soft summary!"] };
-			},
-		});
-
-		await turn(session, "Turn 1 has a 20 KB tool output shake can elide");
-		await turn(session, "Turn 2 adds 160 KB of un-elidable prose");
-		await turn(session, "Turn 3 overflows REPLAY_TEXT_LIMIT; shake alone leaves >150 KB so soft summarizes");
-
-		expect(lastAssistant(session).stopReason).toBe("stop");
-		expect(lastAssistant(session).content).toEqual([
-			{ type: "text", text: "Recovered after shake fell back to soft summary!" },
-		]);
-		// Only one overflow attempt before shake+soft recovered in one pass (no doomed intermediate shake-retry).
-		expect(agyMainCalls).toBe(5);
 	});
 
 	it("keeps an advisor on its fallback past cooldown and skips antigravity-acp advisor fallbacks when replay exceeds REPLAY_TEXT_LIMIT", async () => {

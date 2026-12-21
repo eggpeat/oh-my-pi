@@ -6923,7 +6923,6 @@ export class SessionMaintenance {
 				options.followupQuery,
 				options.idleTrigger,
 				options.fallbackFromMethod,
-				laterMethodUsable(methodIndex),
 			);
 			if (outcome !== "fallback") return outcome;
 			return await tryNextMethod();
@@ -7086,7 +7085,6 @@ export class SessionMaintenance {
 				// warning the user should see.
 				let frameRescueResult: snapcompact.CompactionResult | undefined;
 				let frameRescueCreatedHeadroom = false;
-				let replayRescueCreatedRetryFit = false;
 				if (reason !== "idle") {
 					const pendingTokens = this.#archiveTextPendingTokens(options.pendingContextTokens);
 					frameRescueResult = await this.#rescueSnapcompactFrameOverflow(
@@ -7116,28 +7114,13 @@ export class SessionMaintenance {
 									this.#model,
 									this.#tokenizer,
 								);
-								if (preparation !== undefined) return true;
-								if (willRetry && this.#model?.api === "antigravity-acp" && this.#compactionCreatedHeadroom()) {
-									const last = this.#host.messages().at(-1);
-									const trailingFailed =
-										last?.role === "assistant" &&
-										(last.stopReason === "error" || (reason === "incomplete" && last.stopReason === "length"))
-											? last
-											: undefined;
-									replayRescueCreatedRetryFit = this.contextFitsModel(this.#model, trailingFailed);
-									return replayRescueCreatedRetryFit;
-								}
-								return false;
+								return preparation !== undefined;
 							},
 						});
 					}
 				}
 				if (!preparation) {
-					if (replayRescueCreatedRetryFit) {
-						if (this.#dropUnactionableTrailingTurn(reason)) this.#host.rebaseAfterCompaction();
-					}
-					const noProgressDeadEnd =
-						reason !== "idle" && !frameRescueCreatedHeadroom && !replayRescueCreatedRetryFit;
+					const noProgressDeadEnd = reason !== "idle" && !frameRescueCreatedHeadroom;
 					const implicatedFrames =
 						frameRescueResult && !frameRescueCreatedHeadroom
 							? (snapcompact.getPreservedArchive(frameRescueResult.preserveData)?.frames.length ?? 0)
@@ -7178,20 +7161,13 @@ export class SessionMaintenance {
 								preserveData: stripSnapcompactState(frameRescueResult.preserveData),
 							},
 							aborted: false,
-							willRetry: replayRescueCreatedRetryFit,
-							skipped: frameRescueResult === undefined && !replayRescueCreatedRetryFit,
+							willRetry: false,
+							skipped: frameRescueResult === undefined,
 						},
 						options.detachPostCommit === true,
 					);
 					let continuationScheduled = false;
-					if (replayRescueCreatedRetryFit) {
-						this.#host.scheduleAgentContinue({
-							source: "auto-compaction-retry",
-							delayMs: 100,
-							generation,
-						});
-						continuationScheduled = true;
-					} else if (frameRescueCreatedHeadroom) {
+					if (frameRescueCreatedHeadroom) {
 						continuationScheduled = this.#host.scheduleCompactionContinuation({
 							generation,
 							autoContinue: shouldAutoContinue,
@@ -8288,7 +8264,6 @@ export class SessionMaintenance {
 		followupQuery?: string,
 		idleTrigger?: IdleCompactionTrigger,
 		fallbackFromMethod?: CompactionMethod,
-		hasFallbackMethod = false,
 	): Promise<CompactionCheckResult | "fallback"> {
 		this.#autoCompactionAbortController?.abort();
 		const controller = new AbortController();
@@ -8373,39 +8348,10 @@ export class SessionMaintenance {
 			}
 			const spotlightFailed = action === "spotlight" && result.usedSpotlight === false;
 			const spotlightUnavailable = spotlightFailed && !this.#isSpotlightAvailable();
-			const trailingMessage = willRetry ? this.#host.messages().at(-1) : undefined;
-			const trailingFailed =
-				trailingMessage?.role === "assistant" &&
-				(trailingMessage.stopReason === "error" ||
-					(reason === "incomplete" && trailingMessage.stopReason === "length"))
-					? trailingMessage
-					: undefined;
-			const retryStillUnfit =
-				this.#model?.api === "antigravity-acp" && willRetry && !this.contextFitsModel(this.#model, trailingFailed);
-			if (retryStillUnfit && reclaimed && !hasFallbackMethod) {
-				if (this.#dropUnactionableTrailingTurn(reason)) this.#host.rebaseAfterCompaction();
-				await emitAuto(
-					{
-						type: "auto_compaction_end",
-						action,
-						result: undefined,
-						aborted: false,
-						willRetry: false,
-						skipped: false,
-					},
-					detachPostCommit,
-				);
-				this.#host.emitNotice(
-					"warning",
-					this.#compactionDeadEndWarning("shrink it (e.g. clear large tool output)"),
-					"compaction",
-				);
-				return { ...COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION, historyRewritten: true };
-			}
 			const shouldFallBack =
 				spotlightFailed ||
 				(reason === "idle" && !reclaimed) ||
-				(reason !== "idle" && ((reason === "overflow" && !reclaimed) || stillOverThreshold || retryStillUnfit));
+				(reason !== "idle" && ((reason === "overflow" && !reclaimed) || stillOverThreshold));
 			if (shouldFallBack) {
 				const label = action === "spotlight" ? "Auto-spotlight" : "Auto-shake";
 				// Auth/privilege skips (missing Stencil login, 403 waitlisted/forbidden, offline policy)
