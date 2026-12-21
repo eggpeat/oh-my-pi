@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed summaries on the Antigravity CLI keeping a finished process and its conversation files, without dropping the saved conversation of an ordinary chat that has no session id ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+
 ## [19.8.5] - 2026-12-20
 
 ### Changed
