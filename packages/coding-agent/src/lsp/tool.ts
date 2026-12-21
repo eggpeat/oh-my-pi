@@ -1800,7 +1800,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 									timeoutSec * 1000,
 								),
 								signal,
-								expectedDocumentVersion: openVersion,
+								expectedDocumentVersion: client.openFiles.get(uri)?.version,
 							});
 							// No fresh report: the cached one belongs to an older document version.
 							diagnostics = reported ?? [];
@@ -1809,14 +1809,6 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 							diagnostics = hasStaleVersion ? [] : (client.diagnostics.get(uri)?.diagnostics ?? []);
 						}
 					}
-					const lineRange = {
-						start: { line: position.line, character: 0 },
-						end: { line: position.line + 1, character: 0 },
-					};
-					diagnostics = diagnostics.filter(
-						diagnostic =>
-							diagnostic.range.start.line === position.line || rangesOverlap(diagnostic.range, lineRange),
-					);
 					const requestActions = async (only: string[] | undefined) => {
 						const context: CodeActionContext = { diagnostics, only, triggerKind: 1 };
 						return (await sendRequest(

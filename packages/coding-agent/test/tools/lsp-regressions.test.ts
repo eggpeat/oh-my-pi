@@ -2748,66 +2748,6 @@ describe("lsp regressions", () => {
 		});
 	});
 
-	it("filters code-action diagnostics to the target line and preserves range boundaries", async () => {
-		const lines = Array.from({ length: 45 }, (_, index) => `export const v${index + 1} = ${index + 1};`);
-		lines[4] = "    const x = bad;";
-		const filePath = path.join(cwd, "target.ts");
-		await Bun.write(filePath, `${lines.join("\n")}\n`);
-		const atTargetCol: Diagnostic = {
-			range: { start: { line: 4, character: 14 }, end: { line: 4, character: 17 } },
-			message: "at-target-col",
-			severity: 1,
-		};
-		const zeroWidth: Diagnostic = {
-			range: { start: { line: 4, character: 0 }, end: { line: 4, character: 0 } },
-			message: "zero-width",
-			severity: 1,
-		};
-		const spanningIn: Diagnostic = {
-			range: { start: { line: 2, character: 0 }, end: { line: 4, character: 1 } },
-			message: "spanning-in",
-			severity: 1,
-		};
-		const previousLineExclusive: Diagnostic = {
-			range: { start: { line: 3, character: 0 }, end: { line: 4, character: 0 } },
-			message: "previous-line-exclusive",
-			severity: 1,
-		};
-		const distant = diag("distant", 39);
-		const allDiagnostics = [atTargetCol, zeroWidth, spanningIn, previousLineExclusive, distant];
-		useServers({ fake: { ...FAKE_TS, isLinter: true } });
-		const server = fakeServer({ codeActionProvider: true, diagnosticProvider: true }, (message, srv) => {
-			if (message.method === "textDocument/diagnostic") srv.reply(message, { kind: "full", items: allDiagnostics });
-			else if (message.method === "textDocument/codeAction") {
-				const params = message.params as { context: { diagnostics: Diagnostic[] } };
-				srv.reply(
-					message,
-					params.context.diagnostics.map(item => ({ title: `Fix ${item.message}`, kind: "quickfix" })),
-				);
-			} else return false;
-			return true;
-		});
-
-		const line5Output = await runLsp({ action: "code_actions", file: filePath, line: 5 });
-		expect(line5Output).toContain("Fix at-target-col");
-		expect(line5Output).toContain("Fix zero-width");
-		expect(line5Output).toContain("Fix spanning-in");
-		expect(line5Output).not.toContain("previous-line-exclusive");
-		expect(line5Output).not.toContain("distant");
-		expect(server.messages("textDocument/codeAction").at(-1)?.params).toMatchObject({
-			context: {
-				diagnostics: [{ message: "at-target-col" }, { message: "zero-width" }, { message: "spanning-in" }],
-			},
-		});
-
-		const line40Output = await runLsp({ action: "code_actions", file: filePath, line: 40 });
-		expect(line40Output).toContain("Fix distant");
-		expect(line40Output).not.toContain("at-target-col");
-		expect(server.messages("textDocument/codeAction").at(-1)?.params).toMatchObject({
-			context: { diagnostics: [{ message: "distant" }] },
-		});
-	});
-
 	it("waits for fresh pulled diagnostics immediately after applying a code action", async () => {
 		const lines = Array.from({ length: 42 }, (_, index) => `const line${index + 1} = ${index + 1};`);
 		lines[4] = "const bad5 = 1;";
@@ -2826,26 +2766,31 @@ describe("lsp regressions", () => {
 			} else if (message.method === "textDocument/diagnostic") {
 				srv.reply(message, { kind: "full", items: fixedLine5 ? [line40Diag] : [line5Diag, line40Diag] });
 			} else if (message.method === "textDocument/codeAction") {
-				const params = message.params as { context: { diagnostics: Diagnostic[] } };
+				const params = message.params as {
+					range: { start: { line: number } };
+					context: { diagnostics: Diagnostic[] };
+				};
 				srv.reply(
 					message,
-					params.context.diagnostics.map(item => {
-						const line = item.range.start.line;
-						return {
-							title: `Fix line ${line + 1}`,
-							kind: "quickfix",
-							edit: {
-								changes: {
-									[uri]: [
-										{
-											range: { start: { line, character: 0 }, end: { line, character: 10 } },
-											newText: line === 4 ? "const good5 = 1;" : "const good40 = 1;",
-										},
-									],
+					params.context.diagnostics
+						.filter(item => item.range.start.line === params.range.start.line)
+						.map(item => {
+							const line = item.range.start.line;
+							return {
+								title: `Fix line ${line + 1}`,
+								kind: "quickfix",
+								edit: {
+									changes: {
+										[uri]: [
+											{
+												range: { start: { line, character: 0 }, end: { line, character: 10 } },
+												newText: line === 4 ? "const good5 = 1;" : "const good40 = 1;",
+											},
+										],
+									},
 								},
-							},
-						};
-					}),
+							};
+						}),
 				);
 			} else return false;
 			return true;
@@ -2870,8 +2815,9 @@ describe("lsp regressions", () => {
 		const filePath = path.join(cwd, "example.ts");
 		await Bun.write(filePath, `${lines.join("\n")}\n`);
 		const uri = fileToUri(filePath);
-		const line5Diag = diag("fix me", 4);
-		const line40Diag = diag("fix me", 39);
+		const line5Diag = diag("fix-5", 4);
+		const staleLine40Diag = diag("stale-40", 39);
+		const freshLine40Diag = diag("fresh-40", 39);
 		const realSleep = Bun.sleep;
 		let now = Date.now();
 		const scheduled: Array<{ at: number; fn: () => void }> = [];
@@ -2889,7 +2835,7 @@ describe("lsp regressions", () => {
 			if (message.method === "textDocument/didOpen") {
 				srv.send({
 					method: "textDocument/publishDiagnostics",
-					params: { uri, version: 1, diagnostics: [line5Diag, line40Diag] },
+					params: { uri, version: 1, diagnostics: [line5Diag, staleLine40Diag] },
 				});
 			} else if (message.method === "textDocument/didChange") {
 				const params = message.params as { textDocument: { version: number } };
@@ -2898,37 +2844,42 @@ describe("lsp regressions", () => {
 					schedule(10, () =>
 						srv.send({
 							method: "textDocument/publishDiagnostics",
-							params: { uri, version: 1, diagnostics: [line5Diag, line40Diag] },
+							params: { uri, version: 1, diagnostics: [line5Diag, staleLine40Diag] },
 						}),
 					);
 					schedule(350, () =>
 						srv.send({
 							method: "textDocument/publishDiagnostics",
-							params: { uri, version: 2, diagnostics: [line40Diag] },
+							params: { uri, version: 2, diagnostics: [freshLine40Diag] },
 						}),
 					);
 				}
 			} else if (message.method === "textDocument/codeAction") {
-				const params = message.params as { context: { diagnostics: Diagnostic[] } };
+				const params = message.params as {
+					range: { start: { line: number } };
+					context: { diagnostics: Diagnostic[] };
+				};
 				srv.reply(
 					message,
-					params.context.diagnostics.map(item => {
-						const line = item.range.start.line;
-						return {
-							title: `Fix line ${line + 1}`,
-							kind: "quickfix",
-							edit: {
-								changes: {
-									[uri]: [
-										{
-											range: { start: { line, character: 0 }, end: { line, character: 15 } },
-											newText: "const good5 = 1",
-										},
-									],
+					params.context.diagnostics
+						.filter(item => item.range.start.line === params.range.start.line)
+						.map(item => {
+							const line = item.range.start.line;
+							return {
+								title: `Fix ${item.message}`,
+								kind: "quickfix",
+								edit: {
+									changes: {
+										[uri]: [
+											{
+												range: { start: { line, character: 0 }, end: { line, character: 15 } },
+												newText: "const good5 = 1",
+											},
+										],
+									},
 								},
-							},
-						};
-					}),
+							};
+						}),
 				);
 			} else return false;
 			return true;
@@ -2940,14 +2891,14 @@ describe("lsp regressions", () => {
 		while (!client.diagnostics.get(uri)) await realSleep(0);
 
 		const applied = await runLsp({ action: "code_actions", file: filePath, line: 5, apply: true });
-		expect(applied).toContain('Applied "Fix line 5"');
+		expect(applied).toContain('Applied "Fix fix-5"');
 		expect(await Bun.file(filePath).text()).toContain("const good5 = 1\n");
 
 		const followUp = await runLsp({ action: "code_actions", file: filePath, line: 40 });
-		expect(followUp).toContain("Fix line 40");
-		expect(followUp).not.toContain("Fix line 5");
+		expect(followUp).toContain("Fix fresh-40");
+		expect(followUp).not.toContain("stale-40");
 		expect(server.messages("textDocument/codeAction").at(-1)?.params).toMatchObject({
-			context: { diagnostics: [{ range: { start: { line: 39 } } }] },
+			context: { diagnostics: [{ message: "fresh-40", range: { start: { line: 39 } } }] },
 		});
 	});
 
