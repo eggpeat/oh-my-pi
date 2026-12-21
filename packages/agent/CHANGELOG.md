@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- Fixed local compaction summaries reusing the foreground provider session, which could abandon a live antigravity-cli turn or reset an OpenAI Responses chain ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- Branch summaries no longer leave an Antigravity CLI process and its conversation files running for five minutes ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.8.5] - 2026-12-20
 

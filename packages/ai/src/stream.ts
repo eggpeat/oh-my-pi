@@ -839,9 +839,10 @@ function emitBufferedEvents(stream: AssistantMessageEventStream, events: Assista
 function withInferenceSessionId(model: Model<Api>, options?: SimpleStreamOptions): SimpleStreamOptions {
 	if (options?.sessionId) return options;
 	// Any id makes the ACP transport retain its host and conversation files, so
-	// only a marked one-off (a local summary) skips the minted id: its host is
-	// disposed when the turn ends. An ordinary call keeps the id, which is what
-	// lets the next turn reopen the saved conversation instead of replaying it.
+	// only a marked one-off (such as a branch or annotate summary) skips the
+	// minted id: its host is disposed when the turn ends. An ordinary call keeps
+	// the id, which is what lets the next turn reopen the saved conversation
+	// instead of replaying it.
 	if (model.api === "antigravity-acp" && options?.oneOff) return options ?? {};
 	return { ...options, sessionId: crypto.randomUUID() };
 }
