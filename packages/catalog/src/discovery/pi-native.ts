@@ -13,13 +13,11 @@
  * are selectable without being bundled in the client.
  */
 import { toModelSpec } from "../provider-models/bundled-references";
-import type { Api, FetchImpl, Model, ModelSpec, PriorityLane } from "../types";
+import type { Api, FetchImpl, Model, ModelSpec } from "../types";
 import { discoveryFetch, isRecord } from "../utils";
 
-/** Client-visible part of a priority lane: its id and price, without the gateway's wire-id routes. */
-export type PiNativePriorityLane = Pick<PriorityLane, "id" | "cost">;
-
-type PiNativeSpecFields = Pick<
+/** One routable model on the `/v1/pi/models` wire. */
+export type PiNativeModelSpec = Pick<
 	ModelSpec<Api>,
 	| "id"
 	| "name"
@@ -43,10 +41,10 @@ type PiNativeSpecFields = Pick<
 	| "isNew"
 	| "isBeta"
 	| "isRecommended"
->;
-
-/** One routable model on the `/v1/pi/models` wire. */
-export type PiNativeModelSpec = PiNativeSpecFields & { priorityLane?: PiNativePriorityLane };
+> & {
+	// Client-visible part of a priority lane: its id and price, without the gateway's wire-id routes.
+	priorityLane?: Pick<NonNullable<ModelSpec<Api>["priorityLane"]>, "id" | "cost">;
+};
 
 /** `GET /v1/pi/models` response body. */
 export interface PiNativeModelsResponse {
@@ -54,7 +52,9 @@ export interface PiNativeModelsResponse {
 }
 
 /** The {@link PiNativeModelSpec} fields of `spec`; both ends drop everything else. */
-function pickPiNativeSpec(spec: PiNativeSpecFields & { priorityLane?: PriorityLane }): PiNativeModelSpec {
+function pickPiNativeSpec(
+	spec: Omit<PiNativeModelSpec, "priorityLane"> & { priorityLane?: NonNullable<ModelSpec<Api>["priorityLane"]> },
+): PiNativeModelSpec {
 	const picked: PiNativeModelSpec = {
 		id: spec.id,
 		name: spec.name,
