@@ -6,6 +6,10 @@
 
 - `AgentState.model` is now typed `Model | undefined` (an agent can start or be put on no model), `Agent.setModel` accepts `undefined`, and `Agent.requireModel()` returns the model or throws `No model configured` ([#23675](https://github.com/can1357/oh-my-pi/pull/23675) by [@brymko](https://github.com/brymko))
 
+### Fixed
+
+- Structurally compacted tool results now record `compactedAt` separately from `prunedAt`, so Antigravity CLI keeps its live conversation intact while tighter passes can still elide them ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+
 ## [19.8.5] - 2026-12-20
 
 ### Added

@@ -1,5 +1,5 @@
 /** Maps omp's per-step transcript onto one stateful agy turn. */
-import { prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
+import { isRecord, prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
 import { matchesShakenText } from "@oh-my-pi/pi-utils/shake-text";
 import * as AIError from "../../error";
@@ -58,22 +58,36 @@ export type TurnPlan =
 
 /** Reuse only a visible prefix the live conversation holds; otherwise fork a recorded turn end or reseed. */
 export function planTurn(messages: readonly Message[], ledger: Ledger | undefined): TurnPlan {
-	if (
-		ledger &&
-		messages.length > ledger.entries.length &&
-		ledger.entries.every((entry, index) => holds(entry, messages[index]!))
-	) {
-		const tail = messages.slice(ledger.entries.length);
-		const first = tail[0];
-		const toolResult =
-			ledger.pendingToolCallId !== undefined &&
-			first?.role === "toolResult" &&
-			first.toolCallId === ledger.pendingToolCallId
-				? first
-				: undefined;
-		const input = toolResult ? tail.slice(1) : tail;
-		if ((ledger.pendingToolCallId === undefined || toolResult) && input.every(isInputMessage)) {
-			return { kind: "resume", toolResult, input };
+	if (ledger && messages.length > ledger.entries.length) {
+		const collapsedToolCallIds = new Set<string>();
+		for (let index = 0; index < ledger.entries.length; index++) {
+			const entry = ledger.entries[index]!;
+			const message = messages[index]!;
+			if (
+				entry.role === "toolResult" &&
+				entry.toolResult &&
+				message.role === "toolResult" &&
+				message.collapsedStub === true &&
+				message.toolCallId === entry.toolResult.id &&
+				message.toolName === entry.toolResult.name &&
+				message.isError === entry.toolResult.isError
+			) {
+				collapsedToolCallIds.add(message.toolCallId);
+			}
+		}
+		if (ledger.entries.every((entry, index) => holds(entry, messages[index]!, collapsedToolCallIds))) {
+			const tail = messages.slice(ledger.entries.length);
+			const first = tail[0];
+			const toolResult =
+				ledger.pendingToolCallId !== undefined &&
+				first?.role === "toolResult" &&
+				first.toolCallId === ledger.pendingToolCallId
+					? first
+					: undefined;
+			const input = toolResult ? tail.slice(1) : tail;
+			if ((ledger.pendingToolCallId === undefined || toolResult) && input.every(isInputMessage)) {
+				return { kind: "resume", toolResult, input };
+			}
 		}
 	}
 	for (let index = messages.length - 1; index >= 0; index--) {
@@ -135,24 +149,29 @@ export function ledgerEntries(messages: readonly Message[]): LedgerEntry[] {
 }
 
 /** Local elisions keep the live conversation intact only when agy still holds the retained content. */
-function holds(entry: LedgerEntry, message: Message): boolean {
+function holds(entry: LedgerEntry, message: Message, collapsedToolCallIds: ReadonlySet<string>): boolean {
 	if (entry.role !== message.role) return false;
 	if (message.role === "toolResult") {
 		const result = entry.toolResult;
 		if (!result || message.toolCallId !== result.id) return false;
 		if (message.prunedAt !== undefined) return true;
 		if (message.toolName !== result.name || message.isError !== result.isError) return false;
+		if (message.compactedAt !== undefined || message.collapsedStub === true) return true;
 	}
 	if (entry.digest === transcriptDigest([message])) return true;
 	if (!entry.parts) return false;
 	const parts = ledgerParts(message);
 	const allowTextElision = message.role !== "toolResult";
-	if (matchesParts(parts, entry.parts, { allowTextElision }) === 0) return true;
+	if (matchesParts(parts, entry.parts, { allowTextElision, collapsedToolCallIds }) === 0) return true;
 	if (!entry.parts.some(part => part.type === "image")) return false;
 
 	const prior = imageOmissions(entry.parts);
 	const current = imageOmissions(parts);
-	const dropped = matchesParts(current.parts, prior.parts, { allowTextElision, allowImageOmission: true });
+	const dropped = matchesParts(current.parts, prior.parts, {
+		allowTextElision,
+		allowImageOmission: true,
+		collapsedToolCallIds,
+	});
 	if (dropped === undefined || dropped === 0) return false;
 	if (current.omitted === "all") return !current.parts.some(part => part.type === "image");
 	return typeof prior.omitted === "number" && current.omitted === prior.omitted + dropped;
@@ -388,11 +407,39 @@ function imageOmissions(parts: LedgerPart[]): { parts: LedgerPart[]; omitted: nu
 	return { parts: start === 0 && end === parts.length ? parts : parts.slice(start, end), omitted };
 }
 
+function isCollapsedToolCall(
+	priorValue: string,
+	currentValue: string,
+	collapsedToolCallIds: ReadonlySet<string>,
+): boolean {
+	if (collapsedToolCallIds.size === 0) return false;
+	let prior: unknown;
+	let current: unknown;
+	try {
+		prior = JSON.parse(priorValue);
+		current = JSON.parse(currentValue);
+	} catch {
+		return false;
+	}
+	if (!isRecord(prior) || !isRecord(current)) return false;
+	if (typeof prior.id !== "string" || !collapsedToolCallIds.has(prior.id)) return false;
+	if (current.id !== prior.id || current.name !== prior.name) return false;
+	return isRecord(current.arguments) && Object.keys(current.arguments).length === 0;
+}
+
 /** Match retained parts in order; an image may disappear only when accompanied by a clamp marker. */
 function matchesParts(
 	candidate: readonly LedgerPart[],
 	original: readonly LedgerPart[],
-	{ allowTextElision, allowImageOmission }: { allowTextElision: boolean; allowImageOmission?: boolean },
+	{
+		allowTextElision,
+		allowImageOmission,
+		collapsedToolCallIds,
+	}: {
+		allowTextElision: boolean;
+		allowImageOmission?: boolean;
+		collapsedToolCallIds?: ReadonlySet<string>;
+	},
 ): number | undefined {
 	const dropThinking = !candidate.some(part => part.type === "thinking");
 	let cursor = 0;
@@ -406,6 +453,15 @@ function matchesParts(
 			}
 		} else if (current?.type !== prior.type || current.value !== prior.value) {
 			if (prior.type === "thinking" && dropThinking) continue;
+			if (
+				prior.type === "toolCall" &&
+				current?.type === "toolCall" &&
+				collapsedToolCallIds !== undefined &&
+				isCollapsedToolCall(prior.value, current.value, collapsedToolCallIds)
+			) {
+				cursor++;
+				continue;
+			}
 			if (prior.type !== "image" || !allowImageOmission) return undefined;
 			dropped++;
 			continue;
