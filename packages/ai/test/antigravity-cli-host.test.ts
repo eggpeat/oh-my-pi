@@ -1190,8 +1190,8 @@ describe("AgyHost on-disk conversations", () => {
 		const side = new AgyHost(options);
 		try {
 			const messages: Message[] = [user("hello")];
-			await run(main, harness, messages, harness.geminiDir, "v1");
-			messages.push(user("read a"));
+			const first = await run(main, harness, messages, harness.geminiDir, "v1");
+			messages.push(first.output, user("read a"));
 			const parked = await run(main, harness, messages, harness.geminiDir, "v1");
 			const sideMessages: Message[] = [
 				...messages,
@@ -1199,12 +1199,16 @@ describe("AgyHost on-disk conversations", () => {
 				{ role: "developer", content: [{ type: "text", text: "side reminder" }], timestamp: 0 },
 				user("side question"),
 			];
+			const sessionsBeforeSide = harness.sessions.length;
 			const sideAnswer = await run(side, harness, sideMessages, harness.geminiDir, "v1");
 			expect(sideAnswer.output.stopReason).toBe("stop");
 			expect(harness.loadSessions).toHaveLength(1);
 			expect(harness.loadSessions[0]).not.toBe(harness.sessions[0]);
+			expect(harness.sessions).toHaveLength(sessionsBeforeSide);
+			expect(storedSteps(harness.geminiDir, harness.loadSessions[0]!).at(-1)).toContain("side question");
 			const sidePromptText = promptText(prompts.at(-1)!);
 			expect(sidePromptText).toContain("side question");
+			expect(sidePromptText).not.toContain("hello");
 			expect(sidePromptText).not.toContain("conversation-checkpoint");
 			messages.push(parked.output, readResult(parked.output, "contents of a"));
 			const answer = await run(main, harness, messages, harness.geminiDir, "v1");
@@ -1248,6 +1252,10 @@ describe("AgyHost on-disk conversations", () => {
 						db.close();
 					}
 					if (prompts.length === 1) {
+						harness.emitText(options, params.sessionId, "x".repeat(160_000));
+						return { stopReason: "end_turn" };
+					}
+					if (prompts.length === 2) {
 						options.onUpdate({
 							sessionId: params.sessionId,
 							update: { sessionUpdate: "tool_call", toolCallId: "t1", title: "mcp_ide-tools_read" },
@@ -1265,7 +1273,7 @@ describe("AgyHost on-disk conversations", () => {
 						harness.emitText(options, params.sessionId, "done");
 						return { stopReason: "end_turn" };
 					}
-					if (prompts.length === 2) {
+					if (prompts.length === 3) {
 						steer.resolve();
 						harness.emitText(options, params.sessionId, "partial ");
 						armed.resolve();
@@ -1285,10 +1293,12 @@ describe("AgyHost on-disk conversations", () => {
 		const main = new AgyHost(options);
 		const side = new AgyHost(options);
 		try {
-			const messages: Message[] = [user("read a")];
+			const messages: Message[] = [user("hello")];
+			const first = await run(main, harness, messages, harness.geminiDir, "v1");
+			messages.push(first.output, user("read a"));
 			const parked = await run(main, harness, messages, harness.geminiDir, "v1");
 			messages.push(parked.output);
-			const result = readResult(parked.output, "x".repeat(16_000));
+			const result = readResult(parked.output, `result-marker${"r".repeat(16_000)}`);
 			const continuation = run(main, harness, [...messages, result], harness.geminiDir, "v1");
 			continuation.catch(() => undefined);
 			await armed.promise;
@@ -1299,14 +1309,18 @@ describe("AgyHost on-disk conversations", () => {
 				{ role: "developer", content: [{ type: "text", text: "side reminder" }], timestamp: 0 },
 				user("side question"),
 			];
+			const sessionsBeforeSide = harness.sessions.length;
 			const sideAnswer = await run(side, harness, sideMessages, harness.geminiDir, "v1");
 			expect(sideAnswer.output.stopReason).toBe("stop");
 			expect(harness.loadSessions).toHaveLength(1);
 			expect(harness.loadSessions[0]).not.toBe(harness.sessions[0]);
+			expect(harness.sessions).toHaveLength(sessionsBeforeSide);
+			expect(storedSteps(harness.geminiDir, harness.loadSessions[0]!).at(-1)).toContain("side question");
 			const sidePromptText = promptText(prompts.at(-1)!);
 			expect(sidePromptText).toContain("side question");
-			expect(sidePromptText).not.toContain("conversation-checkpoint");
-			expect(sidePromptText).not.toContain("partial");
+			expect(sidePromptText).toContain("result-marker");
+			expect(sidePromptText).toContain("partial");
+			expect(sidePromptText).not.toContain("hello");
 			gate.resolve();
 			const answer = await continuation;
 			expect(answer.output.stopReason).toBe("stop");

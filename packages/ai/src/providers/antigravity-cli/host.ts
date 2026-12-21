@@ -47,12 +47,11 @@ import {
 import { type McpCallHandler, McpBridge, type McpToolDefinition, type McpToolOutput } from "./mcp-bridge";
 import {
 	inputBlocks,
-	type InputMessage,
 	type Ledger,
 	lateToolResultPrompt,
 	latestConversationId,
 	ledgerEntries,
-	ledgerForkInput,
+	ledgerForkReplay,
 	planTurn,
 	replayPrompt,
 	toolResultDelivery,
@@ -326,14 +325,14 @@ export class AgyHost implements ProviderSessionState {
 			let plan = planTurn(context.messages, this.#ledger);
 			// A side request that arrived mid-tool-loop may not be resumable, but its
 			// saved ledger still matches the prefix; fork the whole conversation and
-			// send only its trailing input instead of replaying the transcript.
-			let forkInput: InputMessage[] | undefined;
+			// replay only the messages after that prefix instead of the transcript.
+			let forkReplay: Message[] | undefined;
 			let forkId: string | undefined;
 			if (reattached) {
-				const candidate = ledgerForkInput(context.messages, this.#ledger);
+				const candidate = ledgerForkReplay(context.messages, this.#ledger);
 				const id = candidate ? latestConversationId(context.messages) : undefined;
 				if (candidate && id) {
-					forkInput = candidate;
+					forkReplay = candidate;
 					forkId = id;
 				}
 			}
@@ -370,7 +369,7 @@ export class AgyHost implements ProviderSessionState {
 			}
 			let loadId: string | undefined;
 			let forked = false;
-			if (forkInput && forkId) {
+			if (forkReplay && forkId) {
 				try {
 					const from = locateConversation(this.#geminiDir, forkId);
 					if (!from) throw new Error("Antigravity CLI checkpoint store is missing");
@@ -410,10 +409,10 @@ export class AgyHost implements ProviderSessionState {
 			const replay =
 				plan.kind === "resume"
 					? undefined
-					: forked && forkInput
-						? forkInput.flatMap(inputBlocks)
+					: forked && forkReplay
+						? replayPrompt(forkReplay)
 						: replayPrompt(plan.replay);
-			if (plan.kind === "fresh") {
+			if (plan.kind === "fresh" && !forked) {
 				await this.#setup(this.#unloadConversation());
 				const created = await this.#setup(
 					this.#requireProcess().connection.newSession({ cwd, mcpServers: [], _meta: systemMeta(system) }),
