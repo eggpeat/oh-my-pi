@@ -4,12 +4,7 @@ import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as vm from "node:vm";
 import { readPackageManifest, resolveNodePackageDependencyFromDir } from "../../../utils/node-package-resolution";
-import {
-	collectModuleSourceSpecifiers,
-	hasEsmModuleSyntax,
-	hasStaticEsmModuleSyntax,
-	stripTypeScriptSyntax,
-} from "./rewrite-imports";
+import { collectModuleSourceSpecifiers, hasStaticEsmModuleSyntax, stripTypeScriptSyntax } from "./rewrite-imports";
 
 interface LocalModuleEntry {
 	version: number;
@@ -85,7 +80,7 @@ export class LocalModuleLoader {
 
 	async #resolveFromBase(baseDir: string, source: string): Promise<LocalImportResolution> {
 		const resolved = await resolveImportSpecifier(baseDir, source, this.#packageRoot);
-		if (await shouldLoadWithEvalLoader(source, resolved)) {
+		if (await shouldLoadWithEvalLoader(resolved)) {
 			const module = await this.#loadLocalModule(resolved);
 			return { mode: "local", value: module.namespace };
 		}
@@ -119,7 +114,7 @@ export class LocalModuleLoader {
 		const localDeps = new Set<string>();
 		for (const specifier of await collectModuleSourceSpecifiers(stripped)) {
 			const resolved = await resolveImportSpecifier(moduleDir, specifier, this.#packageRoot);
-			if (await shouldLoadWithEvalLoader(specifier, resolved)) {
+			if (await shouldLoadWithEvalLoader(resolved)) {
 				localDeps.add(resolved);
 			}
 		}
@@ -206,7 +201,7 @@ export class LocalModuleLoader {
 			throw new Error(`local module loader: unknown referrer while linking "${specifier}"`);
 		}
 		const resolved = await resolveImportSpecifier(path.dirname(referrerPath), specifier, this.#packageRoot);
-		if (await shouldLoadWithEvalLoader(specifier, resolved)) {
+		if (await shouldLoadWithEvalLoader(resolved)) {
 			return (await this.#ensureLocalModule(resolved)).module;
 		}
 		return await this.#ensureExternalModule(normalizeImportTarget(resolved));
@@ -216,7 +211,7 @@ export class LocalModuleLoader {
 	// fully linked+evaluated module, so local targets are loaded as graph roots.
 	async #resolveDynamicImport(referrerPath: string, specifier: string): Promise<vm.Module> {
 		const resolved = await resolveImportSpecifier(path.dirname(referrerPath), specifier, this.#packageRoot);
-		if (await shouldLoadWithEvalLoader(specifier, resolved)) {
+		if (await shouldLoadWithEvalLoader(resolved)) {
 			return await this.#loadLocalModule(resolved);
 		}
 		return await this.#ensureExternalModule(normalizeImportTarget(resolved));
@@ -402,10 +397,9 @@ async function resolveBareSpecifierWithinProject(source: string, baseDir: string
 	} catch (error) {
 		if (!String(error).includes("Cannot find package")) throw error;
 		// Bun caches node_modules listings per process, so a package installed after this worker
-		// first looked there stays invisible to it, and compiled binaries (`autoloadPackageJson: false`)
-		// skip `package.json` `exports`/`module`/`main` entries unless running under `BUN_BE_BUN`.
-		// Resolve the entry from the on-disk manifest instead of telling the caller to rerun with
-		// `reset: true`.
+		// first looked there stays invisible to Bun.resolveSync; unlinked workspace members are
+		// invisible to it as well. Resolve the source entry from the on-disk manifest so the
+		// live worker can load it without restarting.
 		const installed = await resolveNodePackageDependencyFromDir(source, baseDir);
 		if (!installed) throw error;
 		resolved = installed;
@@ -486,41 +480,23 @@ const MANAGED_ESM_MODULE_EXTENSIONS = new Set([".mjs", ".mts", ".ts", ".tsx"]);
 /**
  * True when the vm loader must take this file.
  *
- * A `.js` file imported by path stays here only when it has a static import or
- * export, so those imports still search the managed package folder. CommonJS,
- * including a relative `module.exports` file, stays on Bun so its default export
- * survives. A package entry stays here when it is TypeScript, explicitly an ES
- * module, or an unmarked `.js` file that uses import or export. JSX stays on Bun
- * for its transform.
+ * Local and workspace ES/TypeScript modules run here so their bare imports use
+ * the manifest and managed-environment fallback. CommonJS files — including
+ * unmarked `.js` files that only call dynamic `import()` — stay on Bun so
+ * `module.exports` keeps its default export. JSX stays on Bun for its transform.
  */
-async function shouldLoadWithEvalLoader(specifier: string, target: string): Promise<boolean> {
+async function shouldLoadWithEvalLoader(target: string): Promise<boolean> {
 	if (!isManagedLocalModulePath(target)) return false;
 	const ext = path.extname(target).toLowerCase();
-	if (ext === ".jsx") return false;
 	if (MANAGED_ESM_MODULE_EXTENSIONS.has(ext)) return true;
-	if ((await nearestPackageManifest(target))?.type === "module") return true;
 	if (ext !== ".js") return false;
-	// A relative `.js` file is not an ES module just because it was imported by
-	// path. CommonJS must stay on Bun; only a static import or export needs the
-	// eval loader.
-	if (isLocalPathSpecifier(specifier)) return fileHasStaticEsmSyntax(target);
-	return fileHasEsmModuleSyntax(target);
+	if ((await nearestPackageManifest(target))?.type === "module") return true;
+	return fileHasStaticEsmSyntax(target);
 }
 
 async function fileHasStaticEsmSyntax(filePath: string): Promise<boolean> {
-	return fileMatchesModuleSyntax(filePath, hasStaticEsmModuleSyntax);
-}
-
-async function fileHasEsmModuleSyntax(filePath: string): Promise<boolean> {
-	return fileMatchesModuleSyntax(filePath, hasEsmModuleSyntax);
-}
-
-async function fileMatchesModuleSyntax(
-	filePath: string,
-	matches: (code: string) => Promise<boolean>,
-): Promise<boolean> {
 	try {
-		return await matches(fs.readFileSync(filePath, "utf8"));
+		return await hasStaticEsmModuleSyntax(fs.readFileSync(filePath, "utf8"));
 	} catch {
 		return false;
 	}

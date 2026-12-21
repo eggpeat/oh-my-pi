@@ -152,6 +152,17 @@ describe("persistent JavaScript package environments", () => {
 		try {
 			const environment = resolveJsPackageEnvironment(workspace.path());
 			managedRoots.push(environment.root);
+			const seedPkgDir = workspace.join("vendor", "seed-pkg");
+			await Bun.write(
+				path.join(seedPkgDir, "package.json"),
+				JSON.stringify({
+					name: "seed-pkg",
+					type: "module",
+					main: "./index.js",
+				}),
+			);
+			await Bun.write(path.join(seedPkgDir, "index.js"), "export const seed = 41;\n");
+
 			const pkgDir = workspace.join("vendor", "kept-pkg");
 			await Bun.write(
 				path.join(pkgDir, "package.json"),
@@ -164,7 +175,8 @@ describe("persistent JavaScript package environments", () => {
 			await Bun.write(path.join(pkgDir, "index.js"), "export const answer = 9;\n");
 
 			const options = evalOptions(workspace.path(), "js-install-keeps");
-			expect((await executeJs("var kept = 41;", options)).exitCode).toBe(0);
+			expect((await executeJs("", { ...options, packages: [`file:${seedPkgDir}`] })).exitCode).toBe(0);
+			expect((await executeJs('var kept = (await import("seed-pkg")).seed;', options)).exitCode).toBe(0);
 			expect((await executeJs('await import("kept-pkg")', options)).exitCode).toBe(1);
 
 			const added = await executeJs("", { ...options, packages: [`file:${pkgDir}`] });
