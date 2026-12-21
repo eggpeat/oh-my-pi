@@ -10,7 +10,7 @@ import {
 	isLocalPathSpecifier,
 	resolveInstalledPackageModule,
 } from "@oh-my-pi/pi-utils/package-resolution";
-import { rewriteInstalledPackageFile } from "./package-resolver";
+import { prepareCompiledPackageEntry, requireCompiledPackageTarget } from "./package-resolver";
 import { collectModuleSourceSpecifiers, stripTypeScriptSyntax } from "./rewrite-imports";
 
 interface LocalModuleEntry {
@@ -91,8 +91,8 @@ export class LocalModuleLoader {
 			const module = await this.#loadLocalModule(resolved);
 			return { mode: "local", value: module.namespace };
 		}
-		const file = isCompiledBinary() ? rewriteInstalledPackageFile(resolved) : resolved;
-		return { mode: "external", target: normalizeImportTarget(file) };
+		if (isCompiledBinary()) prepareCompiledPackageEntry(resolved);
+		return { mode: "external", target: normalizeImportTarget(resolved) };
 	}
 
 	async #ensureLocalModule(modulePath: string): Promise<LocalModuleEntry> {
@@ -212,6 +212,7 @@ export class LocalModuleLoader {
 		if (isLocalPathSpecifier(specifier) && isManagedLocalModulePath(resolved)) {
 			return (await this.#ensureLocalModule(resolved)).module;
 		}
+		if (isCompiledBinary()) prepareCompiledPackageEntry(resolved);
 		return await this.#ensureExternalModule(normalizeImportTarget(resolved));
 	};
 
@@ -222,6 +223,7 @@ export class LocalModuleLoader {
 		if (isLocalPathSpecifier(specifier) && isManagedLocalModulePath(resolved)) {
 			return await this.#loadLocalModule(resolved);
 		}
+		if (isCompiledBinary()) prepareCompiledPackageEntry(resolved);
 		return await this.#ensureExternalModule(normalizeImportTarget(resolved));
 	}
 
@@ -342,7 +344,10 @@ function resolveBareForRequire(
 ): RequireResolution {
 	if (compiled) {
 		const manifestResolved = resolveInstalledPackageModule(id, baseDir, "require");
-		if (manifestResolved) return { resolved: rewriteInstalledPackageFile(manifestResolved), direct: true };
+		if (manifestResolved) {
+			prepareCompiledPackageEntry(manifestResolved);
+			return { resolved: manifestResolved, direct: true };
+		}
 	}
 	try {
 		return { resolved: req.resolve(id, options), direct: false };
@@ -380,8 +385,12 @@ function buildRequire(fromPath: string, packageRoot: string | undefined): NodeJS
 		}
 	};
 	const requireWithFallback = ((id: string) => {
-		if (!isBareSpecifier(id)) return primary(id);
+		if (!isBareSpecifier(id)) {
+			if (compiled && !isBuiltin(id)) return requireCompiledPackageTarget(primary, primary.resolve(id));
+			return primary(id);
+		}
 		const { req, resolution } = resolveBare(id);
+		if (compiled) return requireCompiledPackageTarget(req, resolution.resolved);
 		return resolution.direct ? req(resolution.resolved) : req(id);
 	}) as NodeJS.Require;
 	const resolve = ((id: string, options?: { paths?: string[] }) => {

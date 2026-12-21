@@ -1,5 +1,5 @@
 import * as fs from "node:fs";
-import * as os from "node:os";
+import { createRequire } from "node:module";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseBabel, type ParserPlugin } from "@babel/parser";
@@ -12,10 +12,24 @@ import {
 } from "@oh-my-pi/pi-utils/package-resolution";
 
 let installed = false;
-let pinRelativeSpecifiers = false;
 let resolvingPackageFile = false;
 
-const rewrittenFiles = new Map<string, string>();
+type PreparedKind = "plain" | "esm" | "cjs";
+
+interface CompiledCommonJsDefinition {
+	filename: string;
+	dirname: string;
+	source: string;
+}
+
+const COMPILED_REQUIRE_GLOBAL = "__omp_require_compiled_pkg__";
+const preparedFiles = new Map<string, PreparedKind>();
+const visitingFiles = new Set<string>();
+const esmSources = new Map<string, string>();
+const cjsDefinitions = new Map<string, CompiledCommonJsDefinition>();
+const hookedPaths = new Set<string>();
+const transpilers = new Map<Bun.Loader, Bun.Transpiler>();
+
 const SOURCE_EXTENSIONS = /\.(?:mjs|cjs|jsx|mts|cts|tsx|js|ts)$/;
 const NODE_MODULES_SEGMENT = `${path.sep}node_modules${path.sep}`;
 
@@ -25,6 +39,8 @@ interface AstNode {
 	end?: number | null;
 	name?: string;
 	kind?: string;
+	importKind?: string;
+	exportKind?: string;
 	computed?: boolean;
 	sourceType?: string;
 	[key: string]: unknown;
@@ -44,6 +60,12 @@ interface SpecifierEdit {
 	text: string;
 }
 
+interface AnalysisResult {
+	edits: SpecifierEdit[];
+	needsCjsWrapper: boolean;
+	deps: string[];
+}
+
 function filesystemPath(specifier: string): string | undefined {
 	let filename = specifier;
 	if (filename.startsWith("file:")) {
@@ -59,8 +81,22 @@ function filesystemPath(specifier: string): string | undefined {
 	return filename;
 }
 
+function realpathOrSelf(filePath: string): string {
+	try {
+		return fs.realpathSync(filePath);
+	} catch {
+		return filePath;
+	}
+}
+
 function isInstalledPackageFile(filename: string): boolean {
 	return filename.includes(NODE_MODULES_SEGMENT);
+}
+
+function isKnownPackageFile(filename: string): boolean {
+	return (
+		isInstalledPackageFile(filename) || preparedFiles.has(filename) || preparedFiles.has(realpathOrSelf(filename))
+	);
 }
 
 function isNode(value: unknown): value is AstNode {
@@ -118,6 +154,14 @@ function parserPlugins(filename: string): ParserPlugin[] {
 	return plugins;
 }
 
+function bunLoaderForPath(filename: string): "js" | "jsx" | "ts" | "tsx" {
+	const extension = path.extname(filename).toLowerCase();
+	if (extension === ".tsx") return "tsx";
+	if (extension === ".ts" || extension === ".mts" || extension === ".cts") return "ts";
+	if (extension === ".jsx") return "jsx";
+	return "js";
+}
+
 function parsePackageSource(source: string, filename: string): AstNode | null {
 	try {
 		return parseBabel(source, {
@@ -164,29 +208,6 @@ function resolveRelativeSpecifier(specifier: string, importerPath: string): stri
 	}
 }
 
-function replacementFor(specifier: string, importerPath: string, kind: PackageModuleKind): string | null {
-	if (pinRelativeSpecifiers && isLocalPathSpecifier(specifier) && !path.isAbsolute(specifier)) {
-		const resolved = resolveRelativeSpecifier(specifier, importerPath);
-		return resolved ? specifierText(resolved) : null;
-	}
-	if (!isBareSpecifier(specifier)) return null;
-	const resolved = resolveInstalledPackageModule(specifier, path.dirname(importerPath), kind);
-	return resolved ? specifierText(resolved) : null;
-}
-
-function recordSpecifier(
-	literal: AstNode | null,
-	importerPath: string,
-	kind: PackageModuleKind,
-	edits: SpecifierEdit[],
-): void {
-	const range = stringLiteralRange(literal);
-	if (!range) return;
-	const text = replacementFor(range.specifier, importerPath, kind);
-	if (!text) return;
-	edits.push({ start: range.start, end: range.end, text });
-}
-
 function isRequireCallee(node: AstNode | null, scope: Scope): boolean {
 	return node?.type === "Identifier" && typeof node.name === "string" && isRequireName(node.name, scope);
 }
@@ -200,6 +221,16 @@ function isCreateRequireCallee(node: AstNode | null): boolean {
 
 function isCreateRequireInit(init: AstNode | null): boolean {
 	return init?.type === "CallExpression" && isCreateRequireCallee(nodeField(init, "callee"));
+}
+
+function isRequireResolveCallee(node: AstNode | null, scope: Scope): boolean {
+	if (node?.type !== "MemberExpression" || node.computed === true) return false;
+	const property = nodeField(node, "property");
+	return (
+		property?.type === "Identifier" &&
+		property.name === "resolve" &&
+		isRequireCallee(nodeField(node, "object"), scope)
+	);
 }
 
 function bindingName(pattern: unknown): string | null {
@@ -236,8 +267,85 @@ function collectBlockRequireBindings(block: AstNode, scope: Scope): void {
 	}
 }
 
-function collectEdits(program: AstNode, importerPath: string): SpecifierEdit[] {
-	const edits: SpecifierEdit[] = [];
+interface AnalyzeContext {
+	source: string;
+	importerPath: string;
+	isModule: boolean;
+	edits: SpecifierEdit[];
+	needsCjsWrapper: boolean;
+	deps: string[];
+}
+
+function recordImportSpecifier(literal: AstNode | null, ctx: AnalyzeContext): void {
+	const range = stringLiteralRange(literal);
+	if (!range) return;
+	if (isBareSpecifier(range.specifier)) {
+		const resolved = resolveInstalledPackageModule(range.specifier, path.dirname(ctx.importerPath), "import");
+		if (!resolved) return;
+		ctx.edits.push({ start: range.start, end: range.end, text: specifierText(resolved) });
+		ctx.deps.push(resolved);
+		return;
+	}
+	if (isLocalPathSpecifier(range.specifier)) {
+		const resolved = resolveRelativeSpecifier(range.specifier, ctx.importerPath);
+		if (resolved) ctx.deps.push(resolved);
+	}
+}
+
+function recordRequireCall(call: AstNode, callee: AstNode, args: AstNode[], ctx: AnalyzeContext): void {
+	const range = stringLiteralRange(args[0] ?? null);
+	if (!range) return;
+	if (args.length !== 1) return;
+	if (typeof call.start !== "number" || typeof call.end !== "number") return;
+	if (typeof callee.start !== "number" || typeof callee.end !== "number") return;
+
+	if (isBareSpecifier(range.specifier)) {
+		const resolved = resolveInstalledPackageModule(range.specifier, path.dirname(ctx.importerPath), "require");
+		if (!resolved) return;
+		ctx.deps.push(resolved);
+		if (ctx.isModule) {
+			const calleeText = ctx.source.slice(callee.start, callee.end);
+			ctx.edits.push({
+				start: call.start,
+				end: call.end,
+				text: `globalThis.${COMPILED_REQUIRE_GLOBAL}(${calleeText}, ${specifierText(resolved)})`,
+			});
+		} else {
+			ctx.edits.push({ start: range.start, end: range.end, text: specifierText(resolved) });
+			ctx.needsCjsWrapper = true;
+		}
+		return;
+	}
+	if (isLocalPathSpecifier(range.specifier)) {
+		const resolved = resolveRelativeSpecifier(range.specifier, ctx.importerPath);
+		if (!resolved) return;
+		const depKind = preparePackageFile(resolved);
+		if (depKind !== "cjs") return;
+		if (ctx.isModule) {
+			const calleeText = ctx.source.slice(callee.start, callee.end);
+			const argText = ctx.source.slice(range.start, range.end);
+			ctx.edits.push({
+				start: call.start,
+				end: call.end,
+				text: `globalThis.${COMPILED_REQUIRE_GLOBAL}(${calleeText}, ${argText})`,
+			});
+		} else {
+			ctx.needsCjsWrapper = true;
+		}
+	}
+}
+
+function recordRequireResolveCall(args: AstNode[], ctx: AnalyzeContext): void {
+	if (args.length !== 1) return;
+	const range = stringLiteralRange(args[0] ?? null);
+	if (!range || !isBareSpecifier(range.specifier)) return;
+	const resolved = resolveInstalledPackageModule(range.specifier, path.dirname(ctx.importerPath), "require");
+	if (!resolved) return;
+	ctx.edits.push({ start: range.start, end: range.end, text: specifierText(resolved) });
+}
+
+function analyzeProgram(program: AstNode, source: string, importerPath: string, isModule: boolean): AnalysisResult {
+	const ctx: AnalyzeContext = { source, importerPath, isModule, edits: [], needsCjsWrapper: false, deps: [] };
 	const root: Scope = { parent: null, shadowsRequire: false, requireNames: new Set() };
 	for (const statement of nodeList(program, "body")) {
 		if (statement.type !== "ImportDeclaration") continue;
@@ -245,18 +353,18 @@ function collectEdits(program: AstNode, importerPath: string): SpecifierEdit[] {
 			if (patternBindsRequire(nodeField(specifier, "local"))) root.shadowsRequire = true;
 		}
 	}
-	walk(program, root, importerPath, edits);
-	return edits;
+	walk(program, root, ctx);
+	return { edits: ctx.edits, needsCjsWrapper: ctx.needsCjsWrapper, deps: ctx.deps };
 }
 
-function walk(node: unknown, scope: Scope, importerPath: string, edits: SpecifierEdit[]): void {
+function walk(node: unknown, scope: Scope, ctx: AnalyzeContext): void {
 	if (!isNode(node)) return;
 	if (isFunction(node)) {
-		walkFunction(node, scope, importerPath, edits);
+		walkFunction(node, scope, ctx);
 		return;
 	}
 	if (node.type === "Program" || node.type === "BlockStatement" || node.type === "StaticBlock") {
-		walkBlock(node, scope, importerPath, edits);
+		walkBlock(node, scope, ctx);
 		return;
 	}
 	if (node.type === "CatchClause") {
@@ -265,11 +373,11 @@ function walk(node: unknown, scope: Scope, importerPath: string, edits: Specifie
 			shadowsRequire: patternBindsRequire(nodeField(node, "param")),
 			requireNames: new Set(),
 		};
-		walk(nodeField(node, "body"), inner, importerPath, edits);
+		walk(nodeField(node, "body"), inner, ctx);
 		return;
 	}
-	recordNode(node, scope, importerPath, edits);
-	for (const child of nodeChildren(node)) walk(child, scope, importerPath, edits);
+	recordNode(node, scope, ctx);
+	for (const child of nodeChildren(node)) walk(child, scope, ctx);
 }
 
 function isFunction(node: AstNode): boolean {
@@ -283,7 +391,7 @@ function isFunction(node: AstNode): boolean {
 	);
 }
 
-function walkFunction(node: AstNode, scope: Scope, importerPath: string, edits: SpecifierEdit[]): void {
+function walkFunction(node: AstNode, scope: Scope, ctx: AnalyzeContext): void {
 	const inner: Scope = { parent: scope, shadowsRequire: false, requireNames: new Set() };
 	if (node.type === "FunctionDeclaration" && patternBindsRequire(nodeField(node, "id"))) {
 		scope.shadowsRequire = true;
@@ -296,14 +404,14 @@ function walkFunction(node: AstNode, scope: Scope, importerPath: string, edits: 
 	}
 	const body = nodeField(node, "body");
 	if (body?.type === "BlockStatement") markHoistedRequire(body, inner);
-	walk(body, inner, importerPath, edits);
+	walk(body, inner, ctx);
 }
 
-function walkBlock(node: AstNode, scope: Scope, importerPath: string, edits: SpecifierEdit[]): void {
+function walkBlock(node: AstNode, scope: Scope, ctx: AnalyzeContext): void {
 	const inner: Scope =
 		node.type === "Program" ? scope : { parent: scope, shadowsRequire: false, requireNames: new Set() };
 	collectBlockRequireBindings(node, inner);
-	for (const statement of nodeList(node, "body")) walk(statement, inner, importerPath, edits);
+	for (const statement of nodeList(node, "body")) walk(statement, inner, ctx);
 }
 
 function markHoistedRequire(node: AstNode, functionScope: Scope): void {
@@ -330,25 +438,33 @@ function markHoistedRequire(node: AstNode, functionScope: Scope): void {
 	}
 }
 
-function recordNode(node: AstNode, scope: Scope, importerPath: string, edits: SpecifierEdit[]): void {
-	if (
-		node.type === "ImportDeclaration" ||
-		node.type === "ExportNamedDeclaration" ||
-		node.type === "ExportAllDeclaration" ||
-		node.type === "ImportExpression"
-	) {
-		recordSpecifier(nodeField(node, "source"), importerPath, "import", edits);
+function recordNode(node: AstNode, scope: Scope, ctx: AnalyzeContext): void {
+	if (node.type === "ImportDeclaration") {
+		if (node.importKind !== "type") recordImportSpecifier(nodeField(node, "source"), ctx);
+		return;
+	}
+	if (node.type === "ExportNamedDeclaration" || node.type === "ExportAllDeclaration") {
+		if (node.exportKind !== "type") recordImportSpecifier(nodeField(node, "source"), ctx);
+		return;
+	}
+	if (node.type === "ImportExpression") {
+		recordImportSpecifier(nodeField(node, "source"), ctx);
 		return;
 	}
 	if (node.type !== "CallExpression") return;
 	const callee = nodeField(node, "callee");
+	if (!callee) return;
 	const args = nodeList(node, "arguments");
 	if (isRequireCallee(callee, scope)) {
-		recordSpecifier(args[0] ?? null, importerPath, "require", edits);
+		recordRequireCall(node, callee, args, ctx);
 		return;
 	}
-	if (callee?.type === "CallExpression" && isCreateRequireCallee(nodeField(callee, "callee"))) {
-		recordSpecifier(args[0] ?? null, importerPath, "require", edits);
+	if (callee.type === "CallExpression" && isCreateRequireCallee(nodeField(callee, "callee"))) {
+		recordRequireCall(node, callee, args, ctx);
+		return;
+	}
+	if (isRequireResolveCallee(callee, scope)) {
+		recordRequireResolveCall(args, ctx);
 	}
 }
 
@@ -383,27 +499,39 @@ function applyEdits(source: string, edits: readonly SpecifierEdit[]): string {
 	return rewritten;
 }
 
-function rewriteSource(source: string, importerPath: string, pinRelatives: boolean): string {
-	// `export { x } from "pkg"` contains neither `import` nor `require`.
-	if (!source.includes("import") && !source.includes("require") && !source.includes(" from ")) return source;
-	const previous = pinRelativeSpecifiers;
-	pinRelativeSpecifiers = pinRelatives;
-	try {
-		const program = parsePackageSource(source, importerPath);
-		if (!program) return source;
-		return applyEdits(source, collectEdits(program, importerPath));
-	} finally {
-		pinRelativeSpecifiers = previous;
+function containsImportMeta(node: unknown): boolean {
+	if (!isNode(node)) return false;
+	if (node.type === "MetaProperty") {
+		const meta = nodeField(node, "meta");
+		const property = nodeField(node, "property");
+		if (meta?.name === "import" && property?.name === "meta") return true;
 	}
+	for (const child of nodeChildren(node)) {
+		if (containsImportMeta(child)) return true;
+	}
+	return false;
 }
 
-function packageIsModule(filename: string, source: string): boolean {
+function hasRuntimeModuleSyntax(program: AstNode): boolean {
+	for (const statement of nodeList(program, "body")) {
+		if (statement.type === "ImportDeclaration" && statement.importKind !== "type") return true;
+		if (
+			(statement.type === "ExportNamedDeclaration" ||
+				statement.type === "ExportAllDeclaration" ||
+				statement.type === "ExportDefaultDeclaration") &&
+			statement.exportKind !== "type"
+		) {
+			return true;
+		}
+	}
+	return containsImportMeta(program);
+}
+
+function packageIsModule(filename: string, program: AstNode): boolean {
 	const extension = path.extname(filename).toLowerCase();
 	if (extension === ".mjs" || extension === ".mts") return true;
 	if (extension === ".cjs" || extension === ".cts") return false;
-	const program = parsePackageSource(source, filename);
-	if (program?.sourceType === "module") return true;
-	if (program?.sourceType === "script") return false;
+	if (hasRuntimeModuleSyntax(program)) return true;
 	return nearestPackageType(filename) === "module";
 }
 
@@ -414,7 +542,8 @@ function nearestPackageType(filename: string): string | undefined {
 			const parsed: unknown = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8"));
 			if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
 				const type = (parsed as { type?: unknown }).type;
-				if (typeof type === "string") return type;
+				// The nearest manifest defines package scope even when it omits `type`.
+				return typeof type === "string" ? type : undefined;
 			}
 		} catch {
 			// Keep walking when this directory has no manifest.
@@ -425,66 +554,247 @@ function nearestPackageType(filename: string): string | undefined {
 	}
 }
 
-function tempExtension(filename: string, module: boolean): string {
-	const extension = path.extname(filename).toLowerCase();
-	if (extension === ".ts" || extension === ".tsx" || extension === ".mts" || extension === ".cts") return extension;
-	return module ? ".mjs" : ".cjs";
+function compileCommonJsSource(source: string, filename: string): string {
+	const withoutShebang = source.replace(/^#![^\r\n]*/, "");
+	const loader = bunLoaderForPath(filename);
+	if (loader === "js") return withoutShebang;
+	let transpiler = transpilers.get(loader);
+	if (!transpiler) {
+		transpiler = new Bun.Transpiler({ loader });
+		transpilers.set(loader, transpiler);
+	}
+	return transpiler.transformSync(withoutShebang);
+}
+
+function toModuleNamespace(moduleExports: unknown): Record<string, unknown> {
+	const namespace: Record<string, unknown> = Object.create(null);
+	namespace.default = moduleExports;
+	if ((typeof moduleExports === "object" && moduleExports !== null) || typeof moduleExports === "function") {
+		for (const key of Object.getOwnPropertyNames(moduleExports)) {
+			if (key !== "default") namespace[key] = Reflect.get(moduleExports, key);
+		}
+	}
+	return namespace;
+}
+
+function registerLoadHook(
+	kind: "esm" | "cjs",
+	paths: readonly string[],
+	onLoad: (args: Bun.OnLoadArgs) => Bun.OnLoadResult,
+): void {
+	const newPaths = paths.filter(candidate => !hookedPaths.has(candidate));
+	if (newPaths.length === 0) return;
+	for (const candidate of newPaths) hookedPaths.add(candidate);
+	const alternation = newPaths.map(candidate => RegExp.escape(candidate)).join("|");
+	const filter = new RegExp(`^(?:${alternation})$`);
+	Bun.plugin({
+		name: `omp:eval-js-pkg-${kind}:${Bun.hash(newPaths.join("\0")).toString(36)}`,
+		setup(build) {
+			build.onLoad({ filter, namespace: "file" }, onLoad);
+		},
+	});
+}
+
+function evaluateCompiledCommonJs(modulePath: string): unknown {
+	const realPath = realpathOrSelf(modulePath);
+	const definition = cjsDefinitions.get(modulePath) ?? cjsDefinitions.get(realPath);
+	if (!definition) {
+		throw new Error(`Missing compiled CommonJS package definition: ${modulePath}`);
+	}
+	const nativeRequire = createRequire(definition.filename);
+	const cacheKey = definition.filename;
+	const existing = nativeRequire.cache[cacheKey];
+	if (existing) return existing.exports;
+
+	const moduleRecord = {
+		id: definition.filename,
+		filename: definition.filename,
+		path: definition.dirname,
+		exports: {},
+		require: nativeRequire,
+		loaded: false,
+		children: [],
+		paths: [],
+	} as unknown as NodeJS.Module;
+	// Register before executing so circular requires observe partial exports and
+	// `delete require.cache[file]` invalidates this entry normally.
+	nativeRequire.cache[cacheKey] = moduleRecord;
+
+	const resolveWithManifest = Object.assign(
+		(id: string, options?: { paths?: string[] }) => {
+			if (isBareSpecifier(id) && !options?.paths) {
+				const resolved = resolveInstalledPackageModule(id, definition.dirname, "require");
+				if (resolved) return resolved;
+			}
+			return nativeRequire.resolve(id, options);
+		},
+		{ paths: (request: string) => nativeRequire.resolve.paths(request) },
+	);
+	const graphRequire = Object.assign(
+		(id: string) => {
+			if (isBareSpecifier(id)) {
+				const resolved = resolveInstalledPackageModule(id, definition.dirname, "require");
+				if (resolved) return requireCompiledPackageTarget(nativeRequire, resolved);
+			}
+			return requireCompiledPackageTarget(nativeRequire, resolveWithManifest(id));
+		},
+		{
+			resolve: resolveWithManifest,
+			cache: nativeRequire.cache,
+			extensions: nativeRequire.extensions,
+			main: nativeRequire.main,
+		},
+	) as NodeJS.Require;
+	moduleRecord.require = graphRequire;
+
+	const execute = new Function("exports", "require", "module", "__filename", "__dirname", definition.source);
+	try {
+		execute.call(
+			moduleRecord.exports,
+			moduleRecord.exports,
+			graphRequire,
+			moduleRecord,
+			definition.filename,
+			definition.dirname,
+		);
+		moduleRecord.loaded = true;
+		return moduleRecord.exports;
+	} catch (error) {
+		delete nativeRequire.cache[cacheKey];
+		throw error;
+	}
+}
+
+function requireFromPackage(req: NodeJS.Require, id: string): unknown {
+	if (typeof id !== "string" || isBareSpecifier(id)) return req(id);
+	return requireCompiledPackageTarget(req, req.resolve(id));
+}
+
+function ensureCompiledRequireRegistered(): void {
+	if (!Reflect.get(globalThis, COMPILED_REQUIRE_GLOBAL)) {
+		Reflect.set(globalThis, COMPILED_REQUIRE_GLOBAL, requireFromPackage);
+	}
+}
+
+ensureCompiledRequireRegistered();
+
+function recordPrepared(filePath: string, realPath: string, kind: PreparedKind): PreparedKind {
+	preparedFiles.set(filePath, kind);
+	preparedFiles.set(realPath, kind);
+	return kind;
+}
+
+function preparePackageFile(filename: string): PreparedKind {
+	const filePath = filesystemPath(filename);
+	if (!filePath || !SOURCE_EXTENSIONS.test(filePath)) return "plain";
+	const realPath = realpathOrSelf(filePath);
+	const cached = preparedFiles.get(filePath) ?? preparedFiles.get(realPath);
+	if (cached) return cached;
+	if (visitingFiles.has(realPath)) return "plain";
+
+	let source: string;
+	try {
+		source = fs.readFileSync(realPath, "utf8");
+	} catch {
+		return "plain";
+	}
+	// `export { x } from "pkg"` contains neither `import` nor `require`.
+	if (!source.includes("import") && !source.includes("require") && !source.includes(" from ")) {
+		return recordPrepared(filePath, realPath, "plain");
+	}
+
+	visitingFiles.add(realPath);
+	try {
+		const program = parsePackageSource(source, realPath);
+		if (!program) return recordPrepared(filePath, realPath, "plain");
+		const isModule = packageIsModule(realPath, program);
+		const analysis = analyzeProgram(program, source, realPath, isModule);
+		for (const dep of analysis.deps) preparePackageFile(dep);
+
+		if (analysis.edits.length === 0 && !analysis.needsCjsWrapper) {
+			return recordPrepared(filePath, realPath, "plain");
+		}
+		const rewritten = analysis.edits.length > 0 ? applyEdits(source, analysis.edits) : source;
+		const paths = filePath === realPath ? [realPath] : [filePath, realPath];
+
+		if (isModule) {
+			const loader = bunLoaderForPath(realPath);
+			for (const entry of paths) esmSources.set(entry, rewritten);
+			registerLoadHook("esm", paths, args => {
+				const contents = esmSources.get(args.path) ?? esmSources.get(realpathOrSelf(args.path)) ?? rewritten;
+				return { contents, loader };
+			});
+			return recordPrepared(filePath, realPath, "esm");
+		}
+
+		const definition: CompiledCommonJsDefinition = {
+			filename: realPath,
+			dirname: path.dirname(realPath),
+			source: compileCommonJsSource(rewritten, realPath),
+		};
+		for (const entry of paths) cjsDefinitions.set(entry, definition);
+		registerLoadHook("cjs", paths, args => {
+			return { exports: toModuleNamespace(evaluateCompiledCommonJs(args.path)), loader: "object" };
+		});
+		return recordPrepared(filePath, realPath, "cjs");
+	} finally {
+		visitingFiles.delete(realPath);
+	}
 }
 
 /**
- * Rewrite bare `import` and `require` calls in an installed package file to the
- * absolute files its dependencies' `package.json` declare, and return that
- * rewritten file. Unchanged files are returned as-is.
- *
- * Bun's compiled resolver ignores those manifests, and its plugin hook does not
- * run for package names without a dot or colon, so the names have to be gone
- * before Bun executes the file. The copy lives outside the package so a moved
- * CommonJS file is still loaded as CommonJS, and relative specifiers are pinned
- * to absolute paths for the same reason.
+ * Prepare an installed package file (and any reachable file that imports bare
+ * packages or requires a rewritten CommonJS file) to run in place under its
+ * original path. Files that only load neighbouring files are left untouched.
  */
-export function rewriteInstalledPackageFile(filename: string): string {
+export function prepareCompiledPackageEntry(filename: string): void {
 	const filePath = filesystemPath(filename);
-	if (!filePath || !isInstalledPackageFile(filePath) || !SOURCE_EXTENSIONS.test(filePath)) return filename;
-	const cached = rewrittenFiles.get(filePath);
-	if (cached) return cached;
-	let source: string;
-	try {
-		source = fs.readFileSync(filePath, "utf8");
-	} catch {
-		return filename;
-	}
-	const module = packageIsModule(filePath, source);
-	const contents = rewriteSource(source, filePath, true);
-	if (contents === source) {
-		rewrittenFiles.set(filePath, filePath);
-		return filePath;
-	}
-	const dir = path.join(os.tmpdir(), "omp-eval-pkg");
-	fs.mkdirSync(dir, { recursive: true });
-	const dest = path.join(dir, `${Bun.hash(filePath).toString(16)}${tempExtension(filePath, module)}`);
-	fs.writeFileSync(dest, contents);
-	rewrittenFiles.set(filePath, dest);
-	return dest;
+	if (!filePath || !isInstalledPackageFile(filePath) || !SOURCE_EXTENSIONS.test(filePath)) return;
+	ensureCompiledRequireRegistered();
+	preparePackageFile(filePath);
+}
+
+/**
+ * Load a resolved `require()` target, evaluating rewritten CommonJS package
+ * files directly so callers receive `module.exports` instead of Bun's module
+ * namespace wrapper.
+ */
+export function requireCompiledPackageTarget(req: NodeJS.Require, resolved: string): unknown {
+	const filePath = filesystemPath(resolved);
+	if (!filePath || !SOURCE_EXTENSIONS.test(filePath)) return req(resolved);
+	const realPath = realpathOrSelf(filePath);
+	const kind = isKnownPackageFile(filePath) ? preparePackageFile(filePath) : (preparedFiles.get(realPath) ?? "plain");
+	if (kind === "cjs") return evaluateCompiledCommonJs(realPath);
+	return req(resolved);
 }
 
 /**
  * In a compiled binary Bun's resolver only finds `<pkg>/index.js` for bare
  * specifiers imported from the real filesystem and ignores `exports`/`main`
- * (Bun #1763). Rewrite package files before they run, and resolve dotted names
- * the plugin hook does see.
+ * (Bun #1763). Prepare package files to run rewritten code in place under their
+ * original paths, and resolve dotted names the plugin hook does see.
  */
 export function installCompiledPackageResolver(): void {
 	if (installed || !isCompiledBinary()) return;
 	installed = true;
+	ensureCompiledRequireRegistered();
 	Bun.plugin({
 		name: "omp:eval-js-package-entry",
 		setup(build) {
 			build.onResolve({ filter: /.*/ }, args => {
 				if (resolvingPackageFile) return undefined;
 				const filename = filesystemPath(args.path);
-				if (filename && isInstalledPackageFile(filename) && SOURCE_EXTENSIONS.test(filename)) {
-					const rewritten = rewriteInstalledPackageFile(filename);
-					if (rewritten !== filename) return { path: rewritten };
+				if (filename && isKnownPackageFile(filename) && SOURCE_EXTENSIONS.test(filename)) {
+					preparePackageFile(filename);
+					return undefined;
+				}
+				if (args.importer && isLocalPathSpecifier(args.path)) {
+					const importer = filesystemPath(args.importer);
+					if (importer && isKnownPackageFile(importer)) {
+						const resolved = resolveRelativeSpecifier(args.path, importer);
+						if (resolved && SOURCE_EXTENSIONS.test(resolved)) preparePackageFile(resolved);
+					}
+					return undefined;
 				}
 				if (!args.importer || !isBareSpecifier(args.path)) return undefined;
 				const baseDir = filesystemPath(args.importer);
@@ -492,7 +802,9 @@ export function installCompiledPackageResolver(): void {
 				const kind: PackageModuleKind =
 					args.kind === "require-call" || args.kind === "require-resolve" ? "require" : "import";
 				const resolved = resolveInstalledPackageModule(args.path, path.dirname(baseDir), kind);
-				return resolved ? { path: rewriteInstalledPackageFile(resolved), namespace: "file" } : undefined;
+				if (!resolved) return undefined;
+				preparePackageFile(resolved);
+				return { path: resolved, namespace: "file" };
 			});
 		},
 	});
