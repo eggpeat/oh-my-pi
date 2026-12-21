@@ -111,6 +111,7 @@ interface PendingExecution {
 	stdinRequested: boolean;
 	kernelKilled: boolean;
 	settled: boolean;
+	started: boolean;
 	escalationTimer?: NodeJS.Timeout;
 	finalize?: () => void;
 }
@@ -294,6 +295,7 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 			timedOut: false,
 			stdinRequested: false,
 			settled: false,
+			started: false,
 			kernelKilled: false,
 		};
 		this.#pending.set(msgId, pending);
@@ -329,7 +331,7 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 			}
 			const interruptPayload = this.#options.interruptPayload?.(msgId);
 			if (interruptPayload) void this.#writeLine(interruptPayload).catch(() => {});
-			void this.interrupt();
+			if (!interruptPayload || pending.started) void this.interrupt();
 			const escalation = setTimeout(() => {
 				if (pending.settled) return;
 				logger.warn(`${this.#options.languageName} runner did not respond to SIGINT; terminating subprocess`, {
@@ -599,6 +601,7 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 
 		switch (frame.type) {
 			case "started":
+				pending.started = true;
 				return;
 			case "stdout":
 			case "stderr": {

@@ -1,4 +1,7 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
+import * as path from "node:path";
+import { PythonKernel } from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { type PyRunner, pythonPath, type RunnerFrame, spawnRunner, stdoutOf } from "../../helpers/codingagen-18";
 
 // The Windows native-import regression below needs a real native extension to trigger the
@@ -13,6 +16,25 @@ const numpyAvailable = (() => {
 	}
 })();
 const posix = process.platform !== "win32";
+
+async function waitForFile(filePath: string, timeoutMs = 5_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (!(await Bun.file(filePath).exists())) {
+		if (Date.now() > deadline) throw new Error(`Timed out waiting for ${filePath}`);
+		await Bun.sleep(10);
+	}
+}
+
+function blockerCode(startedFile: string, releaseFile: string): string {
+	return [
+		"import pathlib, time",
+		`pathlib.Path(${JSON.stringify(startedFile)}).write_text('1')`,
+		`release = pathlib.Path(${JSON.stringify(releaseFile)})`,
+		"deadline = time.monotonic() + 10",
+		"while not release.exists() and time.monotonic() < deadline:",
+		"    time.sleep(0.01)",
+	].join("\n");
+}
 
 /** Done frames of `ids`, in the order the runner settles them. */
 async function doneOrder(runner: PyRunner, ids: string[]): Promise<RunnerFrame[]> {
@@ -98,33 +120,160 @@ describe("Python runner request dispatch", () => {
 		// A NUL byte makes `os.chdir` raise ValueError: a setup error (a missing cwd only warns).
 		runner.send({ id: "setup-err", code: "seed = 0", cwd: "/tmp/omp\u0000setup-err" });
 		runner.send({ id: "setup-err", type: "interrupt" });
-		runner.send({ id: "release", type: "tool", op: "call", name: "release", args: {} });
 
-		const ids = ["hold", "aborted", "setup-err", "release"];
-		const errors: RunnerFrame[] = [];
-		const dones = new Map<string, RunnerFrame>();
-		while (dones.size < ids.length) {
-			const frame = await runner.nextFrame();
-			if (frame.type === "error" && frame.id === "aborted") errors.push(frame);
-			if (frame.type === "done" && frame.id && ids.includes(frame.id)) dones.set(frame.id, frame);
+		// Queued cells must settle before `hold` is released, without emitting `started`,
+		// running setup (including `setup-err`'s invalid cwd), or advancing `executionCount`.
+		const queuedIds = ["aborted", "setup-err"];
+		const queuedStarted: string[] = [];
+		const queuedErrors = new Map<string, RunnerFrame[]>();
+		const queuedDones = new Map<string, RunnerFrame>();
+		const deadline = Promise.withResolvers<never>();
+		const deadlineTimer = setTimeout(
+			() => deadline.reject(new Error("queued interrupted cells did not settle while hold blocked the main thread")),
+			2_000,
+		);
+		try {
+			await Promise.race([
+				(async () => {
+					while (queuedDones.size < queuedIds.length) {
+						const frame = await runner.nextFrame();
+						if (!frame.id || !queuedIds.includes(frame.id)) continue;
+						if (frame.type === "started") queuedStarted.push(frame.id);
+						if (frame.type === "error") {
+							const list = queuedErrors.get(frame.id) ?? [];
+							list.push(frame);
+							queuedErrors.set(frame.id, list);
+						}
+						if (frame.type === "done") queuedDones.set(frame.id, frame);
+					}
+				})(),
+				deadline.promise,
+			]);
+		} finally {
+			clearTimeout(deadlineTimer);
 		}
-		expect(dones.get("hold")).toMatchObject({ status: "ok", cancelled: false });
-		expect(errors).toEqual([
-			expect.objectContaining({
-				type: "error",
-				id: "aborted",
-				ename: "KeyboardInterrupt",
-				evalue: "Execution interrupted",
-			}),
+		expect(queuedStarted).toEqual([]);
+		for (const id of queuedIds) {
+			expect(queuedErrors.get(id)).toEqual([
+				expect.objectContaining({
+					type: "error",
+					id,
+					ename: "KeyboardInterrupt",
+					evalue: "Execution interrupted",
+				}),
+			]);
+			expect(queuedDones.get(id)).toMatchObject({ status: "error", cancelled: true, executionCount: 2 });
+		}
+
+		runner.send({ id: "release", type: "tool", op: "call", name: "release", args: {} });
+		const [firstDone, secondDone] = await doneOrder(runner, ["hold", "release"]);
+		const afterRelease = new Map([
+			[firstDone.id, firstDone],
+			[secondDone.id, secondDone],
 		]);
-		expect(dones.get("aborted")).toMatchObject({ status: "error", cancelled: true });
-		expect(dones.get("setup-err")).toMatchObject({ status: "error", cancelled: false });
+		expect(afterRelease.get("hold")).toMatchObject({ status: "ok", cancelled: false, executionCount: 2 });
+		expect(afterRelease.get("release")).toMatchObject({ status: "ok" });
 
 		// Neither id may linger in `_STATE.interrupt_ids`: reusing them runs normally.
-		expect((await runner.cell("setup", "seed += 1")).at(-1)).toMatchObject({ status: "ok", cancelled: false });
-		expect((await runner.cell("setup-err", "seed += 2")).at(-1)).toMatchObject({ status: "ok", cancelled: false });
-		expect((await runner.cell("verify", "assert seed == 44")).at(-1)?.status).toBe("ok");
+		expect((await runner.cell("setup", "seed += 1")).at(-1)).toMatchObject({
+			status: "ok",
+			cancelled: false,
+			executionCount: 3,
+		});
+		expect((await runner.cell("setup-err", "seed += 2")).at(-1)).toMatchObject({
+			status: "ok",
+			cancelled: false,
+			executionCount: 4,
+		});
+		expect((await runner.cell("verify", "assert seed == 44")).at(-1)).toMatchObject({
+			status: "ok",
+			executionCount: 5,
+		});
 	});
+
+	it.skipIf(!posix)(
+		"settles a cancelled queued PythonKernel cell while another cell blocks the main thread without killing the kernel",
+		async () => {
+			using tempDir = TempDir.createSync("py-kernel-queued-cancel-");
+			const startedFile = path.join(tempDir.path(), "started");
+			const releaseFile = path.join(tempDir.path(), "release");
+			const kernel = await PythonKernel.start({
+				cwd: tempDir.path(),
+				...(Bun.env.PYTHON ? { interpreter: Bun.env.PYTHON } : {}),
+			});
+			try {
+				expect((await kernel.execute("kept = 41")).status).toBe("ok");
+				const blocker = kernel.execute(blockerCode(startedFile, releaseFile));
+				await waitForFile(startedFile);
+
+				const interruptSpy = vi.spyOn(kernel, "interrupt");
+				const controller = new AbortController();
+				const queued = kernel.execute("kept = 0", { signal: controller.signal });
+				controller.abort();
+
+				const queuedResult = await queued;
+				expect(queuedResult).toMatchObject({ status: "error", cancelled: true, kernelKilled: false });
+				expect(interruptSpy).not.toHaveBeenCalled();
+				expect(kernel.isAlive()).toBe(true);
+
+				await Bun.write(releaseFile, "go");
+				expect(await blocker).toMatchObject({ status: "ok", cancelled: false });
+				expect(await kernel.execute("assert kept == 41")).toMatchObject({ status: "ok", cancelled: false });
+			} finally {
+				await kernel.shutdown();
+			}
+		},
+		15_000,
+	);
+
+	it("serializes PythonKernel cells on Windows and cancels queued cells without interrupting the active cell", async () => {
+		using tempDir = TempDir.createSync("py-kernel-win-queue-");
+		const startedFile = path.join(tempDir.path(), "started");
+		const releaseFile = path.join(tempDir.path(), "release");
+		const kernel = await PythonKernel.start({
+			cwd: tempDir.path(),
+			...(Bun.env.PYTHON ? { interpreter: Bun.env.PYTHON } : {}),
+		});
+		const platform = Object.getOwnPropertyDescriptor(process, "platform");
+		if (!platform) throw new Error("process.platform descriptor is unavailable");
+		try {
+			expect((await kernel.execute("kept = 41")).status).toBe("ok");
+			Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+
+			const interruptSpy = vi.spyOn(kernel, "interrupt");
+			const blocker = kernel.execute(blockerCode(startedFile, releaseFile));
+			await waitForFile(startedFile);
+
+			const controller = new AbortController();
+			const abortedQueued = kernel.execute("kept = 0", { signal: controller.signal });
+			controller.abort();
+			const timedOutQueued = kernel.execute("kept = 0", { timeoutMs: 50 });
+			const trailing = kernel.execute("kept += 1");
+
+			expect(await abortedQueued).toMatchObject({
+				status: "ok",
+				cancelled: true,
+				timedOut: false,
+				kernelKilled: false,
+			});
+			expect(await timedOutQueued).toMatchObject({
+				status: "ok",
+				cancelled: true,
+				timedOut: true,
+				kernelKilled: false,
+			});
+			expect(interruptSpy).not.toHaveBeenCalled();
+			expect(kernel.isAlive()).toBe(true);
+
+			await Bun.write(releaseFile, "go");
+			expect(await blocker).toMatchObject({ status: "ok", cancelled: false });
+			expect(await trailing).toMatchObject({ status: "ok", cancelled: false });
+			expect(await kernel.execute("assert kept == 42")).toMatchObject({ status: "ok", cancelled: false });
+		} finally {
+			Object.defineProperty(process, "platform", platform);
+			await kernel.shutdown();
+		}
+	}, 15_000);
 
 	it("runs a cell whose session cwd no longer exists, with a warning", async () => {
 		await using runner = spawnRunner();
