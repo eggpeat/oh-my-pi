@@ -2998,6 +2998,45 @@ describe("lsp regressions", () => {
 		expect(output).not.toContain("stale-v1");
 	});
 
+	it("does not fall back to older-version cached diagnostics when refreshing fails", async () => {
+		const filePath = path.join(cwd, "example.ts");
+		await Bun.write(filePath, "const a = 1;\n");
+		const uri = fileToUri(filePath);
+		const realSleep = Bun.sleep;
+		let now = Date.now();
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		vi.spyOn(Bun, "sleep").mockImplementation(((ms: number) => {
+			now += ms;
+			return realSleep(0);
+		}) as typeof Bun.sleep);
+
+		useServers({ fake: { ...FAKE_TS, isLinter: true } });
+		const server = fakeServer({ codeActionProvider: true, diagnosticProvider: true }, (message, srv) => {
+			if (message.method === "textDocument/diagnostic") {
+				srv.send({ id: message.id, error: { code: -32603, message: "diagnostics failed" } });
+			} else if (message.method === "textDocument/codeAction") {
+				const params = message.params as { context: { diagnostics: Diagnostic[] } };
+				srv.reply(
+					message,
+					params.context.diagnostics.map(item => ({ title: `Fix ${item.message}`, kind: "quickfix" })),
+				);
+			} else return false;
+			return true;
+		});
+
+		const client = await startClient({ isLinter: true });
+		await lspClient.ensureFileOpen(client, filePath);
+		client.openFiles.get(uri)!.version = 2;
+		client.diagnostics.set(uri, { diagnostics: [diag("stale-v1", 0)], version: 1 });
+
+		const output = await runLsp({ action: "code_actions", file: filePath, line: 1 });
+		expect(server.messages("textDocument/diagnostic")).toHaveLength(1);
+		expect(output).toBe("No code actions available");
+		expect(server.messages("textDocument/codeAction").at(-1)?.params).toMatchObject({
+			context: { diagnostics: [] },
+		});
+	});
+
 	// LSP §3.16.2: documentChanges run in declared order, so text edits queued before a rename land first.
 	it.each([
 		{
