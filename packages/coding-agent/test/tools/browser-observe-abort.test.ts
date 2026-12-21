@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "bun:test";
 import { DownloadManager, type BrowserDownload } from "@oh-my-pi/pi-coding-agent/tools/browser/downloads";
+import * as interactions from "@oh-my-pi/pi-coding-agent/tools/browser/interactions";
 import {
 	closeLaunchedBrowser,
 	launchHeadlessBrowser,
@@ -168,6 +169,144 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser operation cancellation", () => {
 					expect(channel.intersectionCount).toBe(0);
 				} finally {
 					releaseFirst.resolve();
+				}
+			});
+		} finally {
+			delete processRecord[channelKey];
+		}
+	}, 45_000);
+
+	it("stops before registering nodes when cancellation lands between snapshot and walk", async () => {
+		const channelKey = `__omp_observe_guard_${crypto.randomUUID()}`;
+		const opTimeout = new AbortController();
+		const processRecord = process as unknown as Record<string, unknown>;
+		processRecord[channelKey] = {
+			abort: () => opTimeout.abort(new DOMException("Timed out", "TimeoutError")),
+		};
+		try {
+			await withWorker(async worker => {
+				const setup = await worker.run("setup", `await page.goto(${JSON.stringify(PAGE)});`);
+				if (!setup.ok) throw new Error(setup.error.message);
+				const originalTimeout = AbortSignal.timeout;
+				let intercepted = false;
+				const timeoutSpy = vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => {
+					if (!intercepted && ms === 4_000) {
+						intercepted = true;
+						return opTimeout.signal;
+					}
+					return originalTimeout(ms);
+				});
+				try {
+					const result = await worker.run(
+						"observe-guard",
+						`
+							const channel = process[${JSON.stringify(channelKey)}];
+							const snapshot = page.accessibility.snapshot.bind(page.accessibility);
+							page.accessibility.snapshot = async (...args) => {
+								const tree = await snapshot(...args);
+								if (tree) {
+									const children = tree.children;
+									let first = true;
+									Object.defineProperty(tree, "children", {
+										configurable: true,
+										get() {
+											if (first) {
+												first = false;
+												channel.abort();
+											}
+											return children;
+										},
+									});
+								}
+								return tree;
+							};
+							try {
+								await tab.observe({ compact: true });
+							} catch {}
+							try {
+								await tab.id(1);
+								return "registered";
+							} catch {
+								return "missing";
+							}
+						`,
+						5_000,
+					);
+					expect(result.ok).toBe(true);
+					if (result.ok) expect(result.payload.returnValue).toBe("missing");
+				} finally {
+					timeoutSpy.mockRestore();
+				}
+			});
+		} finally {
+			delete processRecord[channelKey];
+		}
+	}, 45_000);
+
+	it("rejects a raced helper when its own deadline aborts", async () => {
+		const channelKey = `__omp_raced_abort_${crypto.randomUUID()}`;
+		const started = Promise.withResolvers<void>();
+		const late = Promise.withResolvers<void>();
+		const opTimeout = new AbortController();
+		const processRecord = process as unknown as Record<string, unknown>;
+		processRecord[channelKey] = { started, late };
+		try {
+			await withWorker(async worker => {
+				const setup = await worker.run(
+					"setup",
+					`await page.goto(${JSON.stringify(PAGE)}); return await tab.ariaSnapshot();`,
+				);
+				if (!setup.ok) throw new Error(setup.error.message);
+				const ref = /- button[^\n]*\[ref=(e\d+)\]/.exec(String(setup.payload.returnValue))?.[1];
+				if (!ref) throw new Error("Expected the fixture to expose a button ref");
+				const hoverSpy = vi.spyOn(interactions, "hoverElement").mockResolvedValue(undefined);
+				const originalTimeout = AbortSignal.timeout;
+				let intercepted = false;
+				const timeoutSpy = vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => {
+					if (!intercepted && ms === 4_000) {
+						intercepted = true;
+						return opTimeout.signal;
+					}
+					return originalTimeout(ms);
+				});
+				try {
+					const pending = worker.run(
+						"raced",
+						`
+							const channel = process[${JSON.stringify(channelKey)}];
+							const rawPage = page.mainFrame().page();
+							const evaluateHandle = rawPage.evaluateHandle.bind(rawPage);
+							let held = true;
+							rawPage.evaluateHandle = (...args) => {
+								if (held && args[1] === ${JSON.stringify(ref)}) {
+									held = false;
+									channel.started.resolve();
+									return channel.late.promise.then(() => evaluateHandle(...args));
+								}
+								return evaluateHandle(...args);
+							};
+							return await tab.hover(${JSON.stringify(ref)});
+						`,
+						5_000,
+					);
+					const early = await Promise.race([
+						started.promise.then(() => "started" as const),
+						pending.then(result => ({ result }) as const),
+					]);
+					if (typeof early !== "string") {
+						throw new Error(
+							`Hover ended before its element read: ${early.result.ok ? "success" : early.result.error.message}`,
+						);
+					}
+					opTimeout.abort(new DOMException("Timed out", "TimeoutError"));
+					late.resolve();
+					const result = await pending;
+					expect(result.ok).toBe(false);
+					if (!result.ok) expect(result.error.message).toContain(`tab.hover("${ref}") timed out after 4000ms`);
+				} finally {
+					late.resolve();
+					hoverSpy.mockRestore();
+					timeoutSpy.mockRestore();
 				}
 			});
 		} finally {
