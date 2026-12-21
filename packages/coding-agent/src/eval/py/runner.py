@@ -219,12 +219,9 @@ class _RunnerState:
         self.loop: asyncio.AbstractEventLoop | None = None
         self.active_executions: int = 0
         # In-flight cells by request id (``None`` while queued on the control
-        # channel, then the running ``asyncio.Task``), the request dicts still
-        # queued (so an interrupt can settle that exact request, not a later
-        # cell that reused the id), the ids the host asked to interrupt, and
-        # the tasks cancelled while parked on an ``await``.
+        # channel, then the running ``asyncio.Task``), the ids the host asked
+        # to interrupt, and the tasks cancelled while parked on an ``await``.
         self.executing_tasks: dict[str, asyncio.Task | None] = {}
-        self.queued_requests: dict[str, dict] = {}
         self.interrupt_ids: set[str] = set()
         self.interrupted_tasks: set[asyncio.Task] = set()
         # POSIX reads interrupt requests while cells run, so a SIGINT acts only
@@ -2014,20 +2011,22 @@ class _OffloadedHelperRewriter(ast.NodeTransformer):
         self._comprehension = 0
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
-        return self._sync_scope(node)
+        return self._function_scope(node, body_async=False)
 
     def visit_Lambda(self, node: ast.Lambda) -> ast.AST:
-        return self._sync_scope(node)
+        node.args = self.visit(node.args)
+        node.body = self._body_in_scope(node.body, body_async=False)
+        return node
 
     def visit_ClassDef(self, node: ast.ClassDef) -> ast.AST:
-        return self._sync_scope(node)
+        node.decorator_list = [self.visit(item) for item in node.decorator_list]
+        node.bases = [self.visit(item) for item in node.bases]
+        node.keywords = [self.visit(item) for item in node.keywords]
+        node.body = self._body_in_scope(node.body, body_async=False)
+        return node
 
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> ast.AST:
-        previous = self._async
-        self._async = True
-        self.generic_visit(node)
-        self._async = previous
-        return node
+        return self._function_scope(node, body_async=True)
 
     def visit_ListComp(self, node: ast.ListComp) -> ast.AST:
         return self._comprehension_scope(node)
@@ -2041,14 +2040,28 @@ class _OffloadedHelperRewriter(ast.NodeTransformer):
     def visit_GeneratorExp(self, node: ast.GeneratorExp) -> ast.AST:
         return self._comprehension_scope(node)
 
-    def _sync_scope(self, node: ast.AST) -> ast.AST:
-        previous = self._async
-        self._async = False
-        try:
-            self.generic_visit(node)
-        finally:
-            self._async = previous
+    def _function_scope(
+        self, node: ast.FunctionDef | ast.AsyncFunctionDef, *, body_async: bool
+    ) -> ast.AST:
+        node.decorator_list = [self.visit(item) for item in node.decorator_list]
+        node.args = self.visit(node.args)
+        if node.returns is not None:
+            node.returns = self.visit(node.returns)
+        node.body = self._body_in_scope(node.body, body_async=body_async)
         return node
+
+    def _body_in_scope(self, body: Any, *, body_async: bool) -> Any:
+        prev_async = self._async
+        prev_comp = self._comprehension
+        self._async = body_async
+        self._comprehension = 0
+        try:
+            if isinstance(body, list):
+                return [self.visit(stmt) for stmt in body]
+            return self.visit(body)
+        finally:
+            self._async = prev_async
+            self._comprehension = prev_comp
 
     def _comprehension_scope(self, node: ast.AST) -> ast.AST:
         self._comprehension += 1
@@ -2497,99 +2510,18 @@ def _cancel_parked_cells() -> None:
         task.cancel()
 
 
-# Marks on the request dict, not the id: a later cell may reuse the id before
-# the skipped request's handler runs. The host's JSON never includes these keys.
-_QUEUED_SKIPPED = "_omp_queued_skipped"
-_QUEUED_ACCEPTED = "_omp_queued_accepted"
-_QUEUE_LOCK = threading.Lock()
-
-
-def _queue_cell(req: dict) -> None:
-    """Record a cell as queued before it is handed to the event loop."""
-    rid = str(req.get("id"))
-    with _QUEUE_LOCK:
-        _STATE.executing_tasks[rid] = None
-        _STATE.queued_requests[rid] = req
-
-
-def _claim_queued_request(req: dict) -> bool:
-    """Take ownership of a dequeued cell. False when an interrupt already settled it."""
-    if req.get(_QUEUED_SKIPPED):
-        return False
-    rid = str(req.get("id"))
-    with _QUEUE_LOCK:
-        if req.get(_QUEUED_SKIPPED):
-            return False
-        req[_QUEUED_ACCEPTED] = True
-        if _STATE.queued_requests.get(rid) is req:
-            del _STATE.queued_requests[rid]
-        return True
-
-
-def _forget_execution(rid: str) -> None:
-    with _QUEUE_LOCK:
-        _STATE.executing_tasks.pop(rid, None)
-        _STATE.interrupt_ids.discard(rid)
-
-
-def _emit_queued_cancel(rid: str) -> None:
-    """Settle a cell that never started. The host kills the kernel if this does not arrive."""
-    _emit(
-        {
-            "type": "error",
-            "id": rid,
-            "ename": "KeyboardInterrupt",
-            "evalue": "Execution interrupted",
-            "traceback": ["KeyboardInterrupt: Execution interrupted"],
-        }
-    )
-    _emit(
-        {
-            "type": "done",
-            "id": rid,
-            "status": "error",
-            "executionCount": _STATE.execution_count,
-            "cancelled": True,
-        }
-    )
-
-
 def _request_interrupt(loop: asyncio.AbstractEventLoop, rid: str) -> None:
-    """Interrupt cell ``rid`` from the stdin reader thread.
-
-    A cell that is still queued has no task. Settling it here is the only way
-    it finishes while a sibling blocks the loop; otherwise the host's idle
-    timeout escalates to killing the kernel. A running cell is cancelled, and
-    SIGINT reaches it in sync code. Each interrupt is delivered once.
-    """
-    with _QUEUE_LOCK:
-        if rid not in _STATE.executing_tasks:
-            return
-        task = _STATE.executing_tasks.get(rid)
-        req = _STATE.queued_requests.get(rid)
-        if (
-            task is None
-            and req is not None
-            and not req.get(_QUEUED_ACCEPTED)
-            and not req.get(_QUEUED_SKIPPED)
-        ):
-            req[_QUEUED_SKIPPED] = True
-            _STATE.executing_tasks.pop(rid, None)
-            if _STATE.queued_requests.get(rid) is req:
-                del _STATE.queued_requests[rid]
-            _STATE.interrupt_ids.discard(rid)
-            settle_now = True
-            task = None
-        else:
-            settle_now = False
-            _STATE.interrupt_ids.add(rid)
-            if rid not in _STATE.executing_tasks:
-                _STATE.interrupt_ids.discard(rid)
-                return
-            task = _STATE.executing_tasks.get(rid)
-    if settle_now:
-        _emit_queued_cancel(rid)
+    """Interrupt cell ``rid`` from the stdin reader thread. The signal reaches it
+    in sync code; the queued cancel reaches it if a sibling's sync code holds
+    the main thread; a pending interrupt is held until the named cell registers.
+    Each interrupt is delivered once."""
+    if rid not in _STATE.executing_tasks:
         return
+    _STATE.interrupt_ids.add(rid)
+    if rid not in _STATE.executing_tasks:
+        _STATE.interrupt_ids.discard(rid)
+        return
+    task = _STATE.executing_tasks.get(rid)
     if task is None:
         return
     loop.call_soon_threadsafe(_cancel_parked_cells)
@@ -3073,8 +3005,6 @@ def _handle_memory_request(req: dict) -> None:
 
 
 async def _handle_request_async(req: dict) -> None:
-    if not _claim_queued_request(req):
-        return
     rid = str(req.get("id"))
     token = _CURRENT_RID.set(rid)
     displayed_matplotlib_token = _CURRENT_DISPLAYED_MATPLOTLIB_FIGURE_IDS.set(set())
@@ -3128,13 +3058,10 @@ async def _handle_request_async(req: dict) -> None:
 
         _begin_exec_sigint()
         task = asyncio.current_task()
-        with _QUEUE_LOCK:
-            _STATE.executing_tasks[rid] = task
-            interrupted = rid in _STATE.interrupt_ids
-            if interrupted:
-                _STATE.interrupt_ids.discard(rid)
+        _STATE.executing_tasks[rid] = task
         try:
-            if interrupted:
+            if rid in _STATE.interrupt_ids:
+                _STATE.interrupt_ids.discard(rid)
                 raise KeyboardInterrupt
             await _exec_source_async(
                 transformed,
@@ -3157,7 +3084,8 @@ async def _handle_request_async(req: dict) -> None:
             status = "error"
             _emit_error(rid, exc, source_filename=filename)
         finally:
-            _forget_execution(rid)
+            _STATE.executing_tasks.pop(rid, None)
+            _STATE.interrupt_ids.discard(rid)
             if task in _STATE.interrupted_tasks:
                 _STATE.interrupted_tasks.discard(task)
                 # On Windows cells run on the long-lived serve task; clear the
@@ -3183,7 +3111,8 @@ async def _handle_request_async(req: dict) -> None:
             }
         )
     finally:
-        _forget_execution(rid)
+        _STATE.executing_tasks.pop(rid, None)
+        _STATE.interrupt_ids.discard(rid)
         if _STATE.capture_rid == rid:
             _STATE.capture_rid = None
         _flush_stream_proxies(rid)
@@ -3276,7 +3205,7 @@ def _read_stdin(loop: asyncio.AbstractEventLoop, queue: asyncio.Queue, stdin) ->
             _request_interrupt(loop, str(req.get("id")))
             continue
         if req.get("type") != "exit":
-            _queue_cell(req)
+            _STATE.executing_tasks[str(req.get("id"))] = None
         loop.call_soon_threadsafe(queue.put_nowait, req)
     loop.call_soon_threadsafe(queue.put_nowait, {"type": "exit"})
 
@@ -3327,7 +3256,6 @@ async def _serve_posix(loop: asyncio.AbstractEventLoop, stdin) -> None:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         _STATE.executing_tasks.clear()
-        _STATE.queued_requests.clear()
         _STATE.interrupt_ids.clear()
 
 

@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Python eval `wait()` no longer freezes the kernel, and a cell that times out before it starts is cancelled on its own instead of shutting the kernel down and erasing its variables ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat)).
+- Python eval `wait()` and `await wait()` no longer freeze the kernel, so other cells on the same kernel can run while a handle wait is in progress ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.8.6] - 2026-12-20
 

@@ -91,11 +91,11 @@ describe("Python runner request dispatch", () => {
 		}
 		// A late interrupt for an already-settled cell must be ignored, not stick in `_STATE.interrupt_ids`.
 		runner.send({ id: "setup", type: "interrupt" });
-		// While `hold` blocks the loop, these cells are queued with no task. Their interrupts must settle
-		// them before `hold` releases: the host kills the kernel if a queued cell's interrupt goes unanswered.
+		// While `hold` occupies the main thread, `aborted` and `setup-err` stay queued without a running task
+		// when the reader thread processes their interrupts and then `release`.
 		runner.send({ id: "aborted", code: "seed = 0" });
 		runner.send({ id: "aborted", type: "interrupt" });
-		// A NUL byte makes `os.chdir` raise ValueError once a cell starts. This one must not start.
+		// A NUL byte makes `os.chdir` raise ValueError: a setup error (a missing cwd only warns).
 		runner.send({ id: "setup-err", code: "seed = 0", cwd: "/tmp/omp\u0000setup-err" });
 		runner.send({ id: "setup-err", type: "interrupt" });
 		runner.send({ id: "release", type: "tool", op: "call", name: "release", args: {} });
@@ -103,14 +103,10 @@ describe("Python runner request dispatch", () => {
 		const ids = ["hold", "aborted", "setup-err", "release"];
 		const errors: RunnerFrame[] = [];
 		const dones = new Map<string, RunnerFrame>();
-		const doneOrder: string[] = [];
 		while (dones.size < ids.length) {
 			const frame = await runner.nextFrame();
-			if (frame.type === "error" && (frame.id === "aborted" || frame.id === "setup-err")) errors.push(frame);
-			if (frame.type === "done" && frame.id && ids.includes(frame.id) && !dones.has(frame.id)) {
-				dones.set(frame.id, frame);
-				doneOrder.push(frame.id);
-			}
+			if (frame.type === "error" && frame.id === "aborted") errors.push(frame);
+			if (frame.type === "done" && frame.id && ids.includes(frame.id)) dones.set(frame.id, frame);
 		}
 		expect(dones.get("hold")).toMatchObject({ status: "ok", cancelled: false });
 		expect(errors).toEqual([
@@ -120,18 +116,9 @@ describe("Python runner request dispatch", () => {
 				ename: "KeyboardInterrupt",
 				evalue: "Execution interrupted",
 			}),
-			expect.objectContaining({
-				type: "error",
-				id: "setup-err",
-				ename: "KeyboardInterrupt",
-				evalue: "Execution interrupted",
-			}),
 		]);
 		expect(dones.get("aborted")).toMatchObject({ status: "error", cancelled: true });
-		expect(dones.get("setup-err")).toMatchObject({ status: "error", cancelled: true });
-		// Settled while `hold` still blocked the loop. After the release, `hold` is the last of these to finish.
-		expect(doneOrder.indexOf("aborted")).toBeLessThan(doneOrder.indexOf("hold"));
-		expect(doneOrder.indexOf("setup-err")).toBeLessThan(doneOrder.indexOf("hold"));
+		expect(dones.get("setup-err")).toMatchObject({ status: "error", cancelled: false });
 
 		// Neither id may linger in `_STATE.interrupt_ids`: reusing them runs normally.
 		expect((await runner.cell("setup", "seed += 1")).at(-1)).toMatchObject({ status: "ok", cancelled: false });
