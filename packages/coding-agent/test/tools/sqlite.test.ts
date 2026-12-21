@@ -170,6 +170,24 @@ describe("SQLite tool support", () => {
 		]);
 	});
 
+	it("keeps literal + in q= and where= SQL instead of form-decoding it to a space", () => {
+		expect(parseSqliteSelector("", "q=SELECT a+1 FROM items")).toEqual({ kind: "raw", sql: "SELECT a+1 FROM items" });
+		expect(parseSqliteSelector("", "q=SELECT a+b FROM items")).toEqual({ kind: "raw", sql: "SELECT a+b FROM items" });
+		expect(parseSqliteSelector("", "q=SELECT%20a%2Bb%20FROM%20items")).toEqual({
+			kind: "raw",
+			sql: "SELECT a+b FROM items",
+		});
+		expect(parseSqliteSelector("items", "where=a+1=3")).toEqual({
+			kind: "query",
+			table: "items",
+			limit: 20,
+			offset: 0,
+			order: undefined,
+			where: "a+1=3",
+		});
+		expect(parseSqliteSelector("items", "where=tag='a+b'")).toMatchObject({ kind: "query", where: "tag='a+b'" });
+	});
+
 	it("parses SQLite selectors for row, query, and raw modes", () => {
 		expect(parseSqliteSelector("users:42", "")).toEqual({ kind: "row", table: "users", key: "42" });
 		expect(parseSqliteSelector("users", "limit=2&offset=3&order=created:desc")).toEqual({
@@ -180,8 +198,8 @@ describe("SQLite tool support", () => {
 			order: "created:desc",
 			where: undefined,
 		});
-		expect(parseSqliteSelector("", "q=SELECT+1")).toEqual({ kind: "raw", sql: "SELECT 1" });
-		expect(parseSqliteSelector("", "q=SELECT+1&limit=5&offset=10")).toEqual({
+		expect(parseSqliteSelector("", "q=SELECT%201")).toEqual({ kind: "raw", sql: "SELECT 1" });
+		expect(parseSqliteSelector("", "q=SELECT%201&limit=5&offset=10")).toEqual({
 			kind: "raw",
 			sql: "SELECT 1",
 			page: { limit: 5, offset: 10 },
@@ -196,8 +214,8 @@ describe("SQLite tool support", () => {
 		] as const) {
 			expect(() => parseSqliteSelector("users", query)).toThrow(error);
 		}
-		expect(() => parseSqliteSelector("users", "q=SELECT+1")).toThrow("drop ':users' from the path");
-		expect(() => parseSqliteSelector("", "q=SELECT+1&where=id=1")).toThrow("put 'where' into the SQL");
+		expect(() => parseSqliteSelector("users", "q=SELECT%201")).toThrow("drop ':users' from the path");
+		expect(() => parseSqliteSelector("", "q=SELECT%201&where=id=1")).toThrow("put 'where' into the SQL");
 	});
 
 	it("lists tables by extension or SQLite header, excluding internal tables, and reads other .db files as text", async () => {
@@ -219,8 +237,8 @@ describe("SQLite tool support", () => {
 	it("reads a clean WAL database after its writer removes the sidecar files, query-only", async () => {
 		const walPath = await stampCleanWalDb("clean-wal.sqlite");
 		expect(await read(walPath)).toContain("entries (1 rows)");
-		await expect(read(`${walPath}?q=INSERT+INTO+entries+(value)+VALUES+('mutated')`)).rejects.toThrow();
-		expect(await read(`${walPath}?q=SELECT+COUNT(*)+AS+count+FROM+entries`)).toContain("| 1");
+		await expect(read(`${walPath}?q=INSERT%20INTO%20entries%20(value)%20VALUES%20('mutated')`)).rejects.toThrow();
+		expect(await read(`${walPath}?q=SELECT%20COUNT(*)%20AS%20count%20FROM%20entries`)).toContain("| 1");
 	});
 
 	// Issue #15586: any in-process close of a live database or its `-shm` released the
@@ -368,7 +386,9 @@ describe("SQLite tool support", () => {
 
 	it("rejects mutating raw queries on the readonly connection", async () => {
 		await expect(
-			read(`${sqlitePath}?q=INSERT+INTO+users+(name,email,status,created)+VALUES+('X','x@example.com','active',7)`),
+			read(
+				`${sqlitePath}?q=INSERT%20INTO%20users%20(name,email,status,created)%20VALUES%20('X','x@example.com','active',7)`,
+			),
 		).rejects.toThrow(/readonly/i);
 	});
 
@@ -385,6 +405,27 @@ describe("SQLite tool support", () => {
 		expect(text).toContain("val_1000_end");
 		expect(text).not.toContain("val_1001_end");
 		expect(text).toContain("Output capped at 1000 rows");
+	});
+
+	it("preserves literal + in raw ?q= and table where= queries", async () => {
+		const dbPath = path.join(tmpDir, "plus.sqlite");
+		const db = new Database(dbPath);
+		try {
+			db.run("CREATE TABLE items (a INTEGER, b INTEGER, tag TEXT)");
+			db.prepare("INSERT INTO items VALUES (?, ?, ?)").run(2, 3, "a+b");
+			db.prepare("INSERT INTO items VALUES (?, ?, ?)").run(5, 6, "x+y");
+		} finally {
+			db.close();
+		}
+		expect(await read(`${dbPath}?q=SELECT a+1 FROM items`)).toContain("\n| 3   |");
+		expect(await read(`${dbPath}?q=SELECT a+b FROM items`)).toContain("\n| 5   |");
+		expect(await read(`${dbPath}:items?where=a+1=3`)).toContain("a+b");
+		expect(await read(`${dbPath}:items?where=tag='a+b'`)).toContain("a+b");
+		// The paged continuation hint must round-trip `+` in the raw query.
+		const paged = await read(`${dbPath}?q=SELECT a+1 FROM items&limit=1&offset=0`);
+		const next = /append \?(\S+) to the database path/.exec(paged)?.[1];
+		expect(next).toBeDefined();
+		expect(await read(`${dbPath}?${next}`)).toContain("\n| 6   |");
 	});
 
 	it("pages raw ?q= rows with limit and offset and names the next page", async () => {
@@ -601,6 +642,14 @@ describe("SQLite paged row counts (#17535)", () => {
 		{ kind: "exact", rows: 6, footer: "[5 more rows;" },
 	] as const)("renders the $kind footer", ({ kind, rows, footer }) => {
 		expect(renderTable(["id"], [{ id: 1 }], pageOpts("items", rows, kind, 0, 1))).toContain(footer);
+	});
+
+	it("renders a continuation hint that preserves + in where=", () => {
+		const rendered = renderTable(["id", "tag"], [{ id: 1, tag: "a+b" }], {
+			...pageOpts("items", 2, "exact", 0, 1),
+			where: "tag='a+b'",
+		});
+		expect(rendered).toContain("append :items?limit=1&offset=1&where=tag='a+b' to the database path to continue");
 	});
 });
 

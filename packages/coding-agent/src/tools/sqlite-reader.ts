@@ -156,9 +156,9 @@ function buildAsciiTable(columns: string[], rows: SqliteRow[]): string {
 	return lines.map(fitLine).join("\n");
 }
 
-function parsePage(params: URLSearchParams): { limit: number; offset: number } {
+function parsePage(params: Map<string, string>): { limit: number; offset: number } {
 	const parse = (name: "limit" | "offset", min: number, fallback: number): number => {
-		const value = params.get(name);
+		const value = params.get(name) ?? null;
 		if (value === null || value.trim().length === 0) return fallback;
 		const parsed = Number.parseInt(value, 10);
 		if (Number.isFinite(parsed) && parsed >= min) return parsed;
@@ -337,10 +337,41 @@ export async function isSqliteFile(absolutePath: string): Promise<boolean> {
 	}
 }
 
+/** Percent-decodes a selector value, taking a bare `%` verbatim instead of throwing. */
+function decodeSqliteParam(value: string): string {
+	try {
+		return decodeURIComponent(value);
+	} catch {
+		return value;
+	}
+}
+
+/**
+ * Splits a raw `&`-delimited query string into percent-decoded pairs without form decoding,
+ * so a literal `+` in `q`/`where` SQL survives. First occurrence wins for repeated keys.
+ */
+function parseSqliteQueryParams(queryString: string): Map<string, string> {
+	const params = new Map<string, string>();
+	for (const pair of queryString.split("&")) {
+		if (!pair) continue;
+		const separatorIndex = pair.indexOf("=");
+		const key = decodeSqliteParam(separatorIndex === -1 ? pair : pair.slice(0, separatorIndex));
+		if (!params.has(key)) {
+			params.set(key, decodeSqliteParam(separatorIndex === -1 ? "" : pair.slice(separatorIndex + 1)));
+		}
+	}
+	return params;
+}
+
+/** Inverse of the percent-only decoding in {@link parseSqliteQueryParams}: escaping `%` and `&` round-trips SQL with `+` intact. */
+export function encodeSqliteQueryParam(value: string): string {
+	return value.replaceAll("%", "%25").replaceAll("&", "%26").replaceAll(" ", "%20");
+}
+
 export function parseSqliteSelector(subPath: string, queryString: string): SqliteSelector {
 	const normalizedSubPath = subPath.replace(/^:+/, "").trim();
-	const params = new URLSearchParams(queryString);
-	const rawQuery = params.get("q");
+	const params = parseSqliteQueryParams(queryString);
+	const rawQuery = params.get("q") ?? null;
 
 	if (rawQuery !== null) {
 		if (normalizedSubPath) {
@@ -672,9 +703,9 @@ export function renderTable(
 	const nextOffset = meta.offset + rows.length;
 	const remaining = formatRemainingRows(meta.totalCount, nextOffset);
 	if (remaining === null) return table;
-	const params = new URLSearchParams({ limit: String(meta.limit), offset: String(nextOffset) });
-	if (meta.where !== undefined) params.set("where", meta.where);
-	if (meta.order !== undefined) params.set("order", meta.order);
+	const parts = [`limit=${meta.limit}`, `offset=${nextOffset}`];
+	if (meta.where !== undefined) parts.push(`where=${encodeSqliteQueryParam(meta.where)}`);
+	if (meta.order !== undefined) parts.push(`order=${encodeSqliteQueryParam(meta.order)}`);
 	// Keep the full selector usable even when an encoded filter exceeds the table's width.
-	return `${table}\n${replaceTabs(`[${remaining}; append :${meta.table}?${params} to the database path to continue]`)}`;
+	return `${table}\n${replaceTabs(`[${remaining}; append :${meta.table}?${parts.join("&")} to the database path to continue]`)}`;
 }
