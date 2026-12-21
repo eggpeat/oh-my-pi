@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `streamSimple` and `completeSimple` now forward `fallbackCreditRedemption`, Responses `include` fields, and `providerRetryWait`, and mask fallback-credit tokens in saved HTTP diagnostics ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+
 ## [19.8.5] - 2026-12-20
 
 ### Changed
