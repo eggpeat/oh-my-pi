@@ -36,7 +36,7 @@
 import type { Api, AuthStorage, FetchImpl, Model } from "@oh-my-pi/pi-ai";
 
 import type { Setting } from "../../../config/registry";
-import type { SettingProvenance, Settings } from "../../../config/settings";
+import type { SettingOrigin, Settings } from "../../../config/settings";
 import type { SearchResponse, SearchSource } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
 import type { StructuredQuery } from "../query";
@@ -107,38 +107,52 @@ function findSetting(handle: Setting<string | undefined>, activeSettings: Settin
 	return handle.get(activeSettings) ?? null;
 }
 
-/** Merge precedence of the layers that can supply a setting; a higher rank wins. */
-const LAYER_RANK: Record<SettingProvenance, number> = {
-	default: 0,
-	global: 1,
-	project: 2,
-	overlay: 3,
-	runtime: 4,
-	env: 5,
-};
+/** Normalize a SearXNG endpoint for destination equality, stripping trailing path slashes while keeping query and hash. */
+function normalizeEndpoint(endpoint: string): string | null {
+	try {
+		const url = new URL(endpoint.trim());
+		url.pathname = url.pathname.replace(/\/+$/, "");
+		return url.href;
+	} catch {
+		return null;
+	}
+}
 
-/** Layers that name the host's own SearXNG server: the environment, the user's config, a `--config` file. */
-const HOST_ENDPOINT_LAYERS: ReadonlySet<SettingProvenance> = new Set<SettingProvenance>(["env", "overlay", "global"]);
+/** Resolve the `searxng.endpoint` visible to `origin` (with the same blank-string env fallback as the handle). */
+function trustedEndpointValue(activeSettings: Settings, origin: SettingOrigin | undefined): string | undefined {
+	const raw = activeSettings.trustedRawValue(cfgSearxngEndpoint, origin);
+	if (raw !== undefined && (typeof raw !== "string" || raw.trim() !== "")) {
+		return typeof raw === "string" ? raw : undefined;
+	}
+	return cfgSearxngEndpoint.envValue();
+}
 
 /**
- * A login travels only to the server its own settings name. The source that configured it must be
- * the source of `searxng.endpoint` or a higher-precedence one, whose author saw that endpoint; a
- * layer that replaces the endpoint never inherits the logins configured below it. The environment
- * is the host's: its logins go only to a server the host's own layers name, never to one that a
- * project's settings file or a session override supplies.
+ * A login travels only to the server its own settings name. Each login handle is checked against
+ * the `searxng.endpoint` visible to the exact settings instance and layer that supplied it (or
+ * host-only `global`/`overlay`/env layers for environment logins), skipping project layers for
+ * non-project logins and ignoring child overrides so neither a repository config nor a child
+ * session can redirect an inherited login to another server.
  *
- * @throws SearchProviderError when the endpoint in effect is not the one a login's settings name.
+ * @throws SearchProviderError when the effective endpoint differs from the one a login's settings name.
  */
-function assertLoginsNameEndpoint(activeSettings: Settings, handles: readonly Setting<string | undefined>[]): void {
-	const endpointLayer = cfgSearxngEndpoint.provenance(activeSettings);
+function assertLoginsNameEndpoint(
+	activeSettings: Settings,
+	endpoint: string,
+	handles: readonly Setting<string | undefined>[],
+): void {
+	const target = normalizeEndpoint(endpoint);
 	for (const handle of handles) {
-		const layer = handle.provenance(activeSettings);
-		const trusted =
-			layer === "env" ? HOST_ENDPOINT_LAYERS.has(endpointLayer) : LAYER_RANK[layer] >= LAYER_RANK[endpointLayer];
-		if (trusted) continue;
+		const isEnv = handle.provenance(activeSettings) === "env";
+		const origin = isEnv ? undefined : activeSettings.provenanceSource(handle);
+		if (target !== null && (isEnv || origin !== undefined)) {
+			const trusted = trustedEndpointValue(activeSettings, origin);
+			if (trusted !== undefined && normalizeEndpoint(trusted) === target) continue;
+		}
+		const sourceLabel = isEnv ? "env" : (origin?.layer ?? "default");
 		throw new SearchProviderError(
 			"searxng",
-			`${handle.id} is configured in ${layer} settings, but searxng.endpoint comes from ${endpointLayer} settings. A login is only sent to the server its own settings name: configure ${handle.id} together with searxng.endpoint.`,
+			`${handle.id} is configured in ${sourceLabel} settings for a different server than the effective searxng.endpoint. A login is only sent to the server its own settings name: configure ${handle.id} together with searxng.endpoint.`,
 		);
 	}
 }
@@ -154,7 +168,7 @@ function hasControlCharacters(value: string): boolean {
 }
 
 /** Find SearXNG authentication from settings or environment. Basic auth takes precedence over bearer tokens. */
-function findAuth(activeSettings: Settings): SearXNGAuth | null {
+function findAuth(activeSettings: Settings, endpoint: string): SearXNGAuth | null {
 	const basicUsername = findSetting(cfgSearxngBasicUsername, activeSettings);
 	const basicPassword = findSetting(cfgSearxngBasicPassword, activeSettings);
 	if (basicUsername !== null || basicPassword !== null) {
@@ -169,13 +183,13 @@ function findAuth(activeSettings: Settings): SearXNGAuth | null {
 		if (hasControlCharacters(basicUsername) || hasControlCharacters(basicPassword)) {
 			throw new Error("SearXNG Basic auth credentials must not contain RFC 7617 control characters.");
 		}
-		assertLoginsNameEndpoint(activeSettings, [cfgSearxngBasicUsername, cfgSearxngBasicPassword]);
+		assertLoginsNameEndpoint(activeSettings, endpoint, [cfgSearxngBasicUsername, cfgSearxngBasicPassword]);
 		return { type: "basic", value: buildBasicAuthValue(basicUsername, basicPassword) };
 	}
 
 	const token = findSetting(cfgSearxngToken, activeSettings);
 	if (!token) return null;
-	assertLoginsNameEndpoint(activeSettings, [cfgSearxngToken]);
+	assertLoginsNameEndpoint(activeSettings, endpoint, [cfgSearxngToken]);
 	return { type: "bearer", value: token };
 }
 
@@ -441,7 +455,7 @@ export async function searchSearXNG(params: {
 		);
 	}
 
-	const auth = findAuth(activeSettings);
+	const auth = findAuth(activeSettings, endpoint);
 
 	const categories = cfgSearxngCategories.get(activeSettings) ?? undefined;
 	let language = cfgSearxngLanguage.get(activeSettings) ?? undefined;
