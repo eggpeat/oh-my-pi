@@ -275,7 +275,13 @@ describe("auth-gateway POST /v1/systemone", () => {
 	it("routes OpenRouter Jev image judgments through Decisions without TypeSafe image opt-in", async () => {
 		const harness = await boot();
 		expect(OPENROUTER_JEV.input).toContain("image");
-		const state = { ticket: "payouts" };
+		// Caller-owned state stays intact when images follow it as array parts.
+		const state = {
+			__omp_judgment_images: "caller-owned base key",
+			__omp_judgment_images_1: { retained: true },
+			ticket: "payouts",
+		};
+		const originalState = structuredClone(state);
 		const response = await harness.post("/v1/systemone", {
 			model: OPENROUTER_JEV.id,
 			state,
@@ -292,6 +298,7 @@ describe("auth-gateway POST /v1/systemone", () => {
 			state: [state, { type: "image_url", image_url: { url: `data:image/png;base64,${JEV_PNG}` } }],
 			questions: REQUEST.questions,
 		});
+		expect(state).toEqual(originalState);
 	});
 
 	it("translates embedded images with case-insensitive MIME types and questions to OpenAI Decisions input", async () => {
