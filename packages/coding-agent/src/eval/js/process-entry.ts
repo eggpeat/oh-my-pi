@@ -1,4 +1,5 @@
-import { installCompiledPackageResolver } from "./shared/package-resolver";
+import { isCompiledBinary } from "@oh-my-pi/pi-utils/env";
+import { installCompiledPackageResolver, useBunPackageResolution } from "./shared/package-resolver";
 import { type RejectionInterceptor, WorkerCore } from "./worker-core";
 import type { WorkerInbound, WorkerOutbound } from "./worker-protocol";
 
@@ -10,7 +11,10 @@ export function startJsEvalProcess(
 	},
 	interceptUnhandledRejections: RejectionInterceptor,
 ): void {
-	installCompiledPackageResolver();
+	// Manifest resolution covers Linux and macOS subprocesses and the Worker
+	// fallback; a Windows compiled subprocess keeps Bun's own resolver.
+	if (process.platform === "win32" && isCompiledBinary()) useBunPackageResolution();
+	else installCompiledPackageResolver();
 	new WorkerCore(
 		{
 			send: message => transport.send(message),

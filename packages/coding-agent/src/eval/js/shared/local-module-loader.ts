@@ -3,14 +3,18 @@ import { createRequire, isBuiltin } from "node:module";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as vm from "node:vm";
-import { isCompiledBinary } from "@oh-my-pi/pi-utils/env";
 import {
 	findInstalledPackageDir,
 	isBareSpecifier,
 	isLocalPathSpecifier,
 	resolveInstalledPackageModule,
 } from "@oh-my-pi/pi-utils/package-resolution";
-import { prepareCompiledPackageEntry, requireCompiledPackageTarget } from "./package-resolver";
+import {
+	type PackageResolutionMode,
+	packageResolutionMode,
+	prepareCompiledPackageEntry,
+	requireCompiledPackageTarget,
+} from "./package-resolver";
 import { collectModuleSourceSpecifiers, stripTypeScriptSyntax } from "./rewrite-imports";
 
 interface LocalModuleEntry {
@@ -91,7 +95,7 @@ export class LocalModuleLoader {
 			const module = await this.#loadLocalModule(resolved);
 			return { mode: "local", value: module.namespace };
 		}
-		if (isCompiledBinary()) prepareCompiledPackageEntry(resolved);
+		prepareCompiledPackageEntry(resolved);
 		return { mode: "external", target: normalizeImportTarget(resolved) };
 	}
 
@@ -212,7 +216,7 @@ export class LocalModuleLoader {
 		if (isLocalPathSpecifier(specifier) && isManagedLocalModulePath(resolved)) {
 			return (await this.#ensureLocalModule(resolved)).module;
 		}
-		if (isCompiledBinary()) prepareCompiledPackageEntry(resolved);
+		prepareCompiledPackageEntry(resolved);
 		return await this.#ensureExternalModule(normalizeImportTarget(resolved));
 	};
 
@@ -223,7 +227,7 @@ export class LocalModuleLoader {
 		if (isLocalPathSpecifier(specifier) && isManagedLocalModulePath(resolved)) {
 			return await this.#loadLocalModule(resolved);
 		}
-		if (isCompiledBinary()) prepareCompiledPackageEntry(resolved);
+		prepareCompiledPackageEntry(resolved);
 		return await this.#ensureExternalModule(normalizeImportTarget(resolved));
 	}
 
@@ -339,10 +343,10 @@ function resolveBareForRequire(
 	req: NodeJS.Require,
 	id: string,
 	baseDir: string,
-	compiled: boolean,
+	mode: PackageResolutionMode,
 	options?: { paths?: string[] },
 ): RequireResolution {
-	if (compiled) {
+	if (mode === "compiled") {
 		const manifestResolved = resolveInstalledPackageModule(id, baseDir, "require");
 		if (manifestResolved) {
 			prepareCompiledPackageEntry(manifestResolved);
@@ -352,7 +356,7 @@ function resolveBareForRequire(
 	try {
 		return { resolved: req.resolve(id, options), direct: false };
 	} catch (error) {
-		if (!compiled) {
+		if (mode === "source") {
 			const manifestResolved = resolveInstalledPackageModule(id, baseDir, "require");
 			if (manifestResolved) return { resolved: manifestResolved, direct: true };
 		}
@@ -363,7 +367,8 @@ function resolveBareForRequire(
 function buildRequire(fromPath: string, packageRoot: string | undefined): NodeJS.Require {
 	const basePath = path.extname(fromPath) ? fromPath : path.join(fromPath, "[eval]");
 	const primary = createRequire(pathToFileURL(basePath).href);
-	const compiled = isCompiledBinary();
+	const mode = packageResolutionMode();
+	const compiled = mode === "compiled";
 	const fallback = packageRoot ? createRequire(pathToFileURL(path.join(packageRoot, "package.json")).href) : undefined;
 	const primaryDir = path.dirname(basePath);
 	const resolveBare = (
@@ -371,13 +376,13 @@ function buildRequire(fromPath: string, packageRoot: string | undefined): NodeJS
 		options?: { paths?: string[] },
 	): { req: NodeJS.Require; resolution: RequireResolution } => {
 		try {
-			return { req: primary, resolution: resolveBareForRequire(primary, id, primaryDir, compiled, options) };
+			return { req: primary, resolution: resolveBareForRequire(primary, id, primaryDir, mode, options) };
 		} catch (primaryError) {
 			if (!fallback || !packageRoot) throw primaryError;
 			try {
 				return {
 					req: fallback,
-					resolution: resolveBareForRequire(fallback, id, packageRoot, compiled, options),
+					resolution: resolveBareForRequire(fallback, id, packageRoot, mode, options),
 				};
 			} catch (fallbackError) {
 				throw packageFallbackError(primaryError, fallbackError, packageRoot);
@@ -437,19 +442,19 @@ function resolveImportSpecifier(baseDir: string, source: string, packageRoot: st
 }
 
 function resolveBareSpecifierWithinProject(source: string, baseDir: string): string {
-	const compiled = isCompiledBinary();
-	let resolved = compiled ? resolveInstalledPackageModule(source, baseDir, "import") : undefined;
+	const mode = packageResolutionMode();
+	let resolved = mode === "compiled" ? resolveInstalledPackageModule(source, baseDir, "import") : undefined;
 	if (resolved === undefined) {
 		try {
 			resolved = Bun.resolveSync(source, baseDir);
 		} catch (error) {
 			if (!String(error).includes("Cannot find package")) throw error;
-			resolved = resolveInstalledPackageModule(source, baseDir, "import");
+			if (mode === "source") resolved = resolveInstalledPackageModule(source, baseDir, "import");
 			if (resolved === undefined) {
 				// A compiled binary reports the same failure for an installed package whose
 				// manifest points its entry at a nested file: its resolver only finds a root
 				// `index.js`, so the cached-listing message would be wrong.
-				if (compiled) throw error;
+				if (mode === "compiled") throw error;
 				const installed = findInstalledPackageDir(source, baseDir);
 				if (!installed) throw error;
 				// Bun caches node_modules listings per process: a package installed after this worker

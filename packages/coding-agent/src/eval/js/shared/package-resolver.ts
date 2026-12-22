@@ -12,7 +12,11 @@ import {
 } from "@oh-my-pi/pi-utils/package-resolution";
 
 let installed = false;
+let bunResolutionOnly = false;
 let resolvingPackageFile = false;
+
+/** `compiled` reads installed manifests first, `source` only after Bun misses, `bun` never. */
+export type PackageResolutionMode = "compiled" | "source" | "bun";
 
 type PreparedKind = "plain" | "esm" | "cjs";
 
@@ -748,6 +752,7 @@ function preparePackageFile(filename: string): PreparedKind {
  * original path. Files that only load neighbouring files are left untouched.
  */
 export function prepareCompiledPackageEntry(filename: string): void {
+	if (packageResolutionMode() !== "compiled") return;
 	const filePath = filesystemPath(filename);
 	if (!filePath || !isInstalledPackageFile(filePath) || !SOURCE_EXTENSIONS.test(filePath)) return;
 	ensureCompiledRequireRegistered();
@@ -766,6 +771,17 @@ export function requireCompiledPackageTarget(req: NodeJS.Require, resolved: stri
 	const kind = isKnownPackageFile(filePath) ? preparePackageFile(filePath) : (preparedFiles.get(realPath) ?? "plain");
 	if (kind === "cjs") return evaluateCompiledCommonJs(realPath);
 	return req(resolved);
+}
+
+/** How this process resolves bare packages. */
+export function packageResolutionMode(): PackageResolutionMode {
+	if (bunResolutionOnly) return "bun";
+	return isCompiledBinary() ? "compiled" : "source";
+}
+
+/** Leave bare package resolution in this process to Bun alone. */
+export function useBunPackageResolution(): void {
+	bunResolutionOnly = true;
 }
 
 /**
