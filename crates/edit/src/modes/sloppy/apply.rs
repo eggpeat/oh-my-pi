@@ -1594,12 +1594,20 @@ fn plan_operations(
 		// A diff-shaped operation whose prefixed rows the file does not hold
 		// exactly may have its `-`/`+`/` ` prefixes stripped.
 		let exact = matches!(&located, Ok((_, candidates)) if candidates.iter().all(|c| !c.fuzzy));
-		if !exact
-			&& let Some(unprefixed) = diff_unprefixed(&operation)
-			&& let Ok(found) = locate_operation(&haystack, &unprefixed, number, path)
-		{
-			operation = Cow::Owned(unprefixed);
-			located = Ok(found);
+		if !exact {
+			match locate_diff_hunk(&haystack, &operation, number, path) {
+				Some(Ok((unprefixed, found))) => {
+					operation = Cow::Owned(unprefixed);
+					located = Ok(found);
+				},
+				// Applying the rows as written would put their prefixes in the
+				// file.
+				Some(Err(error)) => {
+					plan.rejected.push((number, error));
+					continue;
+				},
+				None => {},
+			}
 		}
 		let operation = operation.as_ref();
 		let (pattern, candidates) = match located {
@@ -1624,13 +1632,16 @@ fn plan_operations(
 	plan
 }
 
+/// A parsed Find and where it matched.
+type Located = (ParsedPattern, Vec<Candidate>);
+
 /// Parse `operation`'s Find and locate it in `haystack`.
 fn locate_operation(
 	haystack: &Haystack<'_>,
 	operation: &Operation,
 	number: usize,
 	path: &str,
-) -> Result<(ParsedPattern, Vec<Candidate>), EditError> {
+) -> Result<Located, EditError> {
 	verbatim_ellipses(haystack, operation, number, path).unwrap_or_else(|| {
 		let pattern = parse_pattern(&operation.pattern_text, number)?;
 		let candidates = locate(haystack, &pattern, operation, number, path)?;
@@ -1638,58 +1649,145 @@ fn locate_operation(
 	})
 }
 
-/// `operation` without unified-diff row prefixes, when it is shaped like a
-/// diff hunk: every Find row starts with `-` or a space, every replacement
-/// row with `+` or a space (blank rows aside), and some row carries a `-` or
-/// `+`. A replacement row starting with `-` (a Markdown list) never qualifies.
-fn diff_unprefixed(operation: &Operation) -> Option<Operation> {
+/// Whether every row of `side` starts with `marker` or a space (blank rows
+/// aside), and if so whether any carries `marker`.
+fn diff_marked(side: &str, marker: char) -> Option<bool> {
+	let mut marked = false;
+	for row in side.split('\n') {
+		match row.chars().next() {
+			None | Some(' ') => {},
+			Some(first) if first == marker => marked = true,
+			Some(_) => return None,
+		}
+	}
+	Some(marked)
+}
+
+/// The unchanged rows of a diff-shaped side: those without its `marker`,
+/// blank ones aside.
+fn context_rows(side: &str, marker: char) -> impl Iterator<Item = &str> {
+	side
+		.split('\n')
+		.map(str::trim_end)
+		.filter(move |row| !row.is_empty() && !row.starts_with(marker))
+}
+
+/// Whether the lines `candidate` matched are indented exactly as `rows` are,
+/// in order. Rows find their lines by their words; a `…` row stands for any
+/// lines.
+fn indented_as<'a>(
+	content: &str,
+	candidate: &Candidate,
+	mut rows: impl Iterator<Item = &'a str>,
+) -> bool {
+	let end = content[candidate.end..]
+		.find('\n')
+		.map_or(content.len(), |at| candidate.end + at);
+	let mut lines = content[line_start(content, candidate.start)..end].split('\n');
+	rows.all(|row| {
+		if row.trim_start() == GAP {
+			return true;
+		}
+		let words = word_signature(row.split(GAP).next().unwrap_or(row));
+		lines.any(|line| {
+			!line.trim().is_empty()
+				&& indentation(line) == indentation(row)
+				&& word_signature(line).starts_with(&words)
+		})
+	})
+}
+
+/// Locate `operation` without its unified-diff row prefixes, when it is shaped
+/// like a diff hunk: every Find row starts with `-` or a space, every
+/// replacement row with `+` or a space (blank rows aside), and some row carries
+/// a `-` or `+`. A replacement row starting with `-` (a Markdown list) never
+/// qualifies.
+///
+/// A space in column zero is a prefix in a unified diff, but indentation when
+/// only the changed rows are marked. The unified reading needs every unchanged
+/// replacement row to be one of the Find's; the other strips the `-`/`+` rows
+/// alone. Either is taken only if the file indents the Find's unchanged rows as
+/// that reading has them, except by a deletion, which writes nothing.
+///
+/// `None` leaves the operation as written.
+///
+/// # Errors
+/// The file holds the hunk, but indented as neither reading has it.
+fn locate_diff_hunk(
+	haystack: &Haystack<'_>,
+	operation: &Operation,
+	number: usize,
+	path: &str,
+) -> Option<Result<(Operation, Located), EditError>> {
 	let OperationRewrite::Explicit { text } = &operation.rewrite else {
 		return None;
 	};
-	// Whether every row of `text` is prefixed by `marker` or a space, and
-	// some by `marker`.
-	let shaped = |text: &str, marker: u8| {
-		let mut marked = false;
-		for row in text.split('\n') {
-			match row.as_bytes().first() {
-				None | Some(b' ') => {},
-				Some(&byte) if byte == marker => marked = true,
-				Some(_) => return None,
-			}
-		}
-		Some(marked)
-	};
-	let find_marked = shaped(&operation.pattern_text, b'-')?;
-	let rewrite_marked = if operation.delete {
-		false
-	} else {
-		shaped(text, b'+')?
-	};
+	let find = operation.pattern_text.as_str();
+	let find_marked = diff_marked(find, '-')?;
+	let rewrite_marked = !operation.delete && diff_marked(text, '+')?;
 	if !find_marked && !rewrite_marked {
 		return None;
 	}
-	let strip = |text: &str| {
-		text
-			.split('\n')
-			.map(|row| row.get(1..).unwrap_or_default())
-			.collect::<Vec<_>>()
-			.join("\n")
+	let context = context_rows(find, '-').collect::<Vec<_>>();
+	// Which readings to try, as whether each strips the space-prefixed rows.
+	let readings: &[bool] = if !context_rows(text, '+').all(|row| context.contains(&row)) {
+		&[false]
+	} else if context.is_empty() {
+		// Only marked rows: both readings are the same.
+		&[true]
+	} else {
+		&[true, false]
 	};
-	let pattern_text = strip(&operation.pattern_text);
-	if pattern_text.trim().is_empty() {
-		return None;
+	let mut misindented = None;
+	for &unified in readings {
+		let strip = |side: &str, marker: char| {
+			side
+				.split('\n')
+				.map(|row| {
+					row.strip_prefix(marker).unwrap_or_else(|| {
+						if unified {
+							row.get(1..).unwrap_or_default()
+						} else {
+							row
+						}
+					})
+				})
+				.collect::<Vec<_>>()
+				.join("\n")
+		};
+		let pattern_text = strip(find, '-');
+		if pattern_text.trim().is_empty() {
+			return None;
+		}
+		let reading = Operation {
+			pattern_text,
+			rewrite: OperationRewrite::Explicit { text: strip(text, '+') },
+			all: operation.all,
+			delete: operation.delete,
+		};
+		let Ok(found) = locate_operation(haystack, &reading, number, path) else {
+			continue;
+		};
+		if operation.delete
+			|| found.1.iter().all(|candidate| {
+				let rows = context.iter().map(|row| &row[usize::from(unified)..]);
+				indented_as(haystack.content, candidate, rows)
+			}) {
+			return Some(Ok((reading, found)));
+		}
+		misindented.get_or_insert(found.1[0].start);
 	}
-	Some(Operation {
-		pattern_text,
-		rewrite: OperationRewrite::Explicit {
-			text: if operation.delete {
-				String::new()
-			} else {
-				strip(text)
-			},
-		},
-		all: operation.all,
-		delete: operation.delete,
+	misindented.map(|at| {
+		let mut message = format!(
+			"Operation {number} reads as a diff hunk, but its unchanged rows do not line up with the \
+			 indentation in {path}. Nothing changed for it; resend it without `-`/`+` prefixes, \
+			 copying the current lines exactly."
+		);
+		if !haystack.quick {
+			message.push_str("\nCurrent file content near the match (no re-read needed):\n");
+			message.push_str(&numbered_preview(haystack.content, at));
+		}
+		Err(EditError::matched(message))
 	})
 }
 
@@ -1702,7 +1800,7 @@ fn verbatim_ellipses(
 	operation: &Operation,
 	operation_number: usize,
 	path: &str,
-) -> Option<Result<(ParsedPattern, Vec<Candidate>), EditError>> {
+) -> Option<Result<Located, EditError>> {
 	let old = operation.pattern_text.as_str();
 	if !old.contains(GAP)
 		|| old
