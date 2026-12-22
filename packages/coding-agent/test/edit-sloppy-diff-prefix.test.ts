@@ -22,12 +22,12 @@ afterEach(async () => {
 	await removeWithRetries(tempDir);
 });
 
-async function sloppyEdit(find: string, replacement: string) {
-	const file = path.join(tempDir, "example.py");
-	await Bun.write(file, SOURCE);
+async function sloppyEdit(find: string, replacement: string, source = SOURCE, filename = "example.py") {
+	const file = path.join(tempDir, filename);
+	await Bun.write(file, source);
 	const tool = new EditTool(fileToolSession(tempDir, Settings.isolated()), "sloppy");
 	const result = await tool.execute("edit", {
-		input: `@@:open example.py\n@@:find\n${find}\n@@:rep\n${replacement && `${replacement}\n`}`,
+		input: `@@:open ${filename}\n@@:find\n${find}\n@@:rep\n${replacement && `${replacement}\n`}`,
 	});
 	return { result, text: await Bun.file(file).text() };
 }
@@ -91,9 +91,78 @@ describe("sloppy edit with diff prefixes", () => {
 			"  def value(self):\n-        return 1",
 			"  def value(self):\n+        return 2",
 		],
+		[
+			"a marked row is missing a leading space beside matching context",
+			"    @property\n-   def value(self):\n-        return 1",
+			"    @property\n+   def value(self):\n+        return 2",
+		],
 	])("leaves the file alone when %s", async (_shape, find, replacement) => {
 		const { result, text } = await sloppyEdit(find, replacement);
 		expect(result.isError).toBe(true);
 		expect(text).toBe(SOURCE);
+	});
+
+	test.each([
+		[
+			"an unprefixed replacement follows a short marked find",
+			"def f():\n    setup()\n    pass\n",
+			"-   pass",
+			"    return 2",
+		],
+		[
+			"a marked replacement follows a short marked find",
+			"def f():\n    setup()\n    pass\n",
+			"-   pass",
+			"+    return 2",
+		],
+		[
+			"a marked row after an inline ellipsis is missing a leading space",
+			"    def f(x, y):\n        return 1\n",
+			"-    def f(…):\n-       return 1",
+			"+    def f(…):\n+        return 2",
+		],
+	])("leaves the file alone when %s", async (_shape, source, find, replacement) => {
+		const { result, text } = await sloppyEdit(find, replacement, source);
+		expect(result.isError).toBe(true);
+		expect(text).toBe(source);
+	});
+
+	test.each([
+		[
+			"an unchanged YAML delimiter has no words",
+			"data.yaml",
+			"body: >\n ---\n",
+			"-body: >\n ---",
+			"+text: >\n ---",
+			"text: >\n ---\n",
+		],
+		[
+			"an unchanged line repeats the changed line's words",
+			"items.txt",
+			"foo\n foo\n",
+			"-foo\n foo",
+			"+bar\n foo",
+			"bar\n foo\n",
+		],
+		[
+			"an unchanged YAML delimiter follows an ellipsis",
+			"data.yaml",
+			"head: >\n  item\n ---\n",
+			"-head: >\n …\n ---",
+			"+text: >\n …\n ---",
+			"text: >\n  item\n ---\n",
+		],
+		[
+			"a unified diff targets a CRLF file",
+			"example.py",
+			SOURCE.replaceAll("\n", "\r\n"),
+			"     @property\n-    def value(self):\n-        return 1",
+			"     @property\n+    def value(self):\n+        return 2",
+			EDITED.replaceAll("\n", "\r\n"),
+		],
+	])("keeps each line's own indentation when %s", async (_shape, filename, source, find, replacement, expected) => {
+		const { result, text } = await sloppyEdit(find, replacement, source, filename);
+		expect(result.isError).not.toBe(true);
+		expect(text).toBe(expected);
 	});
 });

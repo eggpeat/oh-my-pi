@@ -993,7 +993,7 @@ fn locate(
 	operation: &Operation,
 	operation_number: usize,
 	path: &str,
-) -> Result<Vec<Candidate>, EditError> {
+) -> Result<(Vec<Candidate>, bool), EditError> {
 	let content = haystack.content;
 	let old = operation.pattern_text.as_str();
 	if old.trim().is_empty() {
@@ -1012,7 +1012,8 @@ fn locate(
 				"Operation {operation_number} found 0 matching blank rows in {path}."
 			)));
 		}
-		return resolve_candidates(haystack, pattern, operation, operation_number, path, candidates);
+		return resolve_candidates(haystack, pattern, operation, operation_number, path, candidates)
+			.map(|candidates| (candidates, true));
 	}
 	if operation.all && !old.contains(GAP) {
 		let candidates: Vec<_> = content
@@ -1027,7 +1028,8 @@ fn locate(
 				operation_number,
 				path,
 				candidates,
-			);
+			)
+			.map(|candidates| (candidates, true));
 		}
 	}
 	let normalized = haystack.normalized();
@@ -1042,6 +1044,7 @@ fn locate(
 		.iter()
 		.any(|token| matches!(token, PatternToken::Gap { block: Some(_), .. }));
 	let mut result = CandidateResult { candidates: Vec::new(), overflow: false };
+	let mut is_raw = false;
 	// A three-line range names its closing line. Never turn it back into
 	// an unrestricted gap after the closing-line checks reject every match,
 	// unless that line is distinctive text the file holds once: then no nested
@@ -1102,12 +1105,15 @@ fn locate(
 					operation_number,
 					path,
 					candidates,
-				);
+				)
+				.map(|candidates| (candidates, false));
 			}
 		}
 		result = if raw.candidates.is_empty() {
+			is_raw = false;
 			collect(MatchMode::Normalized, false)
 		} else {
+			is_raw = true;
 			raw
 		};
 		if result.candidates.is_empty() && !result.overflow {
@@ -1127,6 +1133,7 @@ fn locate(
 		}
 	}
 	resolve_candidates(haystack, pattern, operation, operation_number, path, result.candidates)
+		.map(|candidates| (candidates, is_raw))
 }
 
 /// Start of the line holding `offset`.
@@ -1593,7 +1600,7 @@ fn plan_operations(
 		let mut located = locate_operation(&haystack, &operation, number, path);
 		// A diff-shaped operation whose prefixed rows the file does not hold
 		// exactly may have its `-`/`+`/` ` prefixes stripped.
-		let exact = matches!(&located, Ok((_, candidates)) if candidates.iter().all(|c| !c.fuzzy));
+		let exact = matches!(&located, Ok((_, candidates, _)) if candidates.iter().all(|c| !c.fuzzy));
 		if !exact {
 			match locate_diff_hunk(&haystack, &operation, number, path) {
 				Some(Ok((unprefixed, found))) => {
@@ -1610,7 +1617,7 @@ fn plan_operations(
 			}
 		}
 		let operation = operation.as_ref();
-		let (pattern, candidates) = match located {
+		let (pattern, candidates, _) = match located {
 			Ok(located) => located,
 			Err(error) => {
 				match already_applied(&haystack, operation, number, path) {
@@ -1632,8 +1639,9 @@ fn plan_operations(
 	plan
 }
 
-/// A parsed Find and where it matched.
-type Located = (ParsedPattern, Vec<Candidate>);
+/// A parsed Find, where it matched, and whether `candidate.tuple` holds raw
+/// source byte offsets (rather than normalized offsets).
+type Located = (ParsedPattern, Vec<Candidate>, bool);
 
 /// Parse `operation`'s Find and locate it in `haystack`.
 fn locate_operation(
@@ -1644,8 +1652,8 @@ fn locate_operation(
 ) -> Result<Located, EditError> {
 	verbatim_ellipses(haystack, operation, number, path).unwrap_or_else(|| {
 		let pattern = parse_pattern(&operation.pattern_text, number)?;
-		let candidates = locate(haystack, &pattern, operation, number, path)?;
-		Ok((pattern, candidates))
+		let (candidates, raw) = locate(haystack, &pattern, operation, number, path)?;
+		Ok((pattern, candidates, raw))
 	})
 }
 
@@ -1672,29 +1680,135 @@ fn context_rows(side: &str, marker: char) -> impl Iterator<Item = &str> {
 		.filter(move |row| !row.is_empty() && !row.starts_with(marker))
 }
 
-/// Whether the lines `candidate` matched are indented exactly as `rows` are,
-/// in order. Rows find their lines by their words; a `…` row stands for any
-/// lines.
-fn indented_as<'a>(
+/// End of the line holding the last byte of `start..end` (stopping at `end`
+/// when it already sits right after a `\n`).
+fn span_line_end(content: &str, start: usize, end: usize) -> usize {
+	if end > start && content[..end].ends_with('\n') {
+		end
+	} else {
+		content[end..]
+			.find('\n')
+			.map_or(content.len(), |at| end + at)
+	}
+}
+
+/// Whether every non-empty row in `literal` aligns 1-to-1 with the non-empty
+/// lines in `content` covering `span`, with matching indentation on every row
+/// that starts a line. When `continues_line` is true, the first non-empty row
+/// is the tail of a line split by an inline `…`.
+fn literal_indented_as(
 	content: &str,
-	candidate: &Candidate,
-	mut rows: impl Iterator<Item = &'a str>,
+	literal: &str,
+	span: Range<usize>,
+	continues_line: bool,
 ) -> bool {
-	let end = content[candidate.end..]
-		.find('\n')
-		.map_or(content.len(), |at| candidate.end + at);
-	let mut lines = content[line_start(content, candidate.start)..end].split('\n');
-	rows.all(|row| {
-		if row.trim_start() == GAP {
-			return true;
+	let (span_start, span_end) = (span.start, span.end);
+	let slice = &content[span];
+	let first = span_end - slice.trim_start().len();
+	let last = span_start + slice.trim_end().len();
+	if first >= last {
+		return false;
+	}
+	let start = line_start(content, first);
+	if !continues_line
+		&& !content[start..first]
+			.bytes()
+			.all(|b| matches!(b, b' ' | b'\t'))
+	{
+		return false;
+	}
+	let end = span_line_end(content, first, last);
+	let mut lines = content[start..end]
+		.split('\n')
+		.filter(|line| !line.trim().is_empty());
+	let mut skip_first_indent = continues_line;
+	for row in literal.split('\n').filter(|row| !row.trim().is_empty()) {
+		let Some(line) = lines.next() else {
+			return false;
+		};
+		if skip_first_indent {
+			skip_first_indent = false;
+			continue;
 		}
-		let words = word_signature(row.split(GAP).next().unwrap_or(row));
-		lines.any(|line| {
-			!line.trim().is_empty()
-				&& indentation(line) == indentation(row)
-				&& word_signature(line).starts_with(&words)
+		if indentation(line) != indentation(row) {
+			return false;
+		}
+	}
+	lines.next().is_none()
+}
+
+/// Whether every non-empty row of `pattern` lines up with its actual matched
+/// line in `content`, counting marked rows too. A row after an inline `…`
+/// only consumes its line; a whole-line `…` stands for any lines between the
+/// literal segments around it.
+fn indented_as(
+	content: &str,
+	normalized: &NormalizedText,
+	pattern_text: &str,
+	pattern: &ParsedPattern,
+	candidate: &Candidate,
+	raw: bool,
+) -> bool {
+	let literals = pattern
+		.tokens
+		.iter()
+		.enumerate()
+		.filter_map(|(index, token)| match token {
+			PatternToken::Literal { text, .. } => Some((index, text.as_str())),
+			PatternToken::Gap { .. } => None,
 		})
-	})
+		.collect::<Vec<_>>();
+	let leading_inline = !candidate.literal_gaps
+		&& pattern.edge_gaps.leading
+		&& pattern_text
+			.split('\n')
+			.find(|row| !row.trim().is_empty())
+			.is_some_and(|row| row.trim() != GAP);
+	if candidate.literal_gaps || literals.len() == 1 {
+		let text = if candidate.literal_gaps {
+			pattern_text
+		} else {
+			literals[0].1
+		};
+		return literal_indented_as(content, text, candidate.start..candidate.end, leading_inline);
+	}
+	if candidate.tuple.len() != literals.len() || candidate.captures.len() + 1 != literals.len() {
+		return false;
+	}
+	let starts = candidate
+		.tuple
+		.iter()
+		.map(|&offset| {
+			if raw {
+				offset
+			} else {
+				source_start(normalized, offset, content.len())
+			}
+		})
+		.collect::<Vec<_>>();
+	for (pos, &(token_index, literal)) in literals.iter().enumerate() {
+		let start = starts[pos];
+		let end = if pos + 1 < literals.len() {
+			starts[pos + 1] - candidate.captures[pos].len()
+		} else {
+			candidate.end
+		};
+		if start > end || end > content.len() {
+			return false;
+		}
+		let continues_line = if token_index == 0 {
+			leading_inline
+		} else {
+			literal
+				.split('\n')
+				.next()
+				.is_some_and(|head| !head.trim().is_empty())
+		};
+		if !literal_indented_as(content, literal, start..end, continues_line) {
+			return false;
+		}
+	}
+	true
 }
 
 /// Locate `operation` without its unified-diff row prefixes, when it is shaped
@@ -1706,8 +1820,8 @@ fn indented_as<'a>(
 /// A space in column zero is a prefix in a unified diff, but indentation when
 /// only the changed rows are marked. The unified reading needs every unchanged
 /// replacement row to be one of the Find's; the other strips the `-`/`+` rows
-/// alone. Either is taken only if the file indents the Find's unchanged rows as
-/// that reading has them, except by a deletion, which writes nothing.
+/// alone. Either is taken only if the file indents the Find's rows as that
+/// reading has them, except by a deletion, which writes nothing.
 ///
 /// `None` leaves the operation as written.
 ///
@@ -1770,8 +1884,14 @@ fn locate_diff_hunk(
 		};
 		if operation.delete
 			|| found.1.iter().all(|candidate| {
-				let rows = context.iter().map(|row| &row[usize::from(unified)..]);
-				indented_as(haystack.content, candidate, rows)
+				indented_as(
+					haystack.content,
+					haystack.normalized(),
+					&reading.pattern_text,
+					&found.0,
+					candidate,
+					found.2,
+				)
 			}) {
 			return Some(Ok((reading, found)));
 		}
@@ -1779,7 +1899,7 @@ fn locate_diff_hunk(
 	}
 	misindented.map(|at| {
 		let mut message = format!(
-			"Operation {number} reads as a diff hunk, but its unchanged rows do not line up with the \
+			"Operation {number} reads as a diff hunk, but its rows do not line up with the \
 			 indentation in {path}. Nothing changed for it; resend it without `-`/`+` prefixes, \
 			 copying the current lines exactly."
 		);
@@ -1827,7 +1947,7 @@ fn verbatim_ellipses(
 		.collect();
 	Some(
 		resolve_candidates(haystack, &pattern, operation, operation_number, path, candidates)
-			.map(|candidates| (pattern, candidates)),
+			.map(|candidates| (pattern, candidates, true)),
 	)
 }
 
