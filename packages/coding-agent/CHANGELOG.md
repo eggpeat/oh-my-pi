@@ -7,6 +7,7 @@
 - The Fireworks Tier setting now also applies to Fireworks Nexus models that have a Priority lane ([#23851](https://github.com/can1357/oh-my-pi/pull/23851) by [@eggpeat](https://github.com/eggpeat)).
 ### Fixed
 
+- Cursor's native StrReplace edits now receive the full unshaped file under Spotlight instead of folded-output markers ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 - `/usage` now shows how far a window past its limit is used (for example, `107% used` in red) instead of `0% free` or `100%`.
 
 ## [19.8.9] - 2026-12-22
