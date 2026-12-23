@@ -121,6 +121,54 @@ describe("sloppy edit with diff prefixes", () => {
 			"-    def f(…):\n-       return 1",
 			"+    def f(…):\n+        return 2",
 		],
+		[
+			"a leading inline ellipsis carries extra leading spaces",
+			"def f():\n    setup()\n    pass\n",
+			"  …setup()\n-    pass",
+			"  …setup()\n+    return 2",
+		],
+		[
+			"an indented replacement follows a leading inline ellipsis at the line's indent",
+			"def f():\n    setup()\n    pass\n",
+			"-…setup()\n-    pass",
+			"+    cleanup()\n+    return 2",
+		],
+		[
+			"an inner row starts with spaces before an inline ellipsis",
+			"def f():\n    first()\n    second()\n    pass\n",
+			"    first()\n  …second()\n-    pass",
+			"    first()\n    …second()\n+    return 2",
+		],
+		[
+			"an inner inline ellipsis splits a line's indentation unequally",
+			"def f():\n    first()\n    last = 4\n",
+			"     first()\n-…   last = 4",
+			"     first()\n+…    return 2",
+		],
+		[
+			"an unprefixed replacement shifts an inner whole-line ellipsis row",
+			"def f():\n    if True:\n        keep = 2\n        keep_more = 3\n    last = 4\n",
+			"-    if True:\n     …\n-    last = 4",
+			"    if cond:\n    …\n    last = 40",
+		],
+		[
+			"a whole-line replacement ellipsis pairs with a leading inline ellipsis",
+			"if True:\n    setup()\nend = 1\n",
+			" …setup()\n-end = 1",
+			" …\n+end = 2",
+		],
+		[
+			"an unindented replacement omits a leading inline ellipsis that skipped indentation",
+			"if True:\n    setup()\nend = 1\n",
+			"-…setup()\n-end = 1",
+			"+cleanup()\n+end = 2",
+		],
+		[
+			"an inline replacement ellipsis pairs with a leading whole-line ellipsis",
+			"def f():\n    setup()\n    pass\n",
+			" …\n-    setup()\n-    pass",
+			" …cleanup()\n+    return 2",
+		],
 	])("leaves the file alone when %s", async (_shape, source, find, replacement) => {
 		const { result, text } = await sloppyEdit(find, replacement, source);
 		expect(result.isError).toBe(true);
@@ -158,6 +206,22 @@ describe("sloppy edit with diff prefixes", () => {
 			SOURCE.replaceAll("\n", "\r\n"),
 			"     @property\n-    def value(self):\n-        return 1",
 			"     @property\n+    def value(self):\n+        return 2",
+			EDITED.replaceAll("\n", "\r\n"),
+		],
+		[
+			"a unified diff starts with an unindented inline ellipsis",
+			"example.py",
+			"def f():\n    setup()\n    pass\n",
+			" …setup()\n-    pass",
+			" …setup()\n+    return 2",
+			"def f():\n    setup()\n    return 2\n",
+		],
+		[
+			"a unified diff with a leading whole-line ellipsis targets a CRLF file",
+			"example.py",
+			SOURCE.replaceAll("\n", "\r\n"),
+			" …\n     def value(self):\n-        return 1",
+			" …\n     def value(self):\n+        return 2",
 			EDITED.replaceAll("\n", "\r\n"),
 		],
 	])("keeps each line's own indentation when %s", async (_shape, filename, source, find, replacement, expected) => {
