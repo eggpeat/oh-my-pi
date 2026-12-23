@@ -72,6 +72,11 @@ import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/o
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { cascadeRulesRevision } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-cache-lookback";
+import {
+	canCacheMidTurnSideTurn,
+	canCacheTurnEndHandoff,
+	canCacheTurnEndSideTurn,
+} from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
 import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { isRecord, logger, prompt, toError, withLoopPhase } from "@oh-my-pi/pi-utils";
@@ -624,6 +629,7 @@ export interface SessionMaintenanceHost {
 	obfuscatePreparationForProvider(preparation: CompactionPreparation): CompactionPreparation;
 	/** Gated cache identity: the agent's explicit key, else the Task family key when `model` opts in. */
 	getPromptCacheKeyForModel(model: CatalogPolicyInputs | undefined): string | undefined;
+	conversationTextVerbosity?(model: Model): "low" | "medium" | "high" | undefined;
 	/** Reasoning switches the live turns send on `model`; native compaction re-issues the turn with them. */
 	conversationReasoningPolicy(model: Model): { forceReasoningOff: boolean; omitDemotedReasoning: boolean };
 	closeCodexProviderSessionsForHistoryRewrite(): void;
@@ -4907,7 +4913,7 @@ export class SessionMaintenance {
 			remotePromptCacheKey: this.#host.getPromptCacheKeyForModel(remoteCompactionPolicyModel(candidate)),
 			providerSessionState: this.#host.providerSessionState,
 			preferWebsockets: this.#host.preferWebsockets(candidate),
-			textVerbosity: cfgTextVerbosity.get(this.#host.settings),
+			textVerbosity: this.#host.conversationTextVerbosity?.(candidate) ?? cfgTextVerbosity.get(this.#host.settings),
 			codexAccessPrograms: cfgProvidersOpenaiCodexDaybreak.get(this.#host.settings),
 		};
 	}
@@ -6732,6 +6738,9 @@ export class SessionMaintenance {
 		const suppressContinuation = options.suppressContinuation === true;
 		const shouldAutoContinue =
 			!suppressContinuation && options.autoContinue !== false && compactionSettings.autoContinue !== false;
+		// Only a threshold pass at a turn end may hand off on the live session. Typing cancels an idle pass, which
+		// would leave the prompt a cold session, and an incomplete reply already left the transcript behind.
+		const betweenTurns = reason === "threshold" && options.phase !== "mid_turn";
 		const bridgeSpec = options.bridgeSpeculation;
 		const startIndex = options.methodIndex ?? 0;
 		// Past the last method: a bridge commit that fails leaves the uncompacted history in place.
@@ -6771,6 +6780,23 @@ export class SessionMaintenance {
 					logger.debug("Skipping native remote compaction of history over the model's window", {
 						model: `${liveModel.provider}/${liveModel.id}`,
 						contextWindow: liveModel.contextWindow,
+					});
+					continue;
+				}
+			}
+			// A handoff that misses the prompt cache replays the whole transcript at full price, so it only
+			// runs when nothing after it can.
+			if (candidate === "handoff" && liveModel && laterMethodUsable(index)) {
+				const readsWarmPrefix = betweenTurns
+					? canCacheTurnEndHandoff
+					: options.phase === "mid_turn"
+						? canCacheMidTurnSideTurn
+						: canCacheTurnEndSideTurn;
+				if (!readsWarmPrefix(liveModel)) {
+					logger.debug("Skipping handoff that misses the prompt cache", {
+						model: `${liveModel.provider}/${liveModel.id}`,
+						reason,
+						phase: options.phase,
 					});
 					continue;
 				}
@@ -7164,6 +7190,7 @@ export class SessionMaintenance {
 				handoffDocument = await this.#host.generateHandoffDocument(AUTO_HANDOFF_THRESHOLD_FOCUS, {
 					model,
 					autoTriggered: true,
+					betweenTurns,
 					signal: autoCompactionSignal,
 				});
 				if (autoCompactionSignal.aborted) {
