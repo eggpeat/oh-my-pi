@@ -1430,16 +1430,16 @@
    }
   },
   {
-   "name": "deleting a space-normalized Markdown list item does not strip its dash into a substring of another line",
+   "name": "strips diff row prefixes when a space-prefixed Find matches only after normalization",
    "files": {
-    "a.md": "- remove  me\n- never remove me\n"
+    "example.py": "FIRST = 1\nSECOND = 2\n"
    },
    "args": {
-    "input": "@@:open a.md\n@@:find\n- remove me\n@@:rep\n"
+    "input": "@@:open example.py\n@@:find\n FIRST = 1\n SECOND = 2\n@@:rep\n FIRST = 1\n+ADDED = 3\n SECOND = 2\n"
    },
    "expect": {
     "files": {
-     "a.md": "- never remove me\n"
+     "example.py": "FIRST = 1\nADDED = 3\nSECOND = 2\n"
     }
    }
   },

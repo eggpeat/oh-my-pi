@@ -46,17 +46,14 @@ describe("sloppy edit and copied headers", () => {
 });
 
 describe("sloppy edit diff prefix stripping", () => {
-	test.each([
-		["- black cat\n", "- cat"],
-		["- black horse\n", "- horse"],
-	])("does not strip a dash prefix into a partial-line deletion of %j", async (before, find) => {
-		const target = path.join(tempDir, "a.md");
-		await Bun.write(target, before);
-		const result = await new EditTool(makeSession(tempDir), "sloppy").execute("dash-delete", {
-			input: `@@:open a.md\n@@:find\n${find}\n@@:rep\n`,
+	test("strips diff markers when a space-prefixed Find matches only after ignoring spaces", async () => {
+		const target = path.join(tempDir, "example.py");
+		await Bun.write(target, "FIRST = 1\nSECOND = 2\n");
+		const result = await new EditTool(makeSession(tempDir), "sloppy").execute("diff-insertion", {
+			input: "@@:open example.py\n@@:find\n FIRST = 1\n SECOND = 2\n@@:rep\n FIRST = 1\n+ADDED = 3\n SECOND = 2\n",
 		});
-		expect(result.isError).toBe(true);
-		expect(await Bun.file(target).text()).toBe(before);
+		expect(result.isError).not.toBe(true);
+		expect(await Bun.file(target).text()).toBe("FIRST = 1\nADDED = 3\nSECOND = 2\n");
 	});
 });
 

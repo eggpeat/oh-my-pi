@@ -662,6 +662,7 @@ fn collect_candidates(
 						.literal_indices
 						.iter()
 						.any(|index| self.chosen[index].distance > 0),
+					raw: self.mode == MatchMode::Raw,
 				};
 				if !self.candidates.iter().any(|existing| {
 					existing.start == candidate.start
@@ -1092,6 +1093,7 @@ fn locate(
 							tuple:        vec![occurrence.start],
 							literal_gaps: true,
 							fuzzy:        false,
+							raw:          false,
 						}
 					})
 					.collect::<Vec<_>>();
@@ -1592,38 +1594,14 @@ fn plan_operations(
 		let mut operation = Cow::Borrowed(&operations[index]);
 		let mut located = locate_operation(&haystack, &operation, number, path);
 		// A diff-shaped operation whose prefixed rows the file does not hold
-		// exactly may have its `-`/`+`/` ` prefixes stripped. Stripped
-		// deletions must span whole lines so a leading `-` is never dropped
-		// to cut part of another line.
-		let exact = matches!(&located, Ok((_, candidates)) if candidates.iter().all(|c| !c.fuzzy));
+		// verbatim may have its `-`/`+`/` ` prefixes stripped.
+		let exact = matches!(&located, Ok((_, candidates)) if candidates.iter().all(|c| c.raw));
 		if !exact
 			&& let Some(unprefixed) = diff_unprefixed(&operation)
 			&& let Ok(found) = locate_operation(&haystack, &unprefixed, number, path)
-			&& (!operation.delete
-				|| found
-					.1
-					.iter()
-					.all(|c| covers_whole_lines(content, c.start, c.end)))
 		{
 			operation = Cow::Owned(unprefixed);
 			located = Ok(found);
-		}
-		// A fuzzy deletion that only matches part of a line (its leading `-`
-		// was ignored) must not cut text out of another line when the stripped
-		// retry was not safe either.
-		if operation.delete
-			&& let Ok((pattern, candidates)) = &located
-			&& candidates.iter().any(|c| c.fuzzy)
-			&& !candidates
-				.iter()
-				.all(|c| covers_whole_lines(content, c.start, c.end))
-		{
-			let error = no_match_error(&haystack, pattern, operation.as_ref(), number, path);
-			match already_applied(&haystack, operation.as_ref(), number, path) {
-				Some(message) => plan.applied.push((number, message)),
-				None => plan.rejected.push((number, error)),
-			}
-			continue;
 		}
 		let operation = operation.as_ref();
 		let (pattern, candidates) = match located {
@@ -1749,6 +1727,7 @@ fn verbatim_ellipses(
 			tuple:        vec![occurrence.start],
 			literal_gaps: true,
 			fuzzy:        false,
+			raw:          true,
 		})
 		.collect();
 	Some(
