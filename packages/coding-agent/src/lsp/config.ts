@@ -870,13 +870,10 @@ export function getServersForFile(config: LspConfig, file: string): Array<[strin
 	const filePath = path.resolve(config.nested?.cwd ?? "", file);
 	activateNestedServers(config, filePath);
 	const matches = new Map<string, ServerConfig>();
-	const insideCwd = config.nested === undefined || isInside(filePath, config.nested.cwd);
-	if (insideCwd) {
-		for (const [name, serverConfig] of Object.entries(config.servers)) {
-			if (serverHandlesFile(serverConfig, filePath)) matches.set(name, serverConfig);
-		}
+	for (const [name, serverConfig] of Object.entries(config.servers)) {
+		if (serverHandlesFile(serverConfig, filePath)) matches.set(name, serverConfig);
 	}
-	// A file outside the cwd is served only by its own project's servers, never the session's.
+	// A project's server for the same name replaces the session's copy for files outside the cwd.
 	for (const [name, , project] of externalProjects(config, filePath)) {
 		const server = project?.servers[name];
 		if (server) matches.set(name, server);

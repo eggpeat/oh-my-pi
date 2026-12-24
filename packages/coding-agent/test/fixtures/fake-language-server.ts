@@ -3,9 +3,9 @@
  * Content-Length-framed JSON-RPC and exposes its own observations through
  * private methods:
  *
- * - `fake/state` (request): pid, ppid, initialize count, open/closed documents,
- *   every request id it received, and the `FAKE_LS_MARK` / `OMP_DAEMON_DIR`
- *   values of its own environment.
+ * - `fake/state` (request): pid, ppid, working directory, initialize count, open/closed
+ * documents, every request id it received, and the `FAKE_LS_MARK` / `OMP_DAEMON_DIR`
+ * values of its own environment.
  * - `fake/echo` (request, `{ value, hold? }`): answers `{ value }`; with `hold`
  *   the answer waits for a `fake/release` notification.
  * - `fake/drain` (request): answers once every held echo has been answered.
@@ -92,6 +92,7 @@ async function handle(message: Message): Promise<void> {
 			respond(id, {
 				pid: process.pid,
 				ppid: process.ppid,
+				cwd: process.cwd(),
 				initializeCount,
 				open: [...openDocuments],
 				closed: closedDocuments,

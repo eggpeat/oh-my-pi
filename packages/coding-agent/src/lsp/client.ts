@@ -280,6 +280,7 @@ async function connectSharedLspTransport(opts: {
 	command: string;
 	args: string[];
 	cwd: string;
+	spawnCwd: string;
 	env?: Record<string, string>;
 	initializationOptions: unknown;
 	signal?: AbortSignal;
@@ -291,6 +292,7 @@ async function connectSharedLspTransport(opts: {
 			command: opts.command,
 			args: opts.args,
 			cwd: opts.cwd,
+			spawnCwd: opts.spawnCwd,
 			env: opts.env,
 			initializationOptions: opts.initializationOptions,
 			spawnEnv: workerEnvFromParent(opts.env),
@@ -1890,7 +1892,7 @@ export async function getOrCreateClient(
 
 	// Create new client with lock
 	const lockToken = Symbol();
-	// A server discovered above the session cwd works in that project, not the subdirectory.
+	// A discovered project root is the server's workspace, whether or not it may launch there.
 	const root = config.rootDir ?? cwd;
 	const clientPromise = (async () => {
 		const rawCommand = config.resolvedCommand ?? config.command;
@@ -1912,8 +1914,9 @@ export async function getOrCreateClient(
 			? await getLspmuxCommand(baseCommand, baseArgs)
 			: { command: baseCommand, args: baseArgs };
 		const { command, args } = wrapped;
-		// An outside workspace root does not grant access to its Python environment.
+		// Only a trusted ancestor may launch the server or supply its Python environment.
 		const trustedRoot = root !== cwd && isTrustedAncestorDir(cwd, root);
+		const launchCwd = trustedRoot ? root : cwd;
 		const venvEnv = (trustedRoot ? await virtualEnvOverlay(root) : undefined) ?? (await virtualEnvOverlay(cwd));
 		const env = venvEnv ? { ...wrapped.env, ...venvEnv } : wrapped.env;
 
@@ -1922,12 +1925,20 @@ export async function getOrCreateClient(
 		// to a private spawn so LSP never regresses on daemon trouble.
 		const sharedProc =
 			isSharedLspEnabled() && command === baseCommand
-				? await connectSharedLspTransport({ command, args, cwd: root, env, initializationOptions, signal })
+				? await connectSharedLspTransport({
+						command,
+						args,
+						cwd: root,
+						spawnCwd: launchCwd,
+						env,
+						initializationOptions,
+						signal,
+					})
 				: null;
 		const proc =
 			sharedProc ??
 			ptree.spawn([command, ...args], {
-				cwd: root,
+				cwd: launchCwd,
 				stdin: "pipe",
 				detached: process.platform !== "win32",
 				env: env ? { ...Bun.env, ...env } : undefined,

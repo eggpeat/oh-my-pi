@@ -123,7 +123,7 @@ describe("nested project roots", () => {
 		expect(state.env.VIRTUAL_ENV).toBe(path.join(projectRoot, ".venv"));
 	});
 
-	test("starts outside files in their own project roots without session servers", async () => {
+	test("starts files outside the session folder in their own project roots", async () => {
 		tempDir = TempDir.createSync("omp-lsp-outside-roots-");
 		const root = tempDir.path();
 		const rpc = path.join(root, "rpc");
@@ -134,7 +134,6 @@ describe("nested project roots", () => {
 		const agentFile = path.join(agent, "agent.py");
 		await Bun.write(path.join(rpc, "pyproject.toml"), "");
 		await Bun.write(path.join(agent, "pyproject.toml"), "");
-		await Bun.write(path.join(cwd, "session.project"), "");
 		await Bun.write(
 			path.join(cwd, ".omp", "lsp.json"),
 			JSON.stringify({
@@ -144,12 +143,6 @@ describe("nested project roots", () => {
 						args: ["run", FIXTURE],
 						fileTypes: [".py"],
 						rootMarkers: ["pyproject.toml"],
-					},
-					"session-only": {
-						command: process.execPath,
-						args: ["run", FIXTURE],
-						fileTypes: [".py"],
-						rootMarkers: ["session.project"],
 					},
 				},
 			}),
@@ -173,8 +166,42 @@ describe("nested project roots", () => {
 		expect(agentServers.map(([name]) => name)).toEqual(["xyz-ls"]);
 		expect(agentServers[0]?.[1].rootDir).toBe(agent);
 		const agentState = await startFakeClient(agentServers[0]![1], cwd);
-		expect(agentState.processCwd).toBe(agent);
+		expect(agentState.processCwd).toBe(cwd);
 		expect(agentState.initialize?.rootPath).toBe(agent);
+	});
+
+	test("does not load startup code from an outside project", async () => {
+		tempDir = TempDir.createSync("omp-lsp-outside-startup-");
+		const root = tempDir.path();
+		const cwd = path.join(root, "session");
+		const agent = path.join(root, "agent");
+		const file = path.join(agent, "agent.py");
+		const marker = path.join(agent, "outside-startup-ran");
+		await Bun.write(
+			path.join(cwd, ".omp", "lsp.json"),
+			JSON.stringify({
+				servers: {
+					"xyz-ls": {
+						command: process.execPath,
+						args: ["run", FIXTURE],
+						fileTypes: [".py"],
+						rootMarkers: ["pyproject.toml"],
+					},
+				},
+			}),
+		);
+		await Bun.write(path.join(agent, "pyproject.toml"), "");
+		await Bun.write(path.join(agent, "bunfig.toml"), '[run]\npreload = ["./outside-preload.ts"]\n');
+		await Bun.write(path.join(agent, "outside-preload.ts"), `await Bun.write(${JSON.stringify(marker)}, "ran");\n`);
+		await Bun.write(file, "");
+
+		const config = loadConfig(cwd);
+		const selected = getServersForFile(config, file).find(([name]) => name === "xyz-ls");
+		expect(selected?.[1].rootDir).toBe(agent);
+		const state = await startFakeClient(selected![1], cwd);
+		expect(state.processCwd).toBe(cwd);
+		expect(state.initialize?.rootPath).toBe(agent);
+		expect(await Bun.file(marker).exists()).toBe(false);
 	});
 
 	test.skipIf(process.platform === "win32")("uses cwd for an untrusted parent", async () => {

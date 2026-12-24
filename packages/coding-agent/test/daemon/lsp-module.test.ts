@@ -45,6 +45,7 @@ interface RpcMessage {
 interface FakeState {
 	pid: number;
 	ppid: number;
+	cwd: string;
 	initializeCount: number;
 	open: string[];
 	closed: string[];
@@ -259,6 +260,19 @@ describe("daemon lsp module", () => {
 		expect(secondState.initializeCount).toBe(1);
 	});
 
+	test("a server with a separate launch folder runs there while its identity keeps the workspace root", async () => {
+		const client = await daemon();
+		const workspace = path.join(cwd, "workspace");
+		const launch = path.join(cwd, "launch");
+		await Promise.all([fs.mkdir(workspace), fs.mkdir(launch)]);
+		const server = serverParams({ cwd: workspace, spawnCwd: launch });
+		const session = await connect(client, server);
+		await session.initialize();
+
+		expect((await session.state()).cwd).toBe(launch);
+		expect((await acquire(client, { ...server, spawnCwd: workspace })).key).not.toBe(muxServerKey(server));
+	});
+
 	test("the server runs with the client-supplied env and reassembles frames split across chunks both ways", async () => {
 		const client = await daemon();
 		const spawnEnv = { ...BASE_ENV, FAKE_LS_MARK: "from-client" };
@@ -310,6 +324,24 @@ describe("lsp client shared-server connector", () => {
 		// The connector keys the server exactly like this: no lspmux env, `{}` initialization options.
 		const server: LspServerParams = { command: missing, args: [], cwd, initializationOptions: {} };
 		expect((await acquireIdle(client, server)).key).toBe(muxServerKey(server));
+	});
+
+	test("outside project roots use separate shared servers but launch in the session folder", async () => {
+		const firstRoot = path.join(cwd, "workspace-a");
+		const secondRoot = path.join(cwd, "workspace-b");
+		await Promise.all([fs.mkdir(firstRoot), fs.mkdir(secondRoot)]);
+		const [first, second] = await Promise.all([
+			getOrCreateClient({ ...fixtureConfig, rootDir: firstRoot }, cwd, 20_000),
+			getOrCreateClient({ ...fixtureConfig, rootDir: secondRoot }, cwd, 20_000),
+		]);
+		const [firstState, secondState] = await Promise.all([
+			sendRequest(first, "fake/state", {}, undefined, 10_000) as Promise<FakeState>,
+			sendRequest(second, "fake/state", {}, undefined, 10_000) as Promise<FakeState>,
+		]);
+		harness.track(firstState.pid, secondState.pid);
+
+		expect(firstState.pid).not.toBe(secondState.pid);
+		expect([firstState.cwd, secondState.cwd]).toEqual([cwd, cwd]);
 	});
 
 	test("a startup cancelled while attaching to the shared server does not fail later acquisitions", async () => {
