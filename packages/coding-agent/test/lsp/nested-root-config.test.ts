@@ -123,6 +123,44 @@ describe("nested project roots", () => {
 		expect(state.env.VIRTUAL_ENV).toBe(path.join(projectRoot, ".venv"));
 	});
 
+	test("honors lsp.localBinaries for a parent-only virtualenv and isolates clients by policy", async () => {
+		tempDir = TempDir.createSync("omp-lsp-ancestor-venv-policy-");
+		const projectRoot = tempDir.path();
+		const cwd = path.join(projectRoot, "pkg");
+		await Bun.write(path.join(projectRoot, "pyproject.toml"), "");
+		await Bun.write(path.join(projectRoot, ".venv", "pyvenv.cfg"), "");
+		await Bun.write(
+			path.join(cwd, ".omp", "lsp.json"),
+			JSON.stringify({
+				servers: {
+					"xyz-ls": {
+						command: process.execPath,
+						args: ["run", FIXTURE],
+						fileTypes: [".py"],
+						rootMarkers: ["pyproject.toml"],
+					},
+				},
+			}),
+		);
+		const file = path.join(cwd, "example.py");
+		await Bun.write(file, "");
+		const venv = path.join(projectRoot, ".venv");
+		const venvBin = path.join(venv, process.platform === "win32" ? "Scripts" : "bin");
+
+		const pathOnly = loadConfig(cwd, { projectConfig: true, localBinaries: false });
+		const selected = getServersForFile(pathOnly, file).find(([name]) => name === "xyz-ls");
+		expect(selected).toBeDefined();
+		const state = await startFakeClient(selected![1], cwd);
+		expect(state.env.VIRTUAL_ENV).not.toBe(venv);
+		expect(String(state.env.PATH).split(path.delimiter)[0]).not.toBe(venvBin);
+
+		const trusted = loadConfig(cwd, { projectConfig: true, localBinaries: true });
+		const trustedSelected = getServersForFile(trusted, file).find(([name]) => name === "xyz-ls");
+		expect(trustedSelected).toBeDefined();
+		const trustedState = await startFakeClient(trustedSelected![1], cwd);
+		expect(trustedState.env.VIRTUAL_ENV).toBe(venv);
+	});
+
 	test("starts files outside the session folder in their own project roots", async () => {
 		tempDir = TempDir.createSync("omp-lsp-outside-roots-");
 		const root = tempDir.path();

@@ -342,6 +342,8 @@ export interface ServerConfig {
 	resolvedCommand?: string;
 	/** Discovered project root for a parent session project or an outside file; used as the client workspace. */
 	rootDir?: string;
+	/** Whether the server's launch environment may include project-local Python virtualenvs (`lsp.localBinaries`). */
+	allowLocalVenv?: boolean;
 	/**
 	 * Custom linter client factory. If provided, creates a custom client instead of using LSP.
 	 * The client handles format/lint operations. Useful for tools with buggy LSP implementations.

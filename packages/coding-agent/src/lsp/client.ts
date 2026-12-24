@@ -17,7 +17,7 @@ import { encodeMessageFrame, readFramedMessages } from "../jsonrpc/message-frami
 import { ToolAbortError, ToolError, throwIfAborted } from "../tools/tool-errors";
 import { resolveSyscallTarget } from "../tools/path-utils";
 import { findRepoRoot } from "../capability/fs";
-import { getIdleTimeoutMs, isTrustedAncestorDir } from "./config";
+import { DEFAULT_LSP_SOURCE_POLICY, getConfig, getIdleTimeoutMs, isTrustedAncestorDir } from "./config";
 import {
 	applyWorkspaceEdit,
 	type ExecutedWorkspaceChange,
@@ -1695,6 +1695,7 @@ function clientKey(config: ServerConfig, cwd: string): string {
 		config.initOptions ?? null,
 		config.settings ?? null,
 		config.languageId ?? null,
+		config.allowLocalVenv ?? null,
 	]);
 	return `${spawnCommand}:${cwd}:${identity}`;
 }
@@ -1917,7 +1918,11 @@ export async function getOrCreateClient(
 		// Only a trusted ancestor may launch the server or supply its Python environment.
 		const trustedRoot = root !== cwd && isTrustedAncestorDir(cwd, root);
 		const launchCwd = trustedRoot ? root : cwd;
-		const venvEnv = (trustedRoot ? await virtualEnvOverlay(root) : undefined) ?? (await virtualEnvOverlay(cwd));
+		const allowLocalVenv =
+			config.allowLocalVenv ?? getConfig(cwd, DEFAULT_LSP_SOURCE_POLICY).policy?.localBinaries ?? true;
+		const venvEnv = allowLocalVenv
+			? ((trustedRoot ? await virtualEnvOverlay(root) : undefined) ?? (await virtualEnvOverlay(cwd)))
+			: undefined;
 		const env = venvEnv ? { ...wrapped.env, ...venvEnv } : wrapped.env;
 
 		// Prefer the daemon-shared server unless an external lspmux wrapper is

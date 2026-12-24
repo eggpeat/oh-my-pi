@@ -554,7 +554,7 @@ export function loadConfig(cwd: string, policy: LspSourcePolicy = DEFAULT_LSP_SO
 			unresolved[name] = config;
 			continue;
 		}
-		servers[name] = { ...config, resolvedCommand: resolved };
+		servers[name] = { ...config, resolvedCommand: resolved, allowLocalVenv: policy.localBinaries };
 	}
 	selectTypescriptServer(servers, cwd);
 
@@ -711,10 +711,12 @@ function activateNestedServers(config: LspConfig, filePath: string): void {
 			(config.unresolved ??= {})[name] = serverConfig;
 			continue;
 		}
-		activated[name] =
-			rootDir === undefined
-				? { ...serverConfig, resolvedCommand: resolved }
-				: { ...serverConfig, resolvedCommand: resolved, rootDir };
+		activated[name] = {
+			...serverConfig,
+			resolvedCommand: resolved,
+			allowLocalVenv: config.policy?.localBinaries ?? true,
+			...(rootDir === undefined ? {} : { rootDir }),
+		};
 		projectDir ??= rootDir ?? (inside ? markerDir : nested.cwd);
 	}
 	if (projectDir === undefined) return;
@@ -748,8 +750,9 @@ function resolveProjectServers(nested: NestedServers, markerDir: string): Projec
 			localRoots: [],
 			cache: WhichCachePolicy.Fresh,
 		});
-		if (resolved) servers[candidate] = { ...serverConfig, resolvedCommand: resolved, rootDir: markerDir };
-		else unresolved[candidate] = serverConfig;
+		if (resolved) {
+			servers[candidate] = { ...serverConfig, resolvedCommand: resolved, rootDir: markerDir, allowLocalVenv: false };
+		} else unresolved[candidate] = serverConfig;
 	}
 	selectTypescriptServer(servers, markerDir);
 	return { servers, unresolved, considered };
