@@ -8,6 +8,7 @@ import {
 	transcriptDigest,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import type { ImageContent, Message, TextContent, UserMessage } from "@oh-my-pi/pi-ai/types";
+import { compactShakeText, shakeCompactFooter } from "@oh-my-pi/pi-utils/shake-text";
 import { assistantMessage, toolResultMessage } from "./helpers/uai2";
 
 function user(content: string | (TextContent | ImageContent)[]): UserMessage {
@@ -214,6 +215,144 @@ describe("antigravity-cli planTurn", () => {
 		const ledger = { entries: ledgerEntries(messages) };
 		messages[0] = user("[shaken ~20 tokens]");
 		expect(planTurn([...messages, user("next")], ledger).kind).toBe("fresh");
+
+		messages[0] = user("[shaken ~600 tokens]");
+		expect(planTurn([...messages, user("next")], ledger).kind).toBe("fresh");
+	});
+
+	it("resumes after Stage 4a prose compaction or elision and rejects tampered prose digests", () => {
+		const prose = Array.from(
+			{ length: 60 },
+			(_, index) => `Paragraph line ${index}: detailed explanation about legacy parser internals and tradeoffs.`,
+		).join("\n");
+		const compacted = compactShakeText(prose, {
+			footer: omitted => shakeCompactFooter(omitted, 900, 1, "4"),
+		});
+		if (!compacted) throw new Error("expected prose fixture to compact");
+		const withFence = `${prose}\n\`\`\`ts\nconst legacy = true;\n\`\`\`\n${prose}`;
+		const next = user("continue");
+
+		const compactedMessages: Message[] = [
+			user("start"),
+			assistantMessage([{ type: "text", text: prose }], { stopReason: "stop" }),
+		];
+		const compactedLedger = { entries: ledgerEntries(compactedMessages) };
+		compactedMessages[1] = assistantMessage([{ type: "text", text: compacted }], { stopReason: "stop" });
+		expect(planTurn([...compactedMessages, next], compactedLedger)).toEqual({
+			kind: "resume",
+			toolResult: undefined,
+			input: [next],
+		});
+
+		const tampered = [...compactedMessages];
+		tampered[1] = assistantMessage(
+			[{ type: "text", text: compacted.replace("Paragraph line 0", "Tampered line 0") }],
+			{
+				stopReason: "stop",
+			},
+		);
+		expect(planTurn([...tampered, next], compactedLedger).kind).toBe("fresh");
+
+		const elidedMessages: Message[] = [
+			user("start"),
+			assistantMessage([{ type: "text", text: prose }], { stopReason: "stop" }),
+		];
+		const elidedLedger = { entries: ledgerEntries(elidedMessages) };
+		elidedMessages[1] = assistantMessage(
+			[{ type: "text", text: "[shaken ~900 tokens — recover: local://4.log (region 1)]" }],
+			{ stopReason: "stop" },
+		);
+		expect(planTurn([...elidedMessages, next], elidedLedger)).toEqual({
+			kind: "resume",
+			toolResult: undefined,
+			input: [next],
+		});
+
+		const fencedProseMessages: Message[] = [
+			user("start"),
+			assistantMessage([{ type: "text", text: withFence }], { stopReason: "stop" }),
+		];
+		const fencedProseLedger = { entries: ledgerEntries(fencedProseMessages) };
+		fencedProseMessages[1] = assistantMessage([{ type: "text", text: "[shaken ~1800 tokens]" }], {
+			stopReason: "stop",
+		});
+		expect(planTurn([...fencedProseMessages, next], fencedProseLedger)).toEqual({
+			kind: "resume",
+			toolResult: undefined,
+			input: [next],
+		});
+
+		const shortProse = "Short note that must stay intact.";
+		const shortMessages: Message[] = [
+			user("start"),
+			assistantMessage([{ type: "text", text: shortProse }], { stopReason: "stop" }),
+		];
+		const shortLedger = { entries: ledgerEntries(shortMessages) };
+		shortMessages[1] = assistantMessage([{ type: "text", text: "[shaken ~10 tokens]" }], { stopReason: "stop" });
+		expect(planTurn([...shortMessages, next], shortLedger).kind).toBe("fresh");
+	});
+
+	it("resumes after a paired tool exchange collapses and rejects arbitrary call edits", () => {
+		const call = {
+			type: "toolCall" as const,
+			id: "w1",
+			name: "write",
+			arguments: { path: "src/gen.ts", content: "x".repeat(1_000) },
+		};
+		const other = { type: "toolCall" as const, id: "r1", name: "read", arguments: { path: "src/a.ts" } };
+		const base: Message[] = [
+			user("generate file"),
+			assistantMessage([{ type: "thinking", thinking: "plan" }, call, other], { stopReason: "toolUse" }),
+			toolResultMessage("w1", "Wrote src/gen.ts", { toolName: "write" }),
+			toolResultMessage("r1", "file contents", { toolName: "read" }),
+			assistantMessage([{ type: "text", text: "done" }], { stopReason: "stop" }),
+		];
+		const ledger = { entries: ledgerEntries(base) };
+		const next = user("continue");
+
+		const collapsed = [...base];
+		collapsed[1] = assistantMessage([{ ...call, arguments: {} }, other], { stopReason: "toolUse" });
+		collapsed[2] = toolResultMessage("w1", "[collapsed 1 tool call (write) — recover: local://7.log]", {
+			toolName: "write",
+			collapsedStub: true,
+		});
+		expect(planTurn([...collapsed, next], ledger)).toEqual({
+			kind: "resume",
+			toolResult: undefined,
+			input: [next],
+		});
+
+		const editedArgs = [...collapsed];
+		editedArgs[1] = assistantMessage([{ ...call, arguments: { path: "src/other.ts" } }, other], {
+			stopReason: "toolUse",
+		});
+		expect(planTurn([...editedArgs, next], ledger).kind).toBe("fresh");
+
+		const renamedCall = [...collapsed];
+		renamedCall[1] = assistantMessage([{ ...call, name: "edit", arguments: {} }, other], { stopReason: "toolUse" });
+		expect(planTurn([...renamedCall, next], ledger).kind).toBe("fresh");
+
+		const uncollapsedOther = [...collapsed];
+		uncollapsedOther[1] = assistantMessage(
+			[
+				{ ...call, arguments: {} },
+				{ ...other, arguments: {} },
+			],
+			{ stopReason: "toolUse" },
+		);
+		expect(planTurn([...uncollapsedOther, next], ledger).kind).toBe("fresh");
+
+		const mismatchedStub = [...collapsed];
+		mismatchedStub[2] = toolResultMessage("w1", "[collapsed 1 tool call (write)]", {
+			toolName: "bash",
+			collapsedStub: true,
+		});
+		expect(planTurn([...mismatchedStub, next], ledger).kind).toBe("fresh");
+
+		const unannotatedStub = [...base];
+		unannotatedStub[1] = assistantMessage([{ ...call, arguments: {} }, other], { stopReason: "toolUse" });
+		unannotatedStub[2] = toolResultMessage("w1", "[collapsed 1 tool call (write)]", { toolName: "write" });
+		expect(planTurn([...unannotatedStub, next], ledger).kind).toBe("fresh");
 	});
 
 	it("reseeds when dropping thinking also changes a tool call", () => {
