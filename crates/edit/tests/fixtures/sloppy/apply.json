@@ -1472,6 +1472,32 @@
    }
   },
   {
+   "name": "keeps a leading plus operator when a space-prefixed Find matches inside a line",
+   "files": {
+    "a.ts": "const n = 10+2;\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\n +2\n@@:rep\n+3\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "const n = 10+3;\n"
+    }
+   }
+  },
+  {
+   "name": "does not strip a dash prefix into a partial-line deletion when the prefixed Find misses",
+   "files": {
+    "a.md": "- black cat\n"
+   },
+   "args": {
+    "input": "@@:open a.md\n@@:find\n- cat\n@@:rep\n"
+   },
+   "expect": {
+    "error": "did not match a.md"
+   }
+  },
+  {
    "name": "a withheld overlapping op never matches text the earlier op wrote",
    "files": {
     "a.ts": "foo();\nbar();\n"

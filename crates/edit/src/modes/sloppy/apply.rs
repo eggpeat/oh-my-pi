@@ -1595,25 +1595,23 @@ fn plan_operations(
 		let mut located = locate_operation(&haystack, &operation, number, path);
 		// A diff-shaped operation whose prefixed rows the file does not hold
 		// verbatim may have its `-`/`+`/` ` prefixes stripped, unless a
-		// `-`-marked Find already matched non-fuzzily (literal `-` rows) or the
-		// stripped retry neither spans whole lines nor matches the same spans as
-		// the original match.
+		// `-`-marked Find already matched non-fuzzily (literal `-` rows). The
+		// stripped retry must span whole lines, except that a fuzzy `-`-marked
+		// match (missing the `-`) may retry on the exact same spans.
 		let exact = matches!(&located, Ok((_, candidates)) if candidates.iter().all(|c| c.raw));
 		if !exact
 			&& let Some(unprefixed) = diff_unprefixed(&operation)
 			&& !(unprefixed.find_marked
 				&& matches!(&located, Ok((_, candidates)) if candidates.iter().all(|c| !c.fuzzy)))
 			&& let Ok(found) = locate_operation(&haystack, &unprefixed.operation, number, path)
-			&& match &located {
-				Err(_) => true,
-				Ok((_, candidates)) => {
-					found
-						.1
-						.iter()
-						.all(|c| covers_whole_lines(content, c.start, c.end))
-						|| same_spans(candidates, &found.1)
-				},
-			} {
+			&& (found
+				.1
+				.iter()
+				.all(|c| covers_whole_lines(content, c.start, c.end))
+				|| (unprefixed.find_marked
+					&& matches!(&located, Ok((_, candidates)) if candidates.iter().any(|c| c.fuzzy)
+						&& same_spans(candidates, &found.1))))
+		{
 			operation = Cow::Owned(unprefixed.operation);
 			located = Ok(found);
 		}
