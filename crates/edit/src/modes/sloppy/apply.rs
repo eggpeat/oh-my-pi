@@ -1597,9 +1597,9 @@ fn plan_operations(
 		// verbatim may have its `-`/`+`/` ` prefixes stripped, unless a
 		// `-`-marked Find already matched non-fuzzily (literal `-` rows). The
 		// stripped retry must span whole lines, except that a fuzzy `-`-marked
-		// match (missing the `-`) or a pure insertion (the replacement repeats
-		// every Find row as context and only adds `+` rows) may retry on the
-		// exact same spans.
+		// match (missing the `-`) may retry on the exact same spans, and a pure
+		// insertion (the replacement repeats every Find row as context and only
+		// adds `+` rows) may retry on the same spans ignoring leading blanks.
 		let exact = matches!(&located, Ok((_, candidates)) if candidates.iter().all(|c| c.raw));
 		if !exact
 			&& let Some(unprefixed) = diff_unprefixed(&operation)
@@ -1614,8 +1614,11 @@ fn plan_operations(
 					&& matches!(&located, Ok((_, candidates)) if candidates.iter().any(|c| c.fuzzy)
 						&& same_spans(candidates, &found.1)))
 				|| (unprefixed.context_preserved
-					&& matches!(&located, Ok((_, candidates)) if same_spans(candidates, &found.1))))
-		{
+					&& matches!(&located, Ok((_, candidates)) if same_spans_ignoring_indent(
+						content,
+						candidates,
+						&found.1
+					)))) {
 			operation = Cow::Owned(unprefixed.operation);
 			located = Ok(found);
 		}
@@ -1662,6 +1665,25 @@ fn same_spans(left: &[Candidate], right: &[Candidate]) -> bool {
 			.iter()
 			.zip(right)
 			.all(|(a, b)| a.start == b.start && a.end == b.end)
+}
+
+/// Like [`same_spans`], but tolerates one match starting at its line's leading
+/// blanks and the other at the first visible character of that same line: a
+/// match found through normalization starts at the first non-whitespace byte,
+/// while its unprefixed form found verbatim starts before the indentation.
+fn same_spans_ignoring_indent(content: &str, left: &[Candidate], right: &[Candidate]) -> bool {
+	left.len() == right.len()
+		&& left.iter().zip(right).all(|(a, b)| {
+			if a.start == b.start && a.end == b.end {
+				return true;
+			}
+			let (lo, hi) = (a.start.min(b.start), a.start.max(b.start));
+			a.end == b.end
+				&& line_start(content, lo) == line_start(content, hi)
+				&& content[lo..hi]
+					.bytes()
+					.all(|byte| matches!(byte, b' ' | b'\t'))
+		})
 }
 
 struct UnprefixedDiff {

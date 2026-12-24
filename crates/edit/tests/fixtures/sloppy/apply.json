@@ -1512,6 +1512,20 @@
    }
   },
   {
+   "name": "strips indented diff row prefixes for a pure insertion before a trailing comment",
+   "files": {
+    "example.py": "def f():\n    first = 1\n    second = 2  # keep\n"
+   },
+   "args": {
+    "input": "@@:open example.py\n@@:find\n     first = 1\n     second = 2\n@@:rep\n     first = 1\n+    added = 3\n     second = 2\n"
+   },
+   "expect": {
+    "files": {
+     "example.py": "def f():\n    first = 1\n    added = 3\n    second = 2  # keep\n"
+    }
+   }
+  },
+  {
    "name": "a withheld overlapping op never matches text the earlier op wrote",
    "files": {
     "a.ts": "foo();\nbar();\n"
