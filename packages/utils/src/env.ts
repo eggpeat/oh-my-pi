@@ -286,47 +286,44 @@ export function parseEnvFile(filePath: string): Record<string, string> {
 	return result;
 }
 
+/** `true` when a launch from the home directory makes the project `.env` the user's own `~/.env`. */
+function launchDirIsHome(): boolean {
+	return normalizePathForComparison(launchProjectDir) === normalizePathForComparison(homeDir);
+}
+
 /**
- * The launch project's dotenv files that can define a name in this process, in the order Bun's
- * autoload and {@link filterChildShellEnvInternal} apply them.
+ * `true` when the launch project's dotenv files supply `name`'s value: `name` is set, yet
+ * {@link filterChildShellEnv} — which starts from the launch environment, uses the launch mode's
+ * dotenv files and restores launcher-owned values — leaves it out.
  */
-function launchProjectDotenvFiles(env: NodeJS.ProcessEnv): string[] {
-	const snapshot = env === Bun.env || env === process.env ? launchEnvValues : undefined;
-	const mode = `.env.${snapshot?.get("NODE_ENV") ?? env.NODE_ENV ?? "development"}`;
-	const files = [".env", mode, ".env.local", `${mode}.local`];
-	// Without a launch snapshot NODE_ENV may itself have come from dotenv, so the default-mode files stay candidates.
-	if (!snapshot && mode !== ".env.development") files.push(".env.development", ".env.development.local");
-	return files;
+function projectSuppliedEnvName(name: string, env: NodeJS.ProcessEnv): boolean {
+	if (env[name] === undefined || launchDirIsHome()) return false;
+	return filterChildShellEnv(env, launchProjectDir)[name] === undefined;
 }
 
-/** Every value the launch project's dotenv files define for `name`, raw and `$VAR`-expanded. */
-function projectDotenvValues(name: string, env: NodeJS.ProcessEnv): Set<string> {
-	const values = new Set<string>();
-	for (const file of launchProjectDotenvFiles(env)) {
-		const parsed = parseEnvFile(path.join(launchProjectDir, file));
-		const raw = parsed[name];
-		if (raw === undefined) continue;
-		values.add(raw);
-		values.add(expandDotenvValues(parsed, env as Record<string, string>)[name] ?? raw);
-	}
-	return values;
-}
+/** Names that choose which `.env` files omp reads next to its global config. */
+const DIR_CHOOSING_ENV_NAMES = ["PI_CODING_AGENT_DIR", "PI_CONFIG_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
 
 /**
- * `name`'s value as the operator's own environment defines it — `undefined` when the launch
- * project's dotenv files are its only source, so a repository never chooses it. A live value no
- * project file defines is the operator's (a shell export, or a host that set it after launch); when
- * the project's value is the live one, only what the process was launched with stays the operator's,
- * as {@link filterChildShellEnvInternal} restores it for child shells.
+ * `name`'s value as the operator's own environment defines it — `undefined` when a project chose it,
+ * so a repository never supplies it. The launch environment is the authority (as in
+ * {@link filterChildShellEnv}): a value set by a host after launch also counts, unless it matches what
+ * omp loaded from an agent-directory or config-root `.env` that a project chose.
  */
 export function operatorEnvValue(name: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
-	const live = env[name];
+	if (launchDirIsHome()) return env[name];
+	const live = filterChildShellEnv(env, launchProjectDir)[name];
 	if (live === undefined) return undefined;
-	// A launch from the home directory reads the user's own `~/.env` as the project file; it is the operator's.
-	if (normalizePathForComparison(launchProjectDir) === normalizePathForComparison(homeDir)) return live;
-	if (!projectDotenvValues(name, env).has(live)) return live;
-	const snapshot = env === Bun.env || env === process.env ? launchEnvValues : undefined;
-	return snapshot?.get(name);
+	const isProcessEnv = env === Bun.env || env === process.env;
+	if (isProcessEnv && DIR_CHOOSING_ENV_NAMES.some(entry => projectSuppliedEnvName(entry, env))) {
+		// When a project chose the agent dir or config root, omp's `agentEnv` / `piEnv` were read from a
+		// project location too. omp applies them as `Bun.env[key] = file[key]`, so their values arrive verbatim.
+		for (const source of [agentEnv, piEnv]) {
+			const supplied = source[name];
+			if (supplied !== undefined && supplied === live) return launchEnvValues?.get(name);
+		}
+	}
+	return live;
 }
 
 // Eagerly parse the user's $HOME/.env and the launch project's .env
