@@ -10,7 +10,7 @@ import chalk from "@oh-my-pi/pi-utils/chalk";
 import { Settings } from "../config/settings";
 import { resolveOrDefaultProjectRegistryPath } from "../discovery/helpers";
 import { PluginManager, parseSettingValue, validateSetting } from "../extensibility/plugins";
-import { cfgPluginsDoctorLoadExtensions } from "../extensibility/settings";
+import { cfgOperatorPluginsDoctorLoadExtensions } from "../extensibility/settings";
 import { setInstalledPluginEnabled } from "../extensibility/plugins/toggle";
 import {
 	getInstalledPluginsRegistryPath,
@@ -763,7 +763,7 @@ async function handleDoctor(
 ): Promise<void> {
 	if (flags.fix) refuseDryRun(flags, "doctor --fix");
 	const settings = await Settings.loadReadOnly({ cwd: getProjectDir() });
-	const loadExtensions = flags.loadExtensions === true || cfgPluginsDoctorLoadExtensions.get(settings);
+	const loadExtensions = flags.loadExtensions === true || cfgOperatorPluginsDoctorLoadExtensions.get(settings);
 	const checks = await manager.doctor({ fix: flags.fix, loadExtensions });
 
 	if (flags.json) {

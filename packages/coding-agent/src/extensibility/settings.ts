@@ -2,7 +2,7 @@
  * Settings declared by this domain (see `config/registry.ts`). Declaration order is the
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
-import { combine, register, type SettingValueOf } from "../config/registry";
+import { combine, operatorValue, register, type SettingValueOf } from "../config/registry";
 import { DEFAULT_SKILLS_URL } from "@oh-my-pi/pi-wire/skillshare";
 
 const EMPTY_STRING_ARRAY: string[] = [];
@@ -201,9 +201,15 @@ export const cfgExtensionTranscriptPresenters = register({
 	},
 });
 
-/** Allow `omp plugin doctor` to import and initialize enabled plugins' extension modules. */
+/**
+ * Allow `omp plugin doctor` to import and initialize enabled plugins' extension modules.
+ * Read through {@link cfgOperatorPluginsDoctorLoadExtensions}: a project layer never turns loading on.
+ */
 export const cfgPluginsDoctorLoadExtensions = register({
 	id: "plugins.doctor.loadExtensions",
 	type: "boolean",
 	default: false,
 });
+
+/** `plugins.doctor.loadExtensions` from operator layers only; `omp plugin doctor` still honors `--load-extensions`. */
+export const cfgOperatorPluginsDoctorLoadExtensions = operatorValue(cfgPluginsDoctorLoadExtensions);

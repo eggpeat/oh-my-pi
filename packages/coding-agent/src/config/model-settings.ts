@@ -74,19 +74,31 @@ export const cfgAuthBrokerToken = register({
 	credential: true,
 });
 
-/** Allow `omp auth-broker` (`serve`, `login`, `list`) to discover and execute installed extensions. */
+/**
+ * Allow `omp auth-broker` (`serve`, `login`, `list`) to discover and execute installed extensions.
+ * Read through {@link cfgOperatorAuthBrokerExtensions}: a project layer never turns discovery on.
+ */
 export const cfgAuthBrokerExtensions = register({
 	id: "auth.broker.extensions",
 	type: "boolean",
 	default: false,
 });
 
-/** Allow `omp auth-gateway serve` to discover and execute installed extensions. */
+/** `auth.broker.extensions` from operator layers only; a repository never turns broker extension discovery on. */
+export const cfgOperatorAuthBrokerExtensions = operatorValue(cfgAuthBrokerExtensions);
+
+/**
+ * Allow `omp auth-gateway serve` to discover and execute installed extensions.
+ * Read through {@link cfgOperatorAuthGatewayExtensions}: a project layer never turns discovery on.
+ */
 export const cfgAuthGatewayExtensions = register({
 	id: "auth.gateway.extensions",
 	type: "boolean",
 	default: false,
 });
+
+/** `auth.gateway.extensions` from operator layers only; a repository never turns gateway extension discovery on. */
+export const cfgOperatorAuthGatewayExtensions = operatorValue(cfgAuthGatewayExtensions);
 
 /**
  * Force sealing new credentials in this machine's agent.db under a master key kept in the OS
