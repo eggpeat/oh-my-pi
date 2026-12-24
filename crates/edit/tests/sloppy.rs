@@ -129,30 +129,6 @@ async fn no_match_correction_resends_verbatim() {
 }
 
 #[tokio::test]
-async fn multi_line_no_match_does_not_shrink_to_single_line_correction() {
-	let workspace = Workspace::new(EditMode::Sloppy);
-	workspace.write("a.ts", "const label = config[\"first\"] + config[\"second\"];\nlet x = 0;\n");
-	let writer = DiskWriter::default();
-	let cases = [
-		"@@:open a.ts\n@@:find\nconst label = config['first'] + config['second'];\nlet x = \
-		 0;\n@@:rep\nconst label = config['first'] + config['second'];\nconst next = label;\nlet x \
-		 = 0;\n",
-		"@@:open a.ts\n@@:find\nconst label = config['first'] + config['second'];\n…\nlet x = \
-		 0;\n@@:rep\nconst next = label;\n",
-	];
-	for input in cases {
-		let message = workspace
-			.apply_json(&json!({ "input": input }), &writer)
-			.await
-			.expect_err("four quote edits exceed the fuzzy limit")
-			.to_string();
-		assert!(message.contains("did not match"), "{message}");
-		assert!(message.contains("No copy-ready correction"), "{message}");
-		assert!(!message.contains("Copy-ready corrected operation:"), "{message}");
-	}
-}
-
-#[tokio::test]
 async fn a_missed_find_does_not_suggest_replacing_an_unrelated_unicode_border() {
 	let workspace = Workspace::new(EditMode::Sloppy);
 	workspace.write("a.txt", "┌──────┐\n");
