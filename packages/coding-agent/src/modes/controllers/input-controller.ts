@@ -3384,10 +3384,7 @@ export class InputController {
 		const url = `local://pasted-image-${Bun.hash(bytes).toString(16)}.${extension}`;
 		try {
 			const filePath = InternalUrlRouter.instance().locateSync(url, {
-				localProtocolOptions: {
-					getArtifactsDir: () => this.ctx.sessionManager.getArtifactsDir(),
-					getSessionId: () => this.ctx.sessionManager.getSessionId(),
-				},
+				localProtocolOptions: this.ctx.sessionManager.getLocalProtocolOptions(),
 			});
 			if (filePath === undefined) throw new Error(`No local file backs ${url}`);
 			await Bun.write(filePath, bytes);
@@ -4074,10 +4071,7 @@ export class InputController {
 		try {
 			// Mirror the exact mapping the read tool's local:// resolver uses so a later
 			// `read local://paste-N.md` lands on the file written here.
-			const localRoot = resolveLocalRoot({
-				getArtifactsDir: () => this.ctx.sessionManager.getArtifactsDir(),
-				getSessionId: () => this.ctx.sessionManager.getSessionId(),
-			});
+			const localRoot = resolveLocalRoot(this.ctx.sessionManager.getLocalProtocolOptions());
 			let name: string;
 			let filePath: string;
 			do {

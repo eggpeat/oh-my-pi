@@ -19,6 +19,7 @@
 
 ### Fixed
 
+- `local://` reads, listings, completions, and eval writes now wait for a branched or moved session's background artifact copy and resolve to an adopted parent's folder instead of failing or writing to the wrong root ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 - List prices that a plan covers are now struck through properly in the model picker, `/models` and model mentions; in Tern the line sat too high and ran over the text after the price.
 - `commit.draft()` no longer uses gigabytes of memory in sessions that edited and committed the same large file many times ([#24011](https://github.com/can1357/oh-my-pi/pull/24011) by [@rmagur1203](https://github.com/rmagur1203)).
 - Handoffs and compaction summaries now list files changed by `edit` even when the call names them only inside the patch, with both the old and new path of a moved file ([#23429](https://github.com/can1357/oh-my-pi/pull/23429) by [@will-bogusz](https://github.com/will-bogusz))
