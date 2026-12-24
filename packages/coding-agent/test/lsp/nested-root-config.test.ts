@@ -1,6 +1,7 @@
 // A server whose root marker sits below the session cwd (a monorepo package)
 // serves files under that marker instead of reporting "no language server".
 import { afterEach, describe, expect, test } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getOrCreateClient, sendRequest, shutdownAll } from "@oh-my-pi/pi-coding-agent/lsp/client";
 import { describeMissingServers, getServersForFile, loadConfig } from "@oh-my-pi/pi-coding-agent/lsp/config";
@@ -120,6 +121,97 @@ describe("nested project roots", () => {
 		expect(state.initialize).toMatchObject({ rootUri: fileToUri(projectRoot), rootPath: projectRoot });
 		expect(state.initialize?.workspaceFolders?.[0]?.uri).toBe(fileToUri(projectRoot));
 		expect(state.env.VIRTUAL_ENV).toBe(path.join(projectRoot, ".venv"));
+	});
+
+	test("starts outside files in their own project roots without session servers", async () => {
+		tempDir = TempDir.createSync("omp-lsp-outside-roots-");
+		const root = tempDir.path();
+		const rpc = path.join(root, "rpc");
+		const cwd = path.join(rpc, "src", "o");
+		const agent = path.join(root, "agent");
+		const inside = path.join(cwd, "client.py");
+		const rpcFile = path.join(rpc, "tests", "test_client.py");
+		const agentFile = path.join(agent, "agent.py");
+		await Bun.write(path.join(rpc, "pyproject.toml"), "");
+		await Bun.write(path.join(agent, "pyproject.toml"), "");
+		await Bun.write(path.join(cwd, "session.project"), "");
+		await Bun.write(
+			path.join(cwd, ".omp", "lsp.json"),
+			JSON.stringify({
+				servers: {
+					"xyz-ls": {
+						command: process.execPath,
+						args: ["run", FIXTURE],
+						fileTypes: [".py"],
+						rootMarkers: ["pyproject.toml"],
+					},
+					"session-only": {
+						command: process.execPath,
+						args: ["run", FIXTURE],
+						fileTypes: [".py"],
+						rootMarkers: ["session.project"],
+					},
+				},
+			}),
+		);
+		await Bun.write(inside, "");
+		await Bun.write(rpcFile, "");
+		await Bun.write(agentFile, "");
+
+		const config = loadConfig(cwd);
+		const insideServer = getServersForFile(config, inside).find(([name]) => name === "xyz-ls");
+		expect(insideServer?.[1].rootDir).toBe(rpc);
+
+		const rpcServers = getServersForFile(config, rpcFile);
+		expect(rpcServers.map(([name]) => name)).toEqual(["xyz-ls"]);
+		expect(rpcServers[0]?.[1].rootDir).toBe(rpc);
+		const rpcState = await startFakeClient(rpcServers[0]![1], cwd);
+		expect(rpcState.processCwd).toBe(rpc);
+		expect(rpcState.initialize?.rootPath).toBe(rpc);
+
+		const agentServers = getServersForFile(config, agentFile);
+		expect(agentServers.map(([name]) => name)).toEqual(["xyz-ls"]);
+		expect(agentServers[0]?.[1].rootDir).toBe(agent);
+		const agentState = await startFakeClient(agentServers[0]![1], cwd);
+		expect(agentState.processCwd).toBe(agent);
+		expect(agentState.initialize?.rootPath).toBe(agent);
+	});
+
+	test.skipIf(process.platform === "win32")("uses cwd for an untrusted parent", async () => {
+		tempDir = TempDir.createSync("omp-lsp-untrusted-parent-");
+		const projectRoot = tempDir.path();
+		const cwd = path.join(projectRoot, "pkg");
+		const file = path.join(cwd, "example.py");
+		await Bun.write(path.join(projectRoot, "pyproject.toml"), "");
+		await Bun.write(path.join(projectRoot, ".venv", "pyvenv.cfg"), "");
+		await Bun.write(
+			path.join(cwd, ".omp", "lsp.json"),
+			JSON.stringify({
+				servers: {
+					"xyz-ls": {
+						command: process.execPath,
+						args: ["run", FIXTURE],
+						fileTypes: [".py"],
+						rootMarkers: ["pyproject.toml"],
+					},
+				},
+			}),
+		);
+		await Bun.write(file, "");
+		await fs.chmod(projectRoot, 0o777);
+
+		try {
+			const config = loadConfig(cwd);
+			const selected = getServersForFile(config, file).find(([name]) => name === "xyz-ls");
+			expect(selected).toBeDefined();
+			expect(selected?.[1].rootDir).toBeUndefined();
+			const state = await startFakeClient(selected![1], cwd);
+			expect(state.processCwd).toBe(cwd);
+			expect(state.initialize?.rootPath).toBe(cwd);
+			expect(state.env.VIRTUAL_ENV).not.toBe(path.join(projectRoot, ".venv"));
+		} finally {
+			await fs.chmod(projectRoot, 0o700);
+		}
 	});
 
 	test("serves a file outside the cwd once its project gains the server's marker", async () => {

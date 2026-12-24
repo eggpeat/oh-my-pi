@@ -623,7 +623,7 @@ function isTrustedAncestorRoot(dir: string): boolean {
  * Whether `ancestor` is strictly above `cwd` within the session's Git boundary, with no
  * untrusted directory along the walk.
  */
-function isTrustedAncestorDir(cwd: string, ancestor: string): boolean {
+export function isTrustedAncestorDir(cwd: string, ancestor: string): boolean {
 	const target = path.resolve(ancestor);
 	let current = path.resolve(cwd);
 	if (!pathIsWithinLexical(target, current) || current === target) return false;
@@ -692,14 +692,16 @@ function activateNestedServers(config: LspConfig, filePath: string): void {
 		// Resolve the session's parent project independently of the first file opened, so a
 		// nested package file does not pin the session server to cwd and hide the parent root.
 		const rootDir = trustedSessionRoot(nested.cwd, serverConfig.rootMarkers);
-		if (!inside && !rootDir) continue;
 		delete nested.servers[name];
 		nested.activationFiles.add(filePath);
+		// An untrusted parent still activates the server at cwd, but supplies no local roots.
 		const localRoots = inside
 			? rootDir
 				? [markerDir, nested.cwd, rootDir]
 				: [markerDir, nested.cwd]
-			: [nested.cwd, rootDir!];
+			: rootDir
+				? [nested.cwd, rootDir]
+				: [nested.cwd];
 		const resolved = resolveCommand(
 			serverConfig.command,
 			nested.cwd,
@@ -713,7 +715,7 @@ function activateNestedServers(config: LspConfig, filePath: string): void {
 			rootDir === undefined
 				? { ...serverConfig, resolvedCommand: resolved }
 				: { ...serverConfig, resolvedCommand: resolved, rootDir };
-		projectDir ??= rootDir ?? markerDir;
+		projectDir ??= rootDir ?? (inside ? markerDir : nested.cwd);
 	}
 	if (projectDir === undefined) return;
 	selectTypescriptServer(activated, projectDir);
@@ -746,7 +748,7 @@ function resolveProjectServers(nested: NestedServers, markerDir: string): Projec
 			localRoots: [],
 			cache: WhichCachePolicy.Fresh,
 		});
-		if (resolved) servers[candidate] = { ...serverConfig, resolvedCommand: resolved };
+		if (resolved) servers[candidate] = { ...serverConfig, resolvedCommand: resolved, rootDir: markerDir };
 		else unresolved[candidate] = serverConfig;
 	}
 	selectTypescriptServer(servers, markerDir);
@@ -868,10 +870,13 @@ export function getServersForFile(config: LspConfig, file: string): Array<[strin
 	const filePath = path.resolve(config.nested?.cwd ?? "", file);
 	activateNestedServers(config, filePath);
 	const matches = new Map<string, ServerConfig>();
-	for (const [name, serverConfig] of Object.entries(config.servers)) {
-		if (serverHandlesFile(serverConfig, filePath)) matches.set(name, serverConfig);
+	const insideCwd = config.nested === undefined || isInside(filePath, config.nested.cwd);
+	if (insideCwd) {
+		for (const [name, serverConfig] of Object.entries(config.servers)) {
+			if (serverHandlesFile(serverConfig, filePath)) matches.set(name, serverConfig);
+		}
 	}
-	// A file outside the cwd is served by its own project's servers, never another project's.
+	// A file outside the cwd is served only by its own project's servers, never the session's.
 	for (const [name, , project] of externalProjects(config, filePath)) {
 		const server = project?.servers[name];
 		if (server) matches.set(name, server);

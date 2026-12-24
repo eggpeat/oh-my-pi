@@ -17,7 +17,7 @@ import { encodeMessageFrame, readFramedMessages } from "../jsonrpc/message-frami
 import { ToolAbortError, ToolError, throwIfAborted } from "../tools/tool-errors";
 import { resolveSyscallTarget } from "../tools/path-utils";
 import { findRepoRoot } from "../capability/fs";
-import { getIdleTimeoutMs } from "./config";
+import { getIdleTimeoutMs, isTrustedAncestorDir } from "./config";
 import {
 	applyWorkspaceEdit,
 	type ExecutedWorkspaceChange,
@@ -1912,7 +1912,9 @@ export async function getOrCreateClient(
 			? await getLspmuxCommand(baseCommand, baseArgs)
 			: { command: baseCommand, args: baseArgs };
 		const { command, args } = wrapped;
-		const venvEnv = (root !== cwd ? await virtualEnvOverlay(root) : undefined) ?? (await virtualEnvOverlay(cwd));
+		// An outside workspace root does not grant access to its Python environment.
+		const trustedRoot = root !== cwd && isTrustedAncestorDir(cwd, root);
+		const venvEnv = (trustedRoot ? await virtualEnvOverlay(root) : undefined) ?? (await virtualEnvOverlay(cwd));
 		const env = venvEnv ? { ...wrapped.env, ...venvEnv } : wrapped.env;
 
 		// Prefer the daemon-shared server unless an external lspmux wrapper is
