@@ -5,7 +5,6 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import * as vm from "node:vm";
 import { stripWindowsExtendedLengthPathPrefix } from "@oh-my-pi/pi-utils/path";
 import {
-	findInstalledPackageDir,
 	isBareSpecifier,
 	isLocalPathSpecifier,
 	resolveInstalledPackageModule,
@@ -436,26 +435,9 @@ function resolveImportSpecifier(baseDir: string, source: string, packageRoot: st
 
 function resolveBareSpecifierWithinProject(source: string, baseDir: string): string {
 	const mode = packageResolutionMode();
-	let resolved = mode === "compiled" ? resolveInstalledPackageModule(source, baseDir, "import") : undefined;
-	if (resolved === undefined) {
-		try {
-			resolved = Bun.resolveSync(source, baseDir);
-		} catch (error) {
-			if (!String(error).includes("Cannot find package")) throw error;
-			// A compiled binary reports the same failure for an installed package whose
-			// manifest points its entry at a nested file: its resolver only finds a root
-			// `index.js`, so the cached-listing message would be wrong.
-			if (mode === "compiled") throw error;
-			const installed = findInstalledPackageDir(source, baseDir);
-			if (!installed) throw error;
-			// Bun caches node_modules listings per process: a package installed after this worker
-			// first looked there stays invisible to it until the worker restarts.
-			throw new Error(
-				`${error instanceof Error ? error.message : String(error)}\n${installed} exists on disk but was installed after this JS worker first resolved packages there; rerun the cell with reset: true to load it.`,
-				{ cause: error },
-			);
-		}
-	}
+	const resolved =
+		(mode === "compiled" ? resolveInstalledPackageModule(source, baseDir, "import") : undefined) ??
+		Bun.resolveSync(source, baseDir);
 	if (!path.isAbsolute(resolved)) {
 		throw new Error(
 			`Refusing non-file resolution ${JSON.stringify(resolved)} for bare package ${JSON.stringify(source)} from ${baseDir}`,
