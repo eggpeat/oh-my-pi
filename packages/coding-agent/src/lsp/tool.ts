@@ -925,10 +925,12 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			// Collect the configs the lookups actually find: a server first activated by this
 			// rename (a project root above the cwd, or another project) is not in the startup
 			// list, and its config carries the root the client must work in.
-			const serversByName = new Map<string, ServerConfig>();
+			const serversByProject = new Map<string, [string, ServerConfig]>();
 			const collectRelevant = (filePath: string) => {
 				for (const [name, serverConfig] of getLspServersForFile(config, filePath)) {
-					if (!serversByName.has(name)) serversByName.set(name, serverConfig);
+					const root = path.resolve(serverConfig.rootDir ?? this.session.cwd);
+					const key = JSON.stringify([name, root]);
+					if (!serversByProject.has(key)) serversByProject.set(key, [name, serverConfig]);
 				}
 			};
 			collectRelevant(source);
@@ -937,9 +939,11 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				collectRelevant(uriToFile(pair.oldUri));
 				collectRelevant(uriToFile(pair.newUri));
 			}
-			const servers = [...serversByName];
+			const servers = [...serversByProject];
+			const displayServerName = (key: string) => serversByProject.get(key)?.[0] ?? key;
+			const displayServerNames = (keys: Iterable<string>) => Array.from(keys, displayServerName).join(", ");
 			const respondingServers = new Set<string>();
-			const perServerEdits: Array<{ serverName: string; edit: WorkspaceEdit }> = [];
+			const perServerEdits: Array<{ serverKey: string; edit: WorkspaceEdit }> = [];
 			const serverNotes: string[] = [];
 			// Servers that support workspace/willRenameFiles (i.e. did not reply
 			// method-not-found) but failed the request. Their semantic edits are
@@ -950,7 +954,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			// Relevant servers that do not implement workspace/willRenameFiles: they rewrite no imports.
 			const nonRenamingServers: string[] = [];
 
-			for (const [serverName, serverConfig] of servers) {
+			for (const [serverKey, [serverName, serverConfig]] of servers) {
 				throwIfAborted(signal);
 				let client: LspClient;
 				// A server that never received the rename's checkouts answers without them.
@@ -987,15 +991,15 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						{ files: await pairsForRoot(clientWorkspaceRoot(client)) },
 						signal,
 					)) as WorkspaceEdit | null;
-					respondingServers.add(serverName);
+					respondingServers.add(serverKey);
 					if (folderError !== undefined) {
 						// Its edits leave out the checkout it never loaded; method-not-found
 						// (below) means it has no rename edits to miss.
 						const msg = folderError instanceof Error ? folderError.message : String(folderError);
 						serverNotes.push(`  ${serverName}: could not add the rename's checkout to its workspace: ${msg}`);
-						hardFailures.push(serverName);
+						hardFailures.push(serverKey);
 					} else if (result && (result.changes || result.documentChanges)) {
-						perServerEdits.push({ serverName, edit: result });
+						perServerEdits.push({ serverKey, edit: result });
 					}
 				} catch (err) {
 					if (err instanceof ToolAbortError || signal?.aborted) {
@@ -1005,11 +1009,11 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 					// Any other error is a genuine failure from a server that supports
 					// willRenameFiles.
 					if (isMethodNotFoundError(err)) {
-						nonRenamingServers.push(serverName);
+						nonRenamingServers.push(serverKey);
 					} else {
 						const msg = err instanceof Error ? err.message : String(err);
 						serverNotes.push(`  ${serverName}: ${msg}`);
-						hardFailures.push(serverName);
+						hardFailures.push(serverKey);
 					}
 				}
 			}
@@ -1025,7 +1029,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				respondingServers.size === 0
 					? `imports NOT rewritten: ${
 							nonRenamingServers.length > 0
-								? `${nonRenamingServers.join(", ")} ${nonRenamingServers.length === 1 ? "does" : "do"} not implement workspace/willRenameFiles`
+								? `${displayServerNames(nonRenamingServers)} ${nonRenamingServers.length === 1 ? "does" : "do"} not implement workspace/willRenameFiles`
 								: "no language server handles these files"
 						}`
 					: undefined;
@@ -1037,10 +1041,10 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				if (perServerEdits.length === 0) {
 					lines.push("  No LSP edits would be applied");
 				} else {
-					for (const { serverName, edit } of perServerEdits) {
+					for (const { serverKey, edit } of perServerEdits) {
 						const edits = formatWorkspaceEdit(edit, this.session.cwd);
 						if (edits.length === 0) continue;
-						lines.push(`  ${serverName}:`);
+						lines.push(`  ${displayServerName(serverKey)}:`);
 						for (const e of edits) {
 							lines.push(`    ${e}`);
 						}
@@ -1054,7 +1058,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 					content: [{ type: "text", text: lines.join("\n") }],
 					details: {
 						action,
-						serverName: Array.from(respondingServers).join(", "),
+						serverName: displayServerNames(respondingServers),
 						success: true,
 						request: params,
 					},
@@ -1066,7 +1070,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			// so abort before any mutation and surface the failure (issue #8380).
 			if (hardFailures.length > 0) {
 				const lines: string[] = [
-					`Error: aborted rename; workspace/willRenameFiles failed on ${hardFailures.join(", ")}, so semantic references would not be updated. No files were moved.`,
+					`Error: aborted rename; workspace/willRenameFiles failed on ${displayServerNames(hardFailures)}, so semantic references would not be updated. No files were moved.`,
 				];
 				lines.push("  Server notes:");
 				lines.push(...serverNotes);
@@ -1074,7 +1078,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 					content: [{ type: "text", text: lines.join("\n") }],
 					details: {
 						action,
-						serverName: Array.from(respondingServers).join(", "),
+						serverName: displayServerNames(respondingServers),
 						success: false,
 						request: params,
 					},
@@ -1089,7 +1093,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			// produces malformed imports. Group all text edits by URI, prefer the
 			// project-primary (project-aware) server on overlap, and apply once
 			// per URI from a single snapshot.
-			const serverConfigByName = new Map(servers);
+			const serverConfigByKey = new Map(servers.map(([key, [, serverConfig]]) => [key, serverConfig]));
 			interface AcceptedBucket {
 				primaryServer: string;
 				edits: TextEdit[];
@@ -1097,22 +1101,22 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				conflictServers: Set<string>;
 			}
 			const acceptedByUri = new Map<string, AcceptedBucket>();
-			for (const { serverName, edit } of perServerEdits) {
-				const cfg = serverConfigByName.get(serverName);
+			for (const { serverKey, edit } of perServerEdits) {
+				const cfg = serverConfigByKey.get(serverKey);
 				const incomingPrimary = cfg ? isProjectAwareLspServer(cfg) : false;
 				const flat = flattenWorkspaceTextEdits(edit);
 				for (const [uri, edits] of flat) {
 					const existing = acceptedByUri.get(uri);
 					if (!existing) {
 						acceptedByUri.set(uri, {
-							primaryServer: serverName,
+							primaryServer: serverKey,
 							edits: [...edits],
 							discarded: 0,
 							conflictServers: new Set(),
 						});
 						continue;
 					}
-					const existingCfg = serverConfigByName.get(existing.primaryServer);
+					const existingCfg = serverConfigByKey.get(existing.primaryServer);
 					const existingIsPrimary = existingCfg ? isProjectAwareLspServer(existingCfg) : false;
 					if (incomingPrimary && !existingIsPrimary) {
 						// Promote incoming to primary; keep existing edits that don't overlap.
@@ -1124,7 +1128,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						}
 						if (discardedOld > 0) existing.conflictServers.add(existing.primaryServer);
 						existing.discarded += discardedOld;
-						existing.primaryServer = serverName;
+						existing.primaryServer = serverKey;
 						existing.edits = [...edits, ...keptOld];
 					} else {
 						// Existing wins; discard incoming edits that overlap any accepted edit.
@@ -1137,7 +1141,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 							}
 						}
 						if (discardedNew > 0) {
-							existing.conflictServers.add(serverName);
+							existing.conflictServers.add(serverKey);
 							existing.discarded += discardedNew;
 						}
 					}
@@ -1156,14 +1160,16 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				const filePath = uriToFile(uri);
 				referenceEdits.push({ filePath, edits: bucket.edits });
 				const rel = formatPathRelativeToCwd(filePath, this.session.cwd);
-				summary.push(`  ${bucket.primaryServer}: applied ${bucket.edits.length} edit(s) to ${rel}`);
+				summary.push(
+					`  ${displayServerName(bucket.primaryServer)}: applied ${bucket.edits.length} edit(s) to ${rel}`,
+				);
 				if (bucket.discarded > 0) {
-					const others = Array.from(bucket.conflictServers).join(", ");
+					const others = displayServerNames(bucket.conflictServers);
 					summary.push(
-						`    note: discarded ${bucket.discarded} overlapping edit(s) from ${others} (kept ${bucket.primaryServer})`,
+						`    note: discarded ${bucket.discarded} overlapping edit(s) from ${others} (kept ${displayServerName(bucket.primaryServer)})`,
 					);
 					logger.warn(
-						`lsp rename_file: discarded ${bucket.discarded} overlapping edit(s) from ${others} on ${rel}; kept ${bucket.primaryServer}`,
+						`lsp rename_file: discarded ${bucket.discarded} overlapping edit(s) from ${others} on ${rel}; kept ${displayServerName(bucket.primaryServer)}`,
 					);
 				}
 			}
@@ -1174,7 +1180,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			await applyEditsThenRename(referenceEdits, renameSource, renameDest, this.session.recordFileChange);
 			summary.push(`  Renamed ${sourceLabel} → ${destLabel}`);
 
-			for (const [serverName, serverConfig] of servers) {
+			for (const [, [serverName, serverConfig]] of servers) {
 				try {
 					const client = await getOrCreateClient(serverConfig, this.session.cwd, undefined, signal);
 					const renamedPairs = await pairsForRoot(clientWorkspaceRoot(client));
@@ -1204,7 +1210,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				content: [{ type: "text", text: `${header}\n${summary.join("\n")}` }],
 				details: {
 					action,
-					serverName: Array.from(respondingServers).join(", "),
+					serverName: displayServerNames(respondingServers),
 					success: true,
 					request: params,
 				},

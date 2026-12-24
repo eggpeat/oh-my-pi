@@ -644,17 +644,6 @@ function sessionProjectDir(cwd: string, markers: string[]): string | null {
 	return rootMarkerDirAtOrAbove(cwd, markers, cwd);
 }
 
-function nearestGitRoot(dir: string): string | null {
-	let current = path.resolve(dir);
-	while (true) {
-		if (!isServiceableRoot(current)) return null;
-		if (hasGitMarker(current)) return current;
-		const parent = path.dirname(current);
-		if (parent === current) return null;
-		current = parent;
-	}
-}
-
 function realPathSyncSafe(target: string): string {
 	const resolved = path.resolve(target);
 	try {
@@ -664,14 +653,65 @@ function realPathSyncSafe(target: string): string {
 	}
 }
 
+function nearestGitRoot(dir: string): string | null {
+	let current = realPathSyncSafe(dir);
+	while (true) {
+		if (!isServiceableRoot(current)) return null;
+		if (hasGitMarker(current)) return current;
+		const parent = path.dirname(current);
+		if (parent === current) return null;
+		current = parent;
+	}
+}
+
+/** Read the gitdir and common dir even for minimal fixtures the native discovery rejects. */
+function commonGitDirAtRoot(repoRoot: string): string | null {
+	const dotGit = path.join(repoRoot, ".git");
+	try {
+		const stat = fs.lstatSync(dotGit);
+		let gitDir = dotGit;
+		if (!stat.isDirectory()) {
+			if (!stat.isFile()) return null;
+			const match = /^gitdir:\s*(.+?)\s*$/m.exec(fs.readFileSync(dotGit, "utf-8"));
+			if (!match) return null;
+			gitDir = path.resolve(repoRoot, match[1]);
+		}
+		let commonDir = gitDir;
+		try {
+			const recorded = fs.readFileSync(path.join(gitDir, "commondir"), "utf-8").trim();
+			if (recorded) commonDir = path.resolve(gitDir, recorded);
+			else if (path.basename(path.dirname(gitDir)) === "worktrees") {
+				commonDir = path.dirname(path.dirname(gitDir));
+			}
+		} catch {
+			if (path.basename(path.dirname(gitDir)) === "worktrees") {
+				commonDir = path.dirname(path.dirname(gitDir));
+			}
+		}
+		return commonDir;
+	} catch {
+		return null;
+	}
+}
+
 function gitCheckoutAndStoreSync(dir: string): { repoRoot: string; store: string } | undefined {
 	const realDir = realPathSyncSafe(dir);
 	if (!isServiceableRoot(realDir)) return undefined;
 	const info = vcs.gitInfo(realDir);
-	if (!info?.commonDir || !info.repoRoot) return undefined;
-	const repoRoot = realPathSyncSafe(info.repoRoot);
+	let repoRoot: string;
+	let commonDir: string;
+	if (info?.commonDir && info.repoRoot) {
+		repoRoot = realPathSyncSafe(info.repoRoot);
+		commonDir = info.commonDir;
+	} else {
+		const root = nearestGitRoot(realDir);
+		const commonGitDir = root ? commonGitDirAtRoot(root) : null;
+		if (!root || !commonGitDir) return undefined;
+		repoRoot = root;
+		commonDir = commonGitDir;
+	}
 	if (!isServiceableRoot(repoRoot)) return undefined;
-	const objects = path.join(info.commonDir, "objects");
+	const objects = path.join(commonDir, "objects");
 	let target = objects;
 	try {
 		const alternates = fs.readFileSync(path.join(objects, "info", "alternates"), "utf-8");
@@ -699,6 +739,20 @@ function areRelatedCheckouts(dirA: string, dirB: string): boolean {
 		path.relative(checkoutA.repoRoot, realPathSyncSafe(dirA)) ===
 		path.relative(checkoutB.repoRoot, realPathSyncSafe(dirB))
 	);
+}
+
+/** The session project's corresponding root in the checkout holding `filePath`, if related. */
+function relatedCheckoutRootForFile(sessionRoot: string, filePath: string): string | null {
+	const sessionCheckout = gitCheckoutAndStoreSync(sessionRoot);
+	const realFile = realPathSyncSafe(filePath);
+	const fileCheckout = gitCheckoutAndStoreSync(path.dirname(realFile));
+	if (!sessionCheckout || !fileCheckout) return null;
+	if (sessionCheckout.repoRoot === fileCheckout.repoRoot || sessionCheckout.store !== fileCheckout.store) {
+		return null;
+	}
+	const projectRelative = path.relative(sessionCheckout.repoRoot, realPathSyncSafe(sessionRoot));
+	const mirroredRoot = path.resolve(fileCheckout.repoRoot, projectRelative);
+	return isInside(realFile, mirroredRoot) ? mirroredRoot : null;
 }
 
 /**
@@ -935,15 +989,14 @@ export function getServersForFile(config: LspConfig, file: string): Array<[strin
 				) {
 					continue;
 				}
-			} else if (serverConfig.rootMarkers.length > 0 && !isInside(filePath, sessionRoot)) {
-				const fileGitRoot = nearestGitRoot(path.dirname(filePath));
-				const sessionGitRoot = nearestGitRoot(sessionRoot);
-				if (
-					fileGitRoot === null ||
-					(sessionGitRoot !== null && realPathSyncSafe(fileGitRoot) === realPathSyncSafe(sessionGitRoot))
-				) {
-					continue;
-				}
+			} else if (
+				serverConfig.rootMarkers.length > 0 &&
+				!isInside(filePath, sessionRoot) &&
+				relatedCheckoutRootForFile(sessionRoot, filePath) === null
+			) {
+				// Without a marker or a corresponding related checkout, a different repository
+				// must not inherit the session server.
+				continue;
 			}
 		}
 		matches.set(name, serverConfig);

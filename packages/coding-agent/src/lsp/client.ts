@@ -282,6 +282,7 @@ async function connectSharedLspTransport(opts: {
 	command: string;
 	args: string[];
 	cwd: string;
+	spawnCwd: string;
 	env?: Record<string, string>;
 	initializationOptions: unknown;
 	signal?: AbortSignal;
@@ -293,6 +294,7 @@ async function connectSharedLspTransport(opts: {
 			command: opts.command,
 			args: opts.args,
 			cwd: opts.cwd,
+			spawnCwd: opts.spawnCwd,
 			env: opts.env,
 			initializationOptions: opts.initializationOptions,
 			spawnEnv: workerEnvFromParent(opts.env),
@@ -2365,6 +2367,9 @@ export async function getOrCreateClient(
 		// An outside project's virtualenv never reaches the server, not even as an analysis
 		// setting: a planted interpreter there must not run.
 		const launchRoot = isTrustedSessionRoot(root, resolvedCwd) ? root : undefined;
+		// Module-based launchers (for example `python -m pylsp`) search their process cwd.
+		// Never let an outside workspace supply the module; its root is still announced below.
+		const launchCwd = launchRoot ?? resolvedCwd;
 		const launchVenv =
 			(launchRoot === undefined ? undefined : await findVirtualEnv(launchRoot)) ??
 			(launchRoot !== undefined && path.resolve(launchRoot) !== resolvedCwd && isTrustedProjectRoot(resolvedCwd)
@@ -2381,6 +2386,7 @@ export async function getOrCreateClient(
 						command,
 						args,
 						cwd: root,
+						spawnCwd: launchCwd,
 						env,
 						initializationOptions,
 						signal,
@@ -2389,7 +2395,7 @@ export async function getOrCreateClient(
 		const proc =
 			sharedProc ??
 			ptree.spawn([command, ...args], {
-				cwd: root,
+				cwd: launchCwd,
 				stdin: "pipe",
 				detached: process.platform !== "win32",
 				env: env ? { ...Bun.env, ...env } : undefined,

@@ -16,7 +16,7 @@ import { TOOL_TIMEOUTS } from "../../tools/tool-timeouts";
 /** Daemon unit kind and `call` module name. */
 export const LSP_MODULE_KIND = "lsp";
 /** `lsp` module protocol version advertised in the daemon's caps. */
-export const LSP_MODULE_VERSION = 1;
+export const LSP_MODULE_VERSION = 2;
 
 /** Hard ceiling for a cold LSP handshake, including callers with no deadline. */
 export const LSP_STARTUP_MAX_MS = TOOL_TIMEOUTS.lsp.max * 1_000;
@@ -100,6 +100,8 @@ export interface LspServerParams {
 export interface LspUnitParams extends LspServerParams {
 	/** Complete spawn environment: the client's base env merged with {@link LspServerParams.env}. */
 	spawnEnv: Record<string, string>;
+	/** Process directory when it must differ from the workspace identity in {@link LspServerParams.cwd}. */
+	spawnCwd?: string;
 }
 
 /** Result of {@link LSP_ACQUIRE_METHOD}. */

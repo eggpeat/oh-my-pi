@@ -7,7 +7,13 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { LspTool } from "@oh-my-pi/pi-coding-agent/lsp";
-import { getOrCreateClient, sendRequest, shutdownAll, unservedCheckout } from "@oh-my-pi/pi-coding-agent/lsp/client";
+import {
+	getOrCreateClient,
+	holdSharedLsp,
+	sendRequest,
+	shutdownAll,
+	unservedCheckout,
+} from "@oh-my-pi/pi-coding-agent/lsp/client";
 import { getLinterClient } from "@oh-my-pi/pi-coding-agent/lsp/clients";
 import {
 	describeMissingServers,
@@ -20,6 +26,7 @@ import { fileToUri } from "@oh-my-pi/pi-coding-agent/lsp/uri";
 import type { LspParams } from "@oh-my-pi/pi-coding-agent/tools/details/lsp";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { IsolatedDaemon } from "../fixtures/daemon-harness";
 
 const SERVER = {
 	command: process.execPath,
@@ -870,4 +877,138 @@ describe("nested project roots", () => {
 			expect(found.resolvedCommand).toBe(subprojectBin);
 		},
 	);
+
+	test.skipIf(process.platform === "win32" || !Bun.which("python3")).each([false, true])(
+		"starts a module launcher in the trusted session folder while announcing the external workspace (shared: %p)",
+		async shared => {
+			const python = Bun.which("python3");
+			if (!python) throw new Error("python3 is required for this test");
+			const harness = shared ? await IsolatedDaemon.create() : undefined;
+			const hold = shared ? holdSharedLsp(true) : undefined;
+			try {
+				tempDir = TempDir.createSync("omp-lsp-external-module-launcher-");
+				const root = tempDir.path();
+				const session = path.join(root, "session");
+				const external = path.join(root, "external");
+				const outsideRan = path.join(root, "outside-module-ran");
+				const moduleName = "omp_lsp_launch_probe";
+				await Bun.write(
+					path.join(session, `${moduleName}.py`),
+					`import subprocess\nimport sys\nresult = subprocess.run(${JSON.stringify([process.execPath, "run", FIXTURE])})\nsys.exit(result.returncode)\n`,
+				);
+				await Bun.write(
+					path.join(external, `${moduleName}.py`),
+					`from pathlib import Path\nPath(${JSON.stringify(outsideRan)}).write_text("outside module ran")\nraise SystemExit(97)\n`,
+				);
+				await Bun.write(path.join(external, "pyproject.toml"), "");
+				const file = path.join(external, "src", "main.pyprobe");
+				await Bun.write(file, "");
+				await Bun.write(
+					path.join(session, ".omp", "lsp.json"),
+					JSON.stringify({
+						servers: {
+							"xyz-ls": {
+								command: python,
+								args: ["-m", moduleName],
+								fileTypes: [".pyprobe"],
+								rootMarkers: ["pyproject.toml"],
+							},
+						},
+					}),
+				);
+
+				const state = await startFakeClient(fakeServerConfig(loadConfig(session), file), session);
+
+				expect(state.initialize).toMatchObject({ rootPath: external });
+				expect(await Bun.file(outsideRan).exists()).toBe(false);
+			} finally {
+				await shutdownAll();
+				hold?.release();
+				await harness?.dispose();
+			}
+		},
+	);
+
+	test("does not route an unrelated repository through the session server when its own marker is absent", async () => {
+		tempDir = TempDir.createSync("omp-lsp-external-no-unrelated-fallback-");
+		const root = tempDir.path();
+		const session = path.join(root, "session");
+		const external = path.join(root, "external");
+		await Bun.write(path.join(session, ".git", "HEAD"), "");
+		await Bun.write(path.join(session, "deno.json"), "{}");
+		await Bun.write(path.join(external, ".git", "HEAD"), "");
+		await Bun.write(path.join(external, "package.json"), "{}");
+		const file = path.join(external, "src", "index.ts");
+		await Bun.write(file, "export const value = 1;\n");
+		await Bun.write(
+			path.join(session, ".omp", "lsp.json"),
+			JSON.stringify({
+				servers: {
+					"deno-ls": {
+						command: process.execPath,
+						args: ["run", FIXTURE],
+						fileTypes: [".ts"],
+						rootMarkers: ["deno.json"],
+					},
+					"node-ls": {
+						command: process.execPath,
+						args: ["run", FIXTURE],
+						fileTypes: [".ts"],
+						rootMarkers: ["package.json"],
+					},
+				},
+			}),
+		);
+
+		const matches = getServersForFile(loadConfig(session), file).filter(
+			([name]) => name === "deno-ls" || name === "node-ls",
+		);
+
+		expect(matches.map(([name]) => name)).toEqual(["node-ls"]);
+		expect(matches[0]?.[1].rootDir).toBe(external);
+	});
+
+	test("asks every project server about a cross-project rename in preview, apply, and notifications", async () => {
+		tempDir = TempDir.createSync("omp-lsp-rename-two-projects-");
+		const root = tempDir.path();
+		const session = path.join(root, "session");
+		const sourceProject = path.join(root, "source-project");
+		const destProject = path.join(root, "dest-project");
+		await configureFakeServer(session, ["pyproject.toml"], undefined, {
+			fileTypes: [".renameprobe"],
+			isLinter: true,
+			initOptions: { responses: { "workspace/willRenameFiles": { changes: {} } } },
+		});
+		await Bun.write(path.join(sourceProject, "pyproject.toml"), "");
+		await Bun.write(path.join(destProject, "pyproject.toml"), "");
+		const source = path.join(sourceProject, "src", "main.renameprobe");
+		const dest = path.join(destProject, "src", "moved.renameprobe");
+		await Bun.write(source, "");
+		const config = loadConfig(session);
+		const sourceServer = fakeServerConfig(config, source);
+		const destServer = fakeServerConfig(config, dest);
+		expect(sourceServer.rootDir).toBe(sourceProject);
+		expect(destServer.rootDir).toBe(destProject);
+
+		expect(
+			await runLspTool(session, { action: "rename_file", file: source, new_name: dest, apply: false }),
+		).toContain("Rename preview");
+		expect(await runLspTool(session, { action: "rename_file", file: source, new_name: dest })).toContain("Renamed");
+
+		const sourceClient = await getOrCreateClient(sourceServer, session, 5_000);
+		const destClient = await getOrCreateClient(destServer, session, 5_000);
+		const sourceState = (await sendRequest(sourceClient, "test/state", {})) as {
+			willRenameFiles: unknown[];
+			didRenameFiles: unknown[];
+		};
+		const destState = (await sendRequest(destClient, "test/state", {})) as {
+			willRenameFiles: unknown[];
+			didRenameFiles: unknown[];
+		};
+		const rename = { files: [{ oldUri: fileToUri(source), newUri: fileToUri(dest) }] };
+		expect(sourceState.willRenameFiles).toEqual([rename, rename]);
+		expect(destState.willRenameFiles).toEqual([rename, rename]);
+		expect(sourceState.didRenameFiles).toEqual([rename]);
+		expect(destState.didRenameFiles).toEqual([rename]);
+	});
 });

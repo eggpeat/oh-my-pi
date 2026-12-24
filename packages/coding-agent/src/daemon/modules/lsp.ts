@@ -102,6 +102,7 @@ const UnitParams = type({
 	"env?": "Record<string, string>",
 	"initializationOptions?": "unknown",
 	spawnEnv: "Record<string, string>",
+	"spawnCwd?": "string",
 });
 const UnreserveParams = type({ scope: { kind: "'project'", dir: "string" }, key: "string", token: "string" });
 /** Every validated params value keeps its undeclared keys: messages are forwarded and replayed as received. */
@@ -969,7 +970,7 @@ export const lspModule: DaemonModule = {
 			application: params.command,
 			args: params.args,
 			env: params.spawnEnv,
-			cwd: params.cwd,
+			cwd: params.spawnCwd ?? params.cwd,
 		});
 		const slot = slotKey(request.scope, request.key);
 		const inputs = identityInputs(params);
