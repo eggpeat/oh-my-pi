@@ -1,12 +1,15 @@
 import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { Api, AssistantMessage, Context, Message, Model, ModelSpec } from "@oh-my-pi/pi-ai";
 import { clearCustomApis, registerCustomApi } from "@oh-my-pi/pi-ai";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { MessageCreateParams } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
+import { ledgerEntries, planTurn, replayPrompt } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { isPerCallContextMessage, markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
@@ -18,12 +21,14 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
 	createSessionDateCwdReminderJournal,
+	DATE_CWD_REMINDER_CUSTOM_TYPE,
 	DateCwdReminderInjector,
 	type DateCwdReminderJournal,
 	type DateCwdReminderPlacement,
 	isDateCwdReminderControl,
 	renderDateCwdReminder,
 } from "@oh-my-pi/pi-coding-agent/session/date-cwd-reminder";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { formatLocalCalendarDate } from "@oh-my-pi/pi-coding-agent/utils/local-date";
 import { normalizePromptPath } from "@oh-my-pi/pi-coding-agent/utils/prompt-path";
@@ -1058,5 +1063,45 @@ describe("date-cwd reminder on the provider wire", () => {
 		expect(previewAfterBranch.messages[0]?.content).toBe(prefixed(D16, "other"));
 		expect(journal.load()).toHaveLength(1);
 		expect(journal.peekScope?.()).toBe(branchScope);
+	});
+
+	it("previews the bytes a session turn sends, reminders included, without journaling a reminder", async () => {
+		using tempDir = TempDir.createSync("pi-date-cwd-preview-");
+		const agy = getBundledModel("antigravity-cli", "gemini-4-carbon");
+		const { contexts, open } = await wireHarness(tempDir, finish);
+		const reminderEntries = (session: AgentSession) =>
+			session.sessionManager
+				.getEntries()
+				.filter(entry => entry.type === "custom" && entry.customType === DATE_CWD_REMINDER_CUSTOM_TYPE).length;
+
+		// A 149,950-byte first turn fits Antigravity CLI's 150,000-byte replay cap alone, but not with its date/cwd prefix.
+		const fresh = await open();
+		const nearCap: AgentMessage[] = [{ role: "user", content: "x".repeat(149_950), timestamp: 1 }];
+		expect(() => replayPrompt(convertToLlm(nearCap, agy))).not.toThrow();
+		expect(() => replayPrompt(fresh.previewProviderMessages(nearCap, agy))).toThrow(/150000-byte limit/);
+		expect(reminderEntries(fresh)).toBe(0);
+
+		// Turn 1 went out on D14 with its prefix; the live conversation holds exactly those bytes.
+		setSystemTime(new Date(2026, 7, 14, 10));
+		const live = await open();
+		await live.sendUserMessage("x".repeat(100_000));
+		expect(reminderEntries(live)).toBe(1);
+		const ledger = {
+			entries: ledgerEntries([contexts[0]!.messages[0]!, convertToLlm([live.messages[1]!], agy)[0]!]),
+		};
+
+		// Two days later, a second 100,000-byte turn: without turn 1's original prefix the live
+		// conversation no longer matches and the ~200 KB replay is refused.
+		setSystemTime(new Date(2026, 7, 16, 10));
+		const twoTurns: AgentMessage[] = [...live.messages, { role: "user", content: "y".repeat(100_000), timestamp: 2 }];
+		const unprefixed = planTurn(convertToLlm(twoTurns, agy), ledger);
+		expect(unprefixed.kind).toBe("fresh");
+		if (unprefixed.kind !== "resume") expect(() => replayPrompt(unprefixed.replay)).toThrow(/150000-byte limit/);
+
+		// The preview keeps turn 1's D14 prefix (so it resumes in place) and dates turn 2 D16, journaling neither.
+		const previewed = live.previewProviderMessages(twoTurns, agy);
+		expect(planTurn(previewed, ledger).kind).toBe("resume");
+		expect(JSON.stringify(previewed.at(-1)?.content)).toContain(D16);
+		expect(reminderEntries(live)).toBe(1);
 	});
 });

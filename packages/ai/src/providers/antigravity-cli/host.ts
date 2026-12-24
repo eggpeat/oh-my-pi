@@ -292,11 +292,6 @@ export class AgyHost implements ProviderSessionState {
 		return digests;
 	}
 
-	/** Ledger of the live conversation, for planning a turn without starting the transport. */
-	ledgerSnapshot(): Ledger | undefined {
-		return this.#ledger;
-	}
-
 	/** Emit one assistant step, parking at a tool call or finishing at the ACP turn end. */
 	async step(model: Model, context: Context, options: AgyStepOptions, writer: StepWriter): Promise<void> {
 		if (this.#step) throw new Error("Antigravity CLI is already running a request for this session");

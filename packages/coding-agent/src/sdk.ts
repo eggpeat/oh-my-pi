@@ -12,6 +12,7 @@ import {
 	type AgentTool,
 	type AgentToolResult,
 	filterProviderReplayMessages,
+	normalizeMessagesForProvider,
 	resolveTelemetry,
 	type StreamFn,
 	type ThinkingLevel,
@@ -6410,7 +6411,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				return mainProviderContext.preview(
 					{
 						systemPrompt: agent?.state.systemPrompt ?? systemPrompt,
-						messages: llmMessages,
+						messages: normalizeMessagesForProvider(llmMessages, targetModel),
 						tools: agent?.wireTools?.tools ? [...agent.wireTools.tools] : agent?.state.tools,
 					},
 					targetModel,

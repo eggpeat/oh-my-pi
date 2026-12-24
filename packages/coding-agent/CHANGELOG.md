@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Model fallback now skips `antigravity-cli` candidates when the conversation replay exceeds the CLI's 150 KB byte limit (unless a live conversation or checkpoint keeps the replay smaller), instead of switching models and failing on the oversized replay ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat)).
+- `AgentSession.previewProviderMessages()` measures the messages a turn would send including its date/cwd reminder, so a size check sees the bytes the provider receives, without saving an extra reminder to the session ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.8.14] - 2026-12-24
 

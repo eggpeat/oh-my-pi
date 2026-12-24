@@ -38,6 +38,7 @@ import {
 	type BeforeToolCallContext,
 	type BeforeToolCallResult,
 	extractIntent,
+	normalizeMessagesForProvider,
 	type QueuedMessagePreparation,
 	type QueuedMessageQueue,
 	resolveTelemetry,
@@ -1779,6 +1780,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#anthropicWrapUpHinted: string | undefined;
 
 	#transformContext: (messages: AgentMessage[], signal?: AbortSignal) => AgentMessage[] | Promise<AgentMessage[]>;
+	readonly #previewProviderMessages: AgentSessionConfig["previewProviderMessages"];
 	#onPayload: SimpleStreamOptions["onPayload"] | undefined;
 	#onResponse: SimpleStreamOptions["onResponse"] | undefined;
 	/**
@@ -3248,6 +3250,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#autoTitle = config.autoTitle === true;
 		this.#showsTitle = this.#autoTitle || config.showsTitle === true;
 		this.#transformContext = config.transformContext ?? (messages => messages);
+		this.#previewProviderMessages = config.previewProviderMessages;
 		this.#persistentThinking = config.persistentThinking;
 		this.#sideStreamFn = config.sideStreamFn ?? streamSimple;
 		this.#sideTools = config.sideTools;
@@ -3881,7 +3884,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			evalStateContextMessage: () => this.#buildEvalStateContextMessage([]),
 			convertToLlmForSideRequest: (messages, reader, options) =>
 				this.#providerBoundary.convertToLlmForSideRequest(messages, reader, options),
-			previewProviderMessages: config.previewProviderMessages,
 			imageDescriptionModel: reader => this.#providerBoundary.imageDescriptionModel(reader),
 			prepareImageDescriptions: (messages, model, signal) =>
 				this.#providerBoundary.prepareImageDescriptions(messages, model, signal),
@@ -10516,6 +10518,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async convertMessagesToLlm(messages: AgentMessage[], signal?: AbortSignal, model = this.model): Promise<Message[]> {
 		const readable = model ? await this.#maintenance.messagesForModel(messages, model) : messages;
 		return await this.#providerBoundary.convertMessagesToLlm(readable, model, signal);
+	}
+
+	/**
+	 * The provider messages a live turn to `model` would send for `messages` (the active
+	 * transcript and model by default), with the date/cwd reminders that request carries and
+	 * the synchronous provider transforms applied. Read-only: nothing is journaled and no
+	 * session or reminder state changes, so callers can measure a request before sending it.
+	 */
+	previewProviderMessages(messages: AgentMessage[] = this.messages, model: Model | undefined = this.model): Message[] {
+		if (this.#previewProviderMessages && model) return this.#previewProviderMessages(messages, model);
+		const converted = convertToLlm(messages, model, this.#obfuscator);
+		return model ? normalizeMessagesForProvider(converted, model) : converted;
 	}
 
 	/** Apply session-level stream hooks to a direct side request. */

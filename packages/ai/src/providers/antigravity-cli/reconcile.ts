@@ -174,39 +174,12 @@ function holds(entry: LedgerEntry, message: Message): boolean {
 	return typeof prior.omitted === "number" && current.omitted === prior.omitted + dropped;
 }
 
-/** Whether `replay` fits agy's replay byte budget, the ceiling {@link replayPrompt} enforces. */
-export function replayFitsLimit(replay: readonly Message[]): boolean {
-	return replayTextBytes(replayBlocks(replay)) <= REPLAY_TEXT_LIMIT;
-}
-
 /**
  * Replay earlier turns as labelled history, then send trailing input directly. A replay without
  * trailing input was rebuilt mid-turn (e.g. by compaction), so it asks agy to resume that turn.
  * Reject oversized replay instead of letting agy silently truncate its tail.
  */
 export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
-	const blocks = replayBlocks(replay);
-	const bytes = replayTextBytes(blocks);
-	if (bytes > REPLAY_TEXT_LIMIT) {
-		throw AIError.attach(
-			new Error(
-				`Antigravity CLI conversation replay is ${bytes} bytes, above the ${REPLAY_TEXT_LIMIT}-byte limit. Compact the conversation or start a new session; the prompt was not sent.`,
-			),
-			AIError.create(AIError.Flag.ContextOverflow),
-		);
-	}
-	return blocks;
-}
-
-function replayTextBytes(blocks: readonly ContentBlock[]): number {
-	let bytes = 0;
-	for (const block of blocks) {
-		if (block.type === "text") bytes += Buffer.byteLength(block.text, "utf8") + 2;
-	}
-	return bytes;
-}
-
-function replayBlocks(replay: readonly Message[]): ContentBlock[] {
 	let split = replay.length;
 	while (split > 0 && isInputMessage(replay[split - 1]!)) split--;
 	const blocks: ContentBlock[] = [];
@@ -247,6 +220,18 @@ function replayBlocks(replay: readonly Message[]): ContentBlock[] {
 	}
 	for (const message of replay.slice(split)) {
 		if (isInputMessage(message)) blocks.push(...inputBlocks(message));
+	}
+	let bytes = 0;
+	for (const block of blocks) {
+		if (block.type === "text") bytes += Buffer.byteLength(block.text, "utf8") + 2;
+	}
+	if (bytes > REPLAY_TEXT_LIMIT) {
+		throw AIError.attach(
+			new Error(
+				`Antigravity CLI conversation replay is ${bytes} bytes, above the ${REPLAY_TEXT_LIMIT}-byte limit. Compact the conversation or start a new session; the prompt was not sent.`,
+			),
+			AIError.create(AIError.Flag.ContextOverflow),
+		);
 	}
 	return blocks;
 }

@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { completeSimple } from "@oh-my-pi/pi-ai";
-import { antigravityCliReplayFits, streamAntigravityCli } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
+import { streamAntigravityCli } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
 import * as agyBinary from "@oh-my-pi/pi-ai/providers/antigravity-cli/binary";
 import { conversationStorePath } from "@oh-my-pi/pi-ai/providers/antigravity-cli/conversation-store";
 import * as agyCredentials from "@oh-my-pi/pi-ai/providers/antigravity-cli/credentials";
@@ -29,7 +29,6 @@ import type {
 	ProviderSessionState,
 	Tool,
 	ToolResultMessage,
-	UserMessage,
 } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -522,33 +521,6 @@ it("rejects an oversized UTF-8 replay before starting a new conversation", async
 			/Antigravity CLI conversation replay.*byte limit.*prompt was not sent/,
 		);
 		expect(harness.sessions).toEqual([]);
-	} finally {
-		host.close();
-		fs.rmSync(harness.geminiDir, { recursive: true, force: true });
-	}
-});
-
-it("judges replay size against a session's live host ledger before a turn is sent", async () => {
-	const harness = new Harness();
-	const host = new AgyHost({
-		schedule: harness.schedule,
-		startTransport: harness.startTransport,
-	});
-	const sessionId = "session-live-ledger";
-	const sessions = new Map<string, ProviderSessionState>([[`antigravity-acp:${sessionId}`, host]]);
-	try {
-		const first: UserMessage = { role: "user", content: "x".repeat(100_000), timestamp: 0 };
-		const firstStep = await harness.step([first], host);
-		const followUp: UserMessage = { role: "user", content: "y".repeat(100_000), timestamp: 1 };
-		const next = [first, firstStep.output, followUp];
-		// The live ledger holds the prefix, so resuming sends only the ~100 KB follow-up, not all ~200 KB.
-		expect(antigravityCliReplayFits(next, sessions, sessionId)).toBe(true);
-		// Without that live ledger (another session, or no session state map), agy replays ~200 KB and refuses it.
-		expect(antigravityCliReplayFits(next, sessions, "other-session")).toBe(false);
-		expect(antigravityCliReplayFits(next, undefined, sessionId)).toBe(false);
-		// Editing a message the live ledger holds breaks in-place resume; the full replay no longer fits.
-		const edited: Message[] = [{ ...first, content: "z".repeat(100_000) }, firstStep.output, followUp];
-		expect(antigravityCliReplayFits(edited, sessions, sessionId)).toBe(false);
 	} finally {
 		host.close();
 		fs.rmSync(harness.geminiDir, { recursive: true, force: true });

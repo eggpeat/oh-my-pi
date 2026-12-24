@@ -8,13 +8,12 @@ import * as path from "node:path";
 import type { StandardEffort } from "@oh-my-pi/pi-catalog/effort";
 import { logger } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
-import type { Context, Message, Model, ProviderSessionState, StreamFunction, StreamOptions } from "../types";
+import type { Context, Model, ProviderSessionState, StreamFunction, StreamOptions } from "../types";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { agyGeminiDir } from "./antigravity-cli/binary";
 import { sweepConversations } from "./antigravity-cli/conversation-store";
 import { agyCredentialKey, agyCredentialVersion, stageAgyCredentials } from "./antigravity-cli/credentials";
 import { AgyHost } from "./antigravity-cli/host";
-import { planTurn, replayFitsLimit } from "./antigravity-cli/reconcile";
 import { StepWriter } from "./antigravity-cli/step-writer";
 
 /** Per-request settings supported by the ACP transport. */
@@ -49,23 +48,6 @@ export function antigravityCliReplayedDigests(
 	if (model?.api !== "antigravity-acp") return undefined;
 	const state = sessions.get(sessionKey(sessionId));
 	return state instanceof AgyHost ? state.replayedDigests() : undefined;
-}
-
-/**
- * Whether Antigravity CLI can take `messages` without exceeding its replay byte limit.
- * A live host whose ledger resumes in place sends only the new tail; otherwise agy replays
- * from the newest checkpoint (or from scratch), which `replayPrompt` rejects above the limit.
- */
-export function antigravityCliReplayFits(
-	messages: readonly Message[],
-	sessions: ReadonlyMap<string, ProviderSessionState> | undefined,
-	sessionId: string,
-): boolean {
-	const state = sessions?.get(sessionKey(sessionId));
-	const ledger = state instanceof AgyHost ? state.ledgerSnapshot() : undefined;
-	const plan = planTurn(messages, ledger);
-	if (plan.kind === "resume") return true;
-	return replayFitsLimit(plan.replay);
 }
 
 /** Streams one assistant step while retaining agy's unfinished turn across tool results. */
