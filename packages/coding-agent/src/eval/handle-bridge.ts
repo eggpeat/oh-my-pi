@@ -4,7 +4,7 @@ import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { ToolSession } from "../tools";
 import { ToolAbortError } from "../tools/tool-errors";
 import { ToolError } from "../tools/tool-errors";
-import { getAgentHandleSnapshot } from "./agent-bridge";
+import { AGENT_HANDLE_RETENTION_MS, getAgentHandleSnapshot } from "./agent-bridge";
 import { withBridgeTimeoutPause } from "./bridge-timeout";
 import { type CompletionAttempt, getCompletionHandle, type CompletionHandleEntry } from "./completion-bridge";
 import type { JsStatusEvent } from "./js/shared/types";
@@ -84,13 +84,15 @@ function parseSingleRef(args: unknown): EvalHandleRef {
 
 /**
  * The evicted record for a settled task job this owner may still inspect.
- * Only retention evictions qualify: a `cleared` record means the owner's
- * session was reset and the handle belongs to a discarded run, and a
- * non-task record was never an eval agent handle.
+ * Only retention evictions within the handle lifetime qualify: a `cleared`
+ * record means the owner's session was reset, a non-task record was never an
+ * eval agent handle, and an older record outlived the 30-minute handle
+ * retention (`EvictedJob` itself has no expiry).
  */
 function evictedAgentHandle(ref: EvalHandleRef, ownerId: string, manager: AsyncJobManagerApi): EvictedJob | undefined {
 	const evicted = manager.getEvictedJob(ref.id, { ownerId });
 	if (!evicted || evicted.type !== "task" || evicted.reason !== "expired") return undefined;
+	if (evicted.endTime === undefined || Date.now() - evicted.endTime >= AGENT_HANDLE_RETENTION_MS) return undefined;
 	return evicted;
 }
 
