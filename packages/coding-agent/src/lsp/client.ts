@@ -1775,6 +1775,41 @@ export function clearInitializationFailure(config: ServerConfig, cwd: string): v
 	initFailures.delete(clientKey(config, cwd));
 }
 
+const RELATIVE_PATH_ARG = /^\.\.?[\\/]/;
+const RELATIVE_FLAG_VALUE_ARG = /^(--?[^=]+)=(\.\.?[\\/].*)$/;
+
+/** Resolve relative script/path tokens in `args` against `cwd` so spawning from `rootDir` runs the same files. */
+async function resolveRelativeArgs(args: readonly string[], cwd: string): Promise<string[]> {
+	const resolved: string[] = [];
+	for (const arg of args) {
+		if (RELATIVE_PATH_ARG.test(arg)) {
+			resolved.push(path.resolve(cwd, arg));
+			continue;
+		}
+		const flagMatch = RELATIVE_FLAG_VALUE_ARG.exec(arg);
+		if (flagMatch) {
+			resolved.push(`${flagMatch[1]}=${path.resolve(cwd, flagMatch[2]!)}`);
+			continue;
+		}
+		if (
+			!arg.startsWith("-") &&
+			!arg.includes("://") &&
+			!path.isAbsolute(arg) &&
+			(arg.includes("/") || arg.includes("\\"))
+		) {
+			const candidate = path.resolve(cwd, arg);
+			try {
+				if ((await fs.stat(candidate)).isFile()) {
+					resolved.push(candidate);
+					continue;
+				}
+			} catch {}
+		}
+		resolved.push(arg);
+	}
+	return resolved;
+}
+
 /**
  * Environment that activates the Python virtual environment in `dir` (`.venv` or
  * `venv`), as `source <venv>/bin/activate` would. Python servers analyze against the
@@ -1858,8 +1893,12 @@ export async function getOrCreateClient(
 	// A server discovered above the session cwd works in that project, not the subdirectory.
 	const root = config.rootDir ?? cwd;
 	const clientPromise = (async () => {
-		const baseCommand = config.resolvedCommand ?? config.command;
-		const baseArgs = config.args ?? [];
+		const rawCommand = config.resolvedCommand ?? config.command;
+		const baseCommand =
+			root !== cwd && !path.isAbsolute(rawCommand) && (rawCommand.includes("/") || rawCommand.includes("\\"))
+				? path.resolve(cwd, rawCommand)
+				: rawCommand;
+		const baseArgs = root !== cwd ? await resolveRelativeArgs(config.args ?? [], cwd) : (config.args ?? []);
 		// Sent in both the daemon open params and `initialize`: a reused shared server
 		// answers `initialize` from cache, so the daemon keys servers on these options.
 		// clangd reports per-document build status only when asked; diagnostics waits use it
@@ -1873,7 +1912,7 @@ export async function getOrCreateClient(
 			? await getLspmuxCommand(baseCommand, baseArgs)
 			: { command: baseCommand, args: baseArgs };
 		const { command, args } = wrapped;
-		const venvEnv = await virtualEnvOverlay(cwd);
+		const venvEnv = (root !== cwd ? await virtualEnvOverlay(root) : undefined) ?? (await virtualEnvOverlay(cwd));
 		const env = venvEnv ? { ...wrapped.env, ...venvEnv } : wrapped.env;
 
 		// Prefer the daemon-shared server unless an external lspmux wrapper is

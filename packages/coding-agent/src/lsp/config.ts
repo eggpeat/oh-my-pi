@@ -1,16 +1,19 @@
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import {
 	$which,
 	isRecord,
 	logger,
+	normalizePathForComparison,
 	pathIsWithin,
 	pathIsWithinLexical,
+	relativePathWithinNormalizedRoot,
 	WhichCachePolicy,
 	type WhichOptions,
 } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
-import type { ClaudePluginRoot } from "../discovery/helpers";
+import { type ClaudePluginRoot, getProjectDiscoveryCeilings, isUserConfigRoot } from "../discovery/helpers";
 import {
 	type ConfigFileAdapter,
 	type ConfigFileSource,
@@ -569,19 +572,107 @@ function isInside(filePath: string, cwd: string): boolean {
 	return pathIsWithinLexical(path.resolve(cwd), path.resolve(filePath));
 }
 
+/** Whether `dir` is a Git repository or worktree boundary (`.git` directory or gitfile). */
+function hasGitMarker(dir: string): boolean {
+	try {
+		fs.lstatSync(path.join(dir, ".git"));
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 /**
- * The nearest directory from `filePath` upward to the filesystem root that holds one of
- * `markers`, or null when none does. The session cwd and its ancestors count: a marker
- * created there after the config loaded, or above a cwd that is a project subdirectory.
+ * Whether a discovered project root may be served. Home, user config roots, ancestors of home,
+ * and shared temporary roots (`/tmp`, `/var/tmp`, `os.tmpdir()`) are ceilings.
  */
-function nearestRootMarkerDir(filePath: string, markers: string[]): string | null {
-	let dir = path.dirname(filePath);
+function isServiceableRoot(dir: string): boolean {
+	const resolved = path.resolve(dir);
+	if (isUserConfigRoot(resolved)) return false;
+	const normalized = normalizePathForComparison(resolved);
+	const home = normalizePathForComparison(os.homedir());
+	if (relativePathWithinNormalizedRoot(normalized, home) !== null) return false;
+	if (getProjectDiscoveryCeilings().has(normalized)) return false;
+	return true;
+}
+
+/**
+ * Whether an ancestor folder is safe to root a session server in (and read its local bins/venv).
+ * Rejects discovery ceilings and, on POSIX, world-writable directories or directories owned by
+ * another user.
+ */
+function isTrustedAncestorRoot(dir: string): boolean {
+	const resolved = path.resolve(dir);
+	if (!isServiceableRoot(resolved)) return false;
+	if (process.platform === "win32") return true;
+	try {
+		const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+		const lstat = fs.lstatSync(resolved);
+		if (lstat.isSymbolicLink() && uid !== undefined && lstat.uid !== uid) return false;
+		const stat = lstat.isSymbolicLink() ? fs.statSync(resolved) : lstat;
+		if (!stat.isDirectory()) return false;
+		if ((stat.mode & 0o002) !== 0) return false;
+		if (uid !== undefined && stat.uid !== uid) return false;
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Whether `ancestor` is strictly above `cwd` within the session's Git boundary, with no
+ * untrusted directory along the walk.
+ */
+function isTrustedAncestorDir(cwd: string, ancestor: string): boolean {
+	const target = path.resolve(ancestor);
+	let current = path.resolve(cwd);
+	if (!pathIsWithinLexical(target, current) || current === target) return false;
 	while (true) {
+		if (hasGitMarker(current)) return false;
+		const parent = path.dirname(current);
+		if (parent === current) return false;
+		current = parent;
+		if (!isTrustedAncestorRoot(current)) return false;
+		if (current === target) return true;
+	}
+}
+
+/**
+ * The nearest directory at or above `startDir` that holds one of `markers`, stopping at the
+ * enclosing Git boundary and discovery ceilings.
+ */
+function findRootMarkerDir(startDir: string, markers: string[]): string | null {
+	let dir = path.resolve(startDir);
+	while (true) {
+		if (!isServiceableRoot(dir)) return null;
 		if (hasRootMarkers(dir, markers)) return dir;
+		if (hasGitMarker(dir)) return null;
 		const parent = path.dirname(dir);
 		if (parent === dir) return null;
 		dir = parent;
 	}
+}
+
+/**
+ * The nearest directory from `filePath` upward that holds one of `markers`, stopping at the
+ * enclosing Git boundary and discovery ceilings.
+ */
+function nearestRootMarkerDir(filePath: string, markers: string[]): string | null {
+	return findRootMarkerDir(path.dirname(filePath), markers);
+}
+
+/**
+ * The nearest trusted ancestor project root strictly above `cwd`, or `undefined` when `cwd`
+ * itself holds a marker, has a `.git` boundary, or has no trusted ancestor with a marker.
+ */
+function trustedSessionRoot(cwd: string, markers: string[]): string | undefined {
+	const resolvedCwd = path.resolve(cwd);
+	if (hasRootMarkers(resolvedCwd, markers) || hasGitMarker(resolvedCwd)) return undefined;
+	const parent = path.dirname(resolvedCwd);
+	if (parent === resolvedCwd) return undefined;
+	const found = findRootMarkerDir(parent, markers);
+	if (!found || !isTrustedAncestorDir(resolvedCwd, found)) return undefined;
+	return found;
 }
 
 /**
@@ -597,13 +688,18 @@ function activateNestedServers(config: LspConfig, filePath: string): void {
 		if (!serverHandlesFile(serverConfig, filePath)) continue;
 		const markerDir = nearestRootMarkerDir(filePath, serverConfig.rootMarkers);
 		if (!markerDir) continue;
+		const inside = isInside(markerDir, nested.cwd);
+		// Resolve the session's parent project independently of the first file opened, so a
+		// nested package file does not pin the session server to cwd and hide the parent root.
+		const rootDir = trustedSessionRoot(nested.cwd, serverConfig.rootMarkers);
+		if (!inside && !rootDir) continue;
 		delete nested.servers[name];
 		nested.activationFiles.add(filePath);
-		// A marker above the cwd names the project the server belongs to; one below it
-		// stays rooted at the cwd so the packages of one monorepo share a client.
-		const inside = isInside(markerDir, nested.cwd);
-		const rootDir = inside ? undefined : markerDir;
-		const localRoots = inside ? [markerDir, nested.cwd] : [nested.cwd, markerDir];
+		const localRoots = inside
+			? rootDir
+				? [markerDir, nested.cwd, rootDir]
+				: [markerDir, nested.cwd]
+			: [nested.cwd, rootDir!];
 		const resolved = resolveCommand(
 			serverConfig.command,
 			nested.cwd,
@@ -617,7 +713,7 @@ function activateNestedServers(config: LspConfig, filePath: string): void {
 			rootDir === undefined
 				? { ...serverConfig, resolvedCommand: resolved }
 				: { ...serverConfig, resolvedCommand: resolved, rootDir };
-		projectDir ??= markerDir;
+		projectDir ??= rootDir ?? markerDir;
 	}
 	if (projectDir === undefined) return;
 	selectTypescriptServer(activated, projectDir);

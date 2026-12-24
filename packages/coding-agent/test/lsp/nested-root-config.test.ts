@@ -22,6 +22,7 @@ interface FakeState {
 		rootPath?: string;
 		workspaceFolders?: Array<{ uri: string; name: string }>;
 	} | null;
+	env: { VIRTUAL_ENV: string | null; PATH: string | null };
 	processCwd: string;
 }
 
@@ -93,6 +94,7 @@ describe("nested project roots", () => {
 		const projectRoot = tempDir.path();
 		const cwd = path.join(projectRoot, "pkg");
 		await Bun.write(path.join(projectRoot, "pyproject.toml"), "");
+		await Bun.write(path.join(projectRoot, ".venv", "pyvenv.cfg"), "");
 		await Bun.write(
 			path.join(cwd, ".omp", "lsp.json"),
 			JSON.stringify({
@@ -117,6 +119,7 @@ describe("nested project roots", () => {
 		expect(state.processCwd).toBe(projectRoot);
 		expect(state.initialize).toMatchObject({ rootUri: fileToUri(projectRoot), rootPath: projectRoot });
 		expect(state.initialize?.workspaceFolders?.[0]?.uri).toBe(fileToUri(projectRoot));
+		expect(state.env.VIRTUAL_ENV).toBe(path.join(projectRoot, ".venv"));
 	});
 
 	test("serves a file outside the cwd once its project gains the server's marker", async () => {
