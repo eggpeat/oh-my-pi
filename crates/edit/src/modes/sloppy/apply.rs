@@ -1594,22 +1594,26 @@ fn plan_operations(
 		let mut operation = Cow::Borrowed(&operations[index]);
 		let mut located = locate_operation(&haystack, &operation, number, path);
 		// A diff-shaped operation whose prefixed rows the file does not hold
-		// verbatim may have its `-`/`+`/` ` prefixes stripped, provided the
-		// stripped rows match whole lines and do not discard a non-fuzzy
-		// whole-line match of literal `-` rows.
+		// verbatim may have its `-`/`+`/` ` prefixes stripped, unless a
+		// `-`-marked Find already matched non-fuzzily (literal `-` rows) or the
+		// stripped retry neither spans whole lines nor matches the same spans as
+		// the original match.
 		let exact = matches!(&located, Ok((_, candidates)) if candidates.iter().all(|c| c.raw));
 		if !exact
 			&& let Some(unprefixed) = diff_unprefixed(&operation)
 			&& !(unprefixed.find_marked
-				&& matches!(&located, Ok((_, candidates)) if candidates.iter().all(|c| {
-					!c.fuzzy && covers_whole_lines(content, c.start, c.end)
-				})))
+				&& matches!(&located, Ok((_, candidates)) if candidates.iter().all(|c| !c.fuzzy)))
 			&& let Ok(found) = locate_operation(&haystack, &unprefixed.operation, number, path)
-			&& found
-				.1
-				.iter()
-				.all(|c| covers_whole_lines(content, c.start, c.end))
-		{
+			&& match &located {
+				Err(_) => true,
+				Ok((_, candidates)) => {
+					found
+						.1
+						.iter()
+						.all(|c| covers_whole_lines(content, c.start, c.end))
+						|| same_spans(candidates, &found.1)
+				},
+			} {
 			operation = Cow::Owned(unprefixed.operation);
 			located = Ok(found);
 		}
@@ -1648,6 +1652,14 @@ fn locate_operation(
 		let candidates = locate(haystack, &pattern, operation, number, path)?;
 		Ok((pattern, candidates))
 	})
+}
+
+fn same_spans(left: &[Candidate], right: &[Candidate]) -> bool {
+	left.len() == right.len()
+		&& left
+			.iter()
+			.zip(right)
+			.all(|(a, b)| a.start == b.start && a.end == b.end)
 }
 
 struct UnprefixedDiff {
