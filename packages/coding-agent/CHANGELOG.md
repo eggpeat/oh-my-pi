@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- JS `eval` now loads packages added during a live session (including with `%bun add`) without restarting the worker or clearing variables, and resolves transitive bare imports inside workspace packages ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+
 ### Added
 
 - `read`, pasted videos and `@`-mentioned videos send the video itself to models that take video input, and `read` sends audio to Gemini; `path:start-end` (`clip.mp4:1:30-2:30`) reads part of a recording ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
