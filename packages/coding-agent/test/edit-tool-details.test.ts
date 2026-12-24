@@ -45,6 +45,18 @@ describe("sloppy edit and copied headers", () => {
 	});
 });
 
+describe("sloppy edit diff prefix stripping", () => {
+	test("does not strip a dash prefix into a partial-line deletion when the prefixed Find misses", async () => {
+		const target = path.join(tempDir, "a.md");
+		await Bun.write(target, "- black cat\n");
+		const result = await new EditTool(makeSession(tempDir), "sloppy").execute("dash-delete", {
+			input: "@@:open a.md\n@@:find\n- cat\n@@:rep\n",
+		});
+		expect(result.isError).toBe(true);
+		expect(await Bun.file(target).text()).toBe("- black cat\n");
+	});
+});
+
 describe("EditTool details", () => {
 	test.each([
 		["states.txt", "69 named states\n", "-69 named states\n+79 named states", "79 named states\n"],

@@ -662,7 +662,6 @@ fn collect_candidates(
 						.literal_indices
 						.iter()
 						.any(|index| self.chosen[index].distance > 0),
-					raw: self.mode == MatchMode::Raw,
 				};
 				if !self.candidates.iter().any(|existing| {
 					existing.start == candidate.start
@@ -1093,7 +1092,6 @@ fn locate(
 							tuple:        vec![occurrence.start],
 							literal_gaps: true,
 							fuzzy:        false,
-							raw:          false,
 						}
 					})
 					.collect::<Vec<_>>();
@@ -1594,17 +1592,12 @@ fn plan_operations(
 		let mut operation = Cow::Borrowed(&operations[index]);
 		let mut located = locate_operation(&haystack, &operation, number, path);
 		// A diff-shaped operation whose prefixed rows the file does not hold
-		// verbatim may have its `-`/`+`/` ` prefixes stripped, unless a
-		// `-`-marked Find already matched non-fuzzily (literal `-` rows). The
-		// stripped retry must span whole lines, except that a fuzzy `-`-marked
-		// match (missing the `-`) may retry on the exact same spans, and a pure
-		// insertion (the replacement repeats every Find row as context and only
-		// adds `+` rows) may retry on the same spans ignoring leading blanks.
-		let exact = matches!(&located, Ok((_, candidates)) if candidates.iter().all(|c| c.raw));
+		// exactly may have its `-`/`+`/` ` prefixes stripped, provided the
+		// stripped retry spans whole lines (or, for a fuzzy `-`-marked Find
+		// that missed the `-`, covers the exact same spans).
+		let exact = matches!(&located, Ok((_, candidates)) if candidates.iter().all(|c| !c.fuzzy));
 		if !exact
 			&& let Some(unprefixed) = diff_unprefixed(&operation)
-			&& !(unprefixed.find_marked
-				&& matches!(&located, Ok((_, candidates)) if candidates.iter().all(|c| !c.fuzzy)))
 			&& let Ok(found) = locate_operation(&haystack, &unprefixed.operation, number, path)
 			&& (found
 				.1
@@ -1612,13 +1605,8 @@ fn plan_operations(
 				.all(|c| covers_whole_lines(content, c.start, c.end))
 				|| (unprefixed.find_marked
 					&& matches!(&located, Ok((_, candidates)) if candidates.iter().any(|c| c.fuzzy)
-						&& same_spans(candidates, &found.1)))
-				|| (unprefixed.context_preserved
-					&& matches!(&located, Ok((_, candidates)) if same_spans_ignoring_indent(
-						content,
-						candidates,
-						&found.1
-					)))) {
+						&& same_spans(candidates, &found.1))))
+		{
 			operation = Cow::Owned(unprefixed.operation);
 			located = Ok(found);
 		}
@@ -1667,32 +1655,9 @@ fn same_spans(left: &[Candidate], right: &[Candidate]) -> bool {
 			.all(|(a, b)| a.start == b.start && a.end == b.end)
 }
 
-/// Like [`same_spans`], but tolerates one match starting at its line's leading
-/// blanks and the other at the first visible character of that same line: a
-/// match found through normalization starts at the first non-whitespace byte,
-/// while its unprefixed form found verbatim starts before the indentation.
-fn same_spans_ignoring_indent(content: &str, left: &[Candidate], right: &[Candidate]) -> bool {
-	left.len() == right.len()
-		&& left.iter().zip(right).all(|(a, b)| {
-			if a.start == b.start && a.end == b.end {
-				return true;
-			}
-			let (lo, hi) = (a.start.min(b.start), a.start.max(b.start));
-			a.end == b.end
-				&& line_start(content, lo) == line_start(content, hi)
-				&& content[lo..hi]
-					.bytes()
-					.all(|byte| matches!(byte, b' ' | b'\t'))
-		})
-}
-
 struct UnprefixedDiff {
-	operation:         Operation,
-	find_marked:       bool,
-	/// The Find has no `-` rows and the replacement repeats every Find row as
-	/// a space-prefixed context row, adding only `+` rows: stripping prefixes
-	/// only inserts lines, never rewrites existing ones.
-	context_preserved: bool,
+	operation:   Operation,
+	find_marked: bool,
 }
 
 /// `operation` without unified-diff row prefixes, when it is shaped like a
@@ -1736,15 +1701,6 @@ fn diff_unprefixed(operation: &Operation) -> Option<UnprefixedDiff> {
 	if pattern_text.trim().is_empty() {
 		return None;
 	}
-	let context_preserved = !find_marked && !operation.delete && {
-		let find_rows: Vec<&str> = pattern_text.split('\n').collect();
-		let context_rows: Vec<&str> = text
-			.split('\n')
-			.filter(|row| row.is_empty() || row.starts_with(' '))
-			.map(|row| row.get(1..).unwrap_or_default())
-			.collect();
-		find_rows == context_rows
-	};
 	Some(UnprefixedDiff {
 		operation: Operation {
 			pattern_text,
@@ -1759,7 +1715,6 @@ fn diff_unprefixed(operation: &Operation) -> Option<UnprefixedDiff> {
 			delete: operation.delete,
 		},
 		find_marked,
-		context_preserved,
 	})
 }
 
@@ -1795,7 +1750,6 @@ fn verbatim_ellipses(
 			tuple:        vec![occurrence.start],
 			literal_gaps: true,
 			fuzzy:        false,
-			raw:          true,
 		})
 		.collect();
 	Some(
