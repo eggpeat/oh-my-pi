@@ -1608,6 +1608,23 @@ fn plan_operations(
 			operation = Cow::Owned(unprefixed);
 			located = Ok(found);
 		}
+		// A fuzzy deletion that only matches part of a line (its leading `-`
+		// was ignored) must not cut text out of another line when the stripped
+		// retry was not safe either.
+		if operation.delete
+			&& let Ok((pattern, candidates)) = &located
+			&& candidates.iter().any(|c| c.fuzzy)
+			&& !candidates
+				.iter()
+				.all(|c| covers_whole_lines(content, c.start, c.end))
+		{
+			let error = no_match_error(&haystack, pattern, operation.as_ref(), number, path);
+			match already_applied(&haystack, operation.as_ref(), number, path) {
+				Some(message) => plan.applied.push((number, message)),
+				None => plan.rejected.push((number, error)),
+			}
+			continue;
+		}
 		let operation = operation.as_ref();
 		let (pattern, candidates) = match located {
 			Ok(located) => located,

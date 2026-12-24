@@ -46,14 +46,17 @@ describe("sloppy edit and copied headers", () => {
 });
 
 describe("sloppy edit diff prefix stripping", () => {
-	test("does not strip a dash prefix into a partial-line deletion when the prefixed Find misses", async () => {
+	test.each([
+		["- black cat\n", "- cat"],
+		["- black horse\n", "- horse"],
+	])("does not strip a dash prefix into a partial-line deletion of %j", async (before, find) => {
 		const target = path.join(tempDir, "a.md");
-		await Bun.write(target, "- black cat\n");
+		await Bun.write(target, before);
 		const result = await new EditTool(makeSession(tempDir), "sloppy").execute("dash-delete", {
-			input: "@@:open a.md\n@@:find\n- cat\n@@:rep\n",
+			input: `@@:open a.md\n@@:find\n${find}\n@@:rep\n`,
 		});
 		expect(result.isError).toBe(true);
-		expect(await Bun.file(target).text()).toBe("- black cat\n");
+		expect(await Bun.file(target).text()).toBe(before);
 	});
 });
 
