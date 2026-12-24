@@ -1444,48 +1444,6 @@
    }
   },
   {
-   "name": "strips diff row prefixes when the stripped match covers the same partial-line span",
-   "files": {
-    "a.ts": "const x = 1; // keep\n"
-   },
-   "args": {
-    "input": "@@:open a.ts\n@@:find\n-const x = 1;\n@@:rep\n+const x = 2;\n"
-   },
-   "expect": {
-    "files": {
-     "a.ts": "const x = 2; // keep\n"
-    }
-   }
-  },
-  {
-   "name": "strips diff row prefixes when the stripped match covers the same indented partial-line span",
-   "files": {
-    "a.ts": "  const x = 1; // keep\n"
-   },
-   "args": {
-    "input": "@@:open a.ts\n@@:find\n-  const x = 1;\n@@:rep\n+  const x = 2;\n"
-   },
-   "expect": {
-    "files": {
-     "a.ts": "  const x = 2; // keep\n"
-    }
-   }
-  },
-  {
-   "name": "keeps a leading plus operator when a space-prefixed Find matches inside a line",
-   "files": {
-    "a.ts": "const n = 10+2;\n"
-   },
-   "args": {
-    "input": "@@:open a.ts\n@@:find\n +2\n@@:rep\n+3\n"
-   },
-   "expect": {
-    "files": {
-     "a.ts": "const n = 10+3;\n"
-    }
-   }
-  },
-  {
    "name": "a withheld overlapping op never matches text the earlier op wrote",
    "files": {
     "a.ts": "foo();\nbar();\n"

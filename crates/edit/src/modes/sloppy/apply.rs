@@ -1592,23 +1592,20 @@ fn plan_operations(
 		let mut operation = Cow::Borrowed(&operations[index]);
 		let mut located = locate_operation(&haystack, &operation, number, path);
 		// A diff-shaped operation whose prefixed rows the file does not hold
-		// exactly may have its `-`/`+`/` ` prefixes stripped, provided the
-		// stripped retry spans whole lines (or, for a fuzzy `-`-marked Find
-		// that missed the `-`, covers the same spans ignoring outer spaces and
-		// tabs).
+		// exactly may have its `-`/`+`/` ` prefixes stripped. Stripped
+		// deletions must span whole lines so a leading `-` is never dropped
+		// to cut part of another line.
 		let exact = matches!(&located, Ok((_, candidates)) if candidates.iter().all(|c| !c.fuzzy));
 		if !exact
 			&& let Some(unprefixed) = diff_unprefixed(&operation)
-			&& let Ok(found) = locate_operation(&haystack, &unprefixed.operation, number, path)
-			&& (found
-				.1
-				.iter()
-				.all(|c| covers_whole_lines(content, c.start, c.end))
-				|| (unprefixed.find_marked
-					&& matches!(&located, Ok((_, candidates)) if candidates.iter().any(|c| c.fuzzy)
-						&& same_spans(content, candidates, &found.1))))
+			&& let Ok(found) = locate_operation(&haystack, &unprefixed, number, path)
+			&& (!operation.delete
+				|| found
+					.1
+					.iter()
+					.all(|c| covers_whole_lines(content, c.start, c.end)))
 		{
-			operation = Cow::Owned(unprefixed.operation);
+			operation = Cow::Owned(unprefixed);
 			located = Ok(found);
 		}
 		let operation = operation.as_ref();
@@ -1648,30 +1645,11 @@ fn locate_operation(
 	})
 }
 
-fn trimmed_span(content: &str, start: usize, end: usize) -> (usize, usize) {
-	let trimmed_start = content[start..end].trim_start_matches([' ', '\t']);
-	let lead = end - start - trimmed_start.len();
-	let trimmed = trimmed_start.trim_end_matches([' ', '\t']);
-	(start + lead, start + lead + trimmed.len())
-}
-
-fn same_spans(content: &str, left: &[Candidate], right: &[Candidate]) -> bool {
-	left.len() == right.len()
-		&& left.iter().zip(right).all(|(a, b)| {
-			trimmed_span(content, a.start, a.end) == trimmed_span(content, b.start, b.end)
-		})
-}
-
-struct UnprefixedDiff {
-	operation:   Operation,
-	find_marked: bool,
-}
-
 /// `operation` without unified-diff row prefixes, when it is shaped like a
 /// diff hunk: every Find row starts with `-` or a space, every replacement
 /// row with `+` or a space (blank rows aside), and some row carries a `-` or
 /// `+`. A replacement row starting with `-` (a Markdown list) never qualifies.
-fn diff_unprefixed(operation: &Operation) -> Option<UnprefixedDiff> {
+fn diff_unprefixed(operation: &Operation) -> Option<Operation> {
 	let OperationRewrite::Explicit { text } = &operation.rewrite else {
 		return None;
 	};
@@ -1708,20 +1686,17 @@ fn diff_unprefixed(operation: &Operation) -> Option<UnprefixedDiff> {
 	if pattern_text.trim().is_empty() {
 		return None;
 	}
-	Some(UnprefixedDiff {
-		operation: Operation {
-			pattern_text,
-			rewrite: OperationRewrite::Explicit {
-				text: if operation.delete {
-					String::new()
-				} else {
-					strip(text)
-				},
+	Some(Operation {
+		pattern_text,
+		rewrite: OperationRewrite::Explicit {
+			text: if operation.delete {
+				String::new()
+			} else {
+				strip(text)
 			},
-			all: operation.all,
-			delete: operation.delete,
 		},
-		find_marked,
+		all: operation.all,
+		delete: operation.delete,
 	})
 }
 
