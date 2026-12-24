@@ -60,6 +60,13 @@ export function createAntigravityCliStream(
 ): StreamFunction<"antigravity-acp"> {
 	const implicitSessions = new Map<string, RetainedHost>();
 
+	/**
+	 * Close and forget an implicit host once its idle deadline passes. A parked
+	 * tool renews that deadline until MAX_PENDING_MS, then the host is closed
+	 * even if the tool is still unanswered. Closing settles the held call and
+	 * stops the process without deleting on-disk history. A stale timer does not
+	 * retire a replacement session.
+	 */
 	function retireWhenIdle(key: string, entry: RetainedHost): void {
 		const idleSince = (entry.idleSince ??= Date.now());
 		entry.idle = setTimeout(() => {
@@ -95,19 +102,29 @@ export function createAntigravityCliStream(
 			signal: options.signal,
 			credentialVersion: agyCredentialVersion(options.apiKey),
 		};
+		if (options.oneOff) {
+			const host = openHost();
+			try {
+				await host.step(model, context, stepOptions, writer);
+			} finally {
+				await host.dispose();
+			}
+			return;
+		}
 		const sessions = options.providerSessionState;
 		const sessionId = options.sessionId ?? "default";
 		const key = sessionKey(sessionId);
 		if (sessions) {
 			const existing = sessions.get(key);
-			// A distinct parent marks a side request. One host still serves the session across accounts.
-			const side =
+			// A distinct parent marks a side request: only such a host removes its copies when closed.
+			const sideRequest =
 				options.sessionId !== undefined &&
 				options.parentSessionId !== undefined &&
-				options.sessionId !== options.parentSessionId
-					? { id: options.sessionId, key, states: sessions }
-					: undefined;
-			const host = existing instanceof AgyHost ? existing : openHost({}, side);
+				options.sessionId !== options.parentSessionId;
+			const host =
+				existing instanceof AgyHost
+					? existing
+					: openHost({ sideRequest }, { id: sessionId, key, states: sessions, ownerId: options.sessionId });
 			if (host !== existing) sessions.set(key, host);
 			await host.step(model, context, stepOptions, writer);
 			return;
