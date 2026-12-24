@@ -3,10 +3,25 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getOrCreateClient, sendRequest, shutdownAll } from "@oh-my-pi/pi-coding-agent/lsp/client";
-import { describeMissingServers, getServersForFile, loadConfig } from "@oh-my-pi/pi-coding-agent/lsp/config";
-import type { ServerConfig } from "@oh-my-pi/pi-coding-agent/lsp/types";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { LspTool } from "@oh-my-pi/pi-coding-agent/lsp";
+import {
+	foreignCheckout,
+	getOrCreateClient,
+	notifyWorkspaceWatchedFiles,
+	sendRequest,
+	shutdownAll,
+} from "@oh-my-pi/pi-coding-agent/lsp/client";
+import {
+	configCache,
+	describeMissingServers,
+	getServersForFile,
+	loadConfig,
+} from "@oh-my-pi/pi-coding-agent/lsp/config";
+import { reloadServer } from "@oh-my-pi/pi-coding-agent/lsp/servers";
+import { FileChangeType, type ServerConfig } from "@oh-my-pi/pi-coding-agent/lsp/types";
 import { fileToUri } from "@oh-my-pi/pi-coding-agent/lsp/uri";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const SERVER = {
@@ -24,6 +39,7 @@ interface FakeState {
 		workspaceFolders?: Array<{ uri: string; name: string }>;
 	} | null;
 	env: { VIRTUAL_ENV: string | null; PATH: string | null };
+	watchedFileChanges?: Array<{ uri: string; type: number }>;
 	processCwd: string;
 }
 
@@ -315,5 +331,144 @@ describe("nested project roots", () => {
 		expect(getServersForFile(config, external)).toEqual([]);
 		expect(describeMissingServers(config, external)).toContain("xyz-ls: `xyz-ls` not found on PATH");
 		expect(describeMissingServers(config, loose)).toContain("xyz-ls: no pyproject.toml");
+	});
+
+	test("uses an outside package's own root even when the server matched the session cwd at startup", async () => {
+		tempDir = TempDir.createSync("omp-lsp-startup-outside-");
+		const root = tempDir.path();
+		const cwd = path.join(root, "packages", "coding-agent");
+		const utils = path.join(root, "packages", "utils");
+		const utilsFile = path.join(utils, "src", "index.ts");
+		const localOnly = path.join(cwd, "node_modules", ".bin", "only-local-ls");
+		await Bun.write(path.join(cwd, "package.json"), "{}");
+		await Bun.write(path.join(utils, "package.json"), "{}");
+		await Bun.write(utilsFile, "");
+		await Bun.write(localOnly, "#!/bin/sh\nexit 0\n");
+		await fs.chmod(localOnly, 0o755);
+		await Bun.write(
+			path.join(cwd, ".omp", "lsp.json"),
+			JSON.stringify({
+				servers: {
+					"xyz-ls": {
+						command: process.execPath,
+						args: ["run", FIXTURE],
+						fileTypes: [".ts"],
+						rootMarkers: ["package.json"],
+					},
+					"local-ls": {
+						command: "only-local-ls",
+						fileTypes: [".ts"],
+						rootMarkers: ["package.json"],
+					},
+				},
+			}),
+		);
+
+		const config = loadConfig(cwd);
+		expect(config.servers["xyz-ls"]).toBeDefined();
+		expect(config.servers["local-ls"]).toBeDefined();
+
+		const externalServers = getServersForFile(config, utilsFile);
+		expect(externalServers.map(([name]) => name)).toEqual(["xyz-ls"]);
+		expect(externalServers[0]?.[1].rootDir).toBe(utils);
+		const state = await startFakeClient(externalServers[0]![1], cwd);
+		expect(state.initialize?.rootPath).toBe(utils);
+	});
+
+	test("delivers watched changes, checkout checks, and rust-analyzer reload against the announced root", async () => {
+		tempDir = TempDir.createSync("omp-lsp-announced-root-ops-");
+		const root = tempDir.path();
+		const projectRoot = path.join(root, "crates", "natives");
+		const cwd = path.join(projectRoot, "src");
+		const siblingManifest = path.join(projectRoot, "Cargo.toml");
+		const insideFile = path.join(cwd, "vcs.rs");
+		const separateRepo = path.join(root, "separate");
+		const separateFile = path.join(separateRepo, "main.rs");
+		const wrapper = path.join(root, "bin", "rust-analyzer");
+		await fs.mkdir(path.join(projectRoot, ".git"), { recursive: true });
+		await fs.mkdir(path.join(separateRepo, ".git"), { recursive: true });
+		await Bun.write(siblingManifest, '[package]\nname = "natives"\n');
+		await Bun.write(insideFile, "");
+		await Bun.write(path.join(separateRepo, "Cargo.toml"), '[package]\nname = "separate"\n');
+		await Bun.write(separateFile, "");
+		await Bun.write(wrapper, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} run ${JSON.stringify(FIXTURE)}\n`);
+		await fs.chmod(wrapper, 0o755);
+		await Bun.write(
+			path.join(cwd, ".omp", "lsp.json"),
+			JSON.stringify({
+				servers: {
+					"rust-analyzer": {
+						command: wrapper,
+						fileTypes: [".rs"],
+						rootMarkers: ["Cargo.toml"],
+						initOptions: { responses: { "rust-analyzer/reloadWorkspace": null } },
+					},
+				},
+			}),
+		);
+
+		const config = loadConfig(cwd);
+		const selected = getServersForFile(config, insideFile).find(([name]) => name === "rust-analyzer");
+		expect(selected?.[1].rootDir).toBe(projectRoot);
+		const client = await getOrCreateClient(selected![1], cwd, 5_000);
+		expect(await client.cargoManifests).toContain("Cargo.toml");
+
+		await notifyWorkspaceWatchedFiles(cwd, [
+			{ filePath: insideFile, type: FileChangeType.Changed },
+			{ filePath: siblingManifest, type: FileChangeType.Changed },
+		]);
+		const state = (await sendRequest(client, "test/state", {})) as FakeState;
+		expect(state.watchedFileChanges).toEqual([
+			{ uri: fileToUri(insideFile), type: FileChangeType.Changed },
+			{ uri: fileToUri(siblingManifest), type: FileChangeType.Changed },
+		]);
+
+		const separateSelected = getServersForFile(config, separateFile).find(([name]) => name === "rust-analyzer");
+		expect(separateSelected?.[1].rootDir).toBe(separateRepo);
+		const separateClient = await getOrCreateClient(separateSelected![1], cwd, 5_000);
+		expect(await foreignCheckout(separateClient, separateFile)).toBeUndefined();
+
+		expect(await reloadServer(client, "rust-analyzer")).toBe("Reloaded rust-analyzer");
+		await Bun.write(path.join(projectRoot, "sub", "Cargo.toml"), '[package]\nname = "sub"\n');
+		expect(await reloadServer(client, "rust-analyzer")).toBe("Restarted rust-analyzer");
+	});
+
+	test("reaches a parent-rooted server on the first rename_file call", async () => {
+		tempDir = TempDir.createSync("omp-lsp-first-rename-");
+		const projectRoot = tempDir.path();
+		const cwd = path.join(projectRoot, "test", "fixtures");
+		const source = path.join(cwd, "a.ts");
+		await Bun.write(path.join(projectRoot, "package.json"), "{}");
+		await Bun.write(source, "export const value = 1;\n");
+		await Bun.write(
+			path.join(cwd, ".omp", "lsp.json"),
+			JSON.stringify({
+				servers: {
+					"xyz-ls": {
+						command: process.execPath,
+						args: ["run", FIXTURE],
+						fileTypes: [".ts"],
+						rootMarkers: ["package.json"],
+						isLinter: true,
+						initOptions: { responses: { "workspace/willRenameFiles": null } },
+					},
+				},
+			}),
+		);
+
+		try {
+			const tool = new LspTool({ cwd, settings: Settings.isolated() } as ToolSession);
+			const result = await tool.execute("rename", {
+				action: "rename_file",
+				file: "a.ts",
+				new_name: "b.ts",
+				apply: false,
+			});
+			const output = result.content.map(part => (part.type === "text" ? part.text : "")).join("\n");
+			expect(output).not.toContain("no language server handles these files");
+			expect(result.details?.serverName).toContain("xyz-ls");
+		} finally {
+			configCache.delete(cwd);
+		}
 	});
 });

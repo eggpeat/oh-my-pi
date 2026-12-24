@@ -23,6 +23,7 @@ import { clampTimeout, resolveLspTimeouts, TOOL_TIMEOUTS } from "../tools/tool-t
 import {
 	applyWorkspaceEditWithLsp,
 	clearInitializationFailure,
+	clientRoot,
 	describeActiveProgress,
 	ensureWorkspaceFolders,
 	executeCommand,
@@ -889,11 +890,11 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			// language servers and hit the wall-clock timeout. A server only has
 			// something useful to say about a rename if it understands one of the
 			// affected file extensions.
-			const allLspServers = getLspServers(config);
-			const relevantNames = new Set<string>();
+			const relevant = new Map<string, [string, ServerConfig]>();
 			const collectRelevant = (filePath: string) => {
-				for (const [name] of getLspServersForFile(config, filePath)) {
-					relevantNames.add(name);
+				for (const [name, serverConfig] of getLspServersForFile(config, filePath)) {
+					const key = `${name}\0${serverConfig.rootDir ?? ""}`;
+					if (!relevant.has(key)) relevant.set(key, [name, serverConfig]);
 				}
 			};
 			collectRelevant(source);
@@ -902,7 +903,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				collectRelevant(uriToFile(pair.oldUri));
 				collectRelevant(uriToFile(pair.newUri));
 			}
-			const servers = allLspServers.filter(([name]) => relevantNames.has(name));
+			const servers = [...relevant.values()];
 			const respondingServers = new Set<string>();
 			const perServerEdits: Array<{ serverName: string; edit: WorkspaceEdit }> = [];
 			const serverNotes: string[] = [];
@@ -970,11 +971,11 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 					// Any other error is a genuine failure from a server that supports
 					// willRenameFiles.
 					if (isMethodNotFoundError(err)) {
-						nonRenamingServers.push(serverName);
+						if (!nonRenamingServers.includes(serverName)) nonRenamingServers.push(serverName);
 					} else {
 						const msg = err instanceof Error ? err.message : String(err);
 						serverNotes.push(`  ${serverName}: ${msg}`);
-						hardFailures.push(serverName);
+						if (!hardFailures.includes(serverName)) hardFailures.push(serverName);
 					}
 				}
 			}
@@ -1550,7 +1551,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			[serverName, serverConfig] = [selected.name, selected.config];
 			const { client } = selected;
 			unsupportedNotes = selected.skipped;
-			const targetFile = resolvedFile ? await workspaceDocumentPath(client.cwd, resolvedFile) : null;
+			const targetFile = resolvedFile ? await workspaceDocumentPath(clientRoot(client), resolvedFile) : null;
 			const isRustAnalyzerServer = isRustAnalyzerClient(client) || serverName === "rust-analyzer";
 			const isProjectIndexed = PROJECT_INDEXED_ACTIONS.has(action);
 			const isCrossFile = isProjectIndexed || action === "code_actions";
@@ -2047,7 +2048,8 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			if (targetFile && isCrossFile) {
 				const checkout = await unservedCheckout(client, targetFile);
 				if (checkout && (!answer || !(await answerShowsCheckout(answer, targetFile, checkout)))) {
-					output += `\nnote: ${serverName} indexes ${client.cwd} only and cannot load the checkout ${checkout}; these results may describe ${client.cwd}'s copy of the code`;
+					const root = clientRoot(client);
+					output += `\nnote: ${serverName} indexes ${root} only and cannot load the checkout ${checkout}; these results may describe ${root}'s copy of the code`;
 				}
 			}
 			return {
