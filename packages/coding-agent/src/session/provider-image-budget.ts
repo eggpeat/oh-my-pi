@@ -143,6 +143,12 @@ export class ImageEvictionMemory {
 		this.#scopes.set(id, { epoch, evicted });
 		return evicted;
 	}
+
+	/** Copy of the evicted image keys of `model` for `epoch`, without changing memory. */
+	peek(model: Pick<Model, "provider" | "id">, epoch: number): Set<string> {
+		const scope = this.#scopes.get(`${model.provider}/${model.id}`);
+		return scope?.epoch === epoch ? new Set(scope.evicted) : new Set();
+	}
 }
 
 /** Where an image's eviction key starts: the message's stable identity across requests. */

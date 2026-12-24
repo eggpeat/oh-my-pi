@@ -419,6 +419,12 @@ export interface AgentSessionConfig {
 	rawSseDebugBuffer?: RawSseDebugBuffer;
 	/** Current session message-to-LLM conversion pipeline, for the destination receiving the request. */
 	convertToLlm?: (messages: AgentMessage[], model: Model | undefined) => Message[] | Promise<Message[]>;
+	/**
+	 * Synchronously previews the messages a live turn to `model` would send,
+	 * including recorded reminders and sync provider transforms, without mutating
+	 * session state or running async hooks.
+	 */
+	previewProviderMessages?: (messages: AgentMessage[], model: Model) => Message[];
 	/** System prompt builder that can consider tool availability. */
 	rebuildSystemPrompt?: SystemPromptRebuilder;
 	/** `model-instructions/*.md` text the prompt carries while `model` is active. */

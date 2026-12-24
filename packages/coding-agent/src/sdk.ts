@@ -5452,19 +5452,22 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// whose blocks would otherwise be normalized and published for nothing.
 		// Read both dynamically so a `/model` switch or setting change takes
 		// effect on the next turn.
-		const convertToLlmWithBlockImages = (messages: AgentMessage[], reader: Model | undefined): Message[] => {
+		const convertToLlmWithBlockImages = (
+			messages: AgentMessage[],
+			reader: Model | undefined,
+			imageModel = agent?.state.model ?? model,
+		): Message[] => {
 			const converted = convertToLlm(messages, reader, secrets.obfuscator);
 			if (cfgImagesBlockImages.get(settings)) {
 				return replaceLlmImagesWithText(converted, "Image reading is disabled.");
 			}
-			const activeModel = agent?.state.model ?? model;
 			// Leave images in place when `images.describeForTextModels` will replace them in
 			// `transformProviderContext`. Stripping first leaves only the omitted placeholder,
 			// so this turn (and later ones) never see the vision description.
 			if (
-				activeModel &&
-				!sendsImageInputOnWire(activeModel) &&
-				!shouldDescribeImagesForTextModel(activeModel, settings)
+				imageModel &&
+				!sendsImageInputOnWire(imageModel) &&
+				!shouldDescribeImagesForTextModel(imageModel, settings)
 			) {
 				return replaceLlmImagesWithText(
 					converted,
@@ -5476,21 +5479,29 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 		// Final convertToLlm: live provider replay drops API-level refusal errors,
 		// then applies secret obfuscation to the remaining outbound context.
-		const convertToLlmFinal = (messages: AgentMessage[], reader: Model | undefined): Message[] => {
-			const converted = filterProviderReplayMessages(convertToLlmWithBlockImages(messages, reader));
+		const convertToLlmFinal = (
+			messages: AgentMessage[],
+			reader: Model | undefined,
+			imageModel?: Model,
+		): Message[] => {
+			const converted = filterProviderReplayMessages(convertToLlmWithBlockImages(messages, reader, imageModel));
 			const obfuscator = secrets.obfuscator;
 			if (!obfuscator?.hasSecrets()) return converted;
 			return obfuscateMessages(obfuscator, converted);
 		};
 
-		const transformContext = async (messages: AgentMessage[], signal?: AbortSignal) => {
-			// Descriptions recorded by older versions were made for the model active back then; the provider
-			// transform describes each image for the model actually receiving it.
-			const current = messages.some(isLegacyImageDescription)
+		// Descriptions recorded by older versions were made for the model active back then; the provider
+		// transform describes each image for the model actually receiving it.
+		const stripLegacyImageDescriptions = (messages: AgentMessage[]) =>
+			messages.some(isLegacyImageDescription)
 				? messages.filter(message => !isLegacyImageDescription(message))
 				: messages;
-			const withContext = await extensionRunner.emitContext(current, signal, extensions =>
-				session?.noteExtensionPrefixRewrite("context", extensions),
+
+		const transformContext = async (messages: AgentMessage[], signal?: AbortSignal) => {
+			const withContext = await extensionRunner.emitContext(
+				stripLegacyImageDescriptions(messages),
+				signal,
+				extensions => session?.noteExtensionPrefixRewrite("context", extensions),
 			);
 			return wrapSteeringForModel(withContext);
 		};
@@ -5553,7 +5564,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Only the main loop journals its reminders in the session.
 		const createTransformProviderContext = (journal?: DateCwdReminderJournal) => {
 			const dateCwdReminder = new DateCwdReminderInjector(journal);
-			return async (context: Context, transformModel: Model, signal?: AbortSignal): Promise<Context> => {
+			const applyDateCwdReminder = (context: Context, previewOnly: boolean): Context => {
+				const date = formatLocalCalendarDate();
+				const cwd = normalizePromptPath(sessionManager.getCwd());
+				return previewOnly
+					? dateCwdReminder.preview(context, date, cwd)
+					: dateCwdReminder.transform(context, date, cwd);
+			};
+			const transform = async (context: Context, transformModel: Model, signal?: AbortSignal): Promise<Context> => {
 				// First, so the obfuscator also redacts secrets a description read off an image.
 				let transformed = await imageDescriptions.transform(context, transformModel, signal);
 				// Before the obfuscator, so it also redacts the source paths the dropped recordings' notes name.
@@ -5598,16 +5616,23 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// Keep per-request volatility out of the system prompt: the date/cwd
 				// reminder rides on the first user turn so open-weight providers keep
 				// their tool-schema prefix cache (#7404).
-				return dateCwdReminder.transform(
-					transformed,
-					formatLocalCalendarDate(),
-					normalizePromptPath(sessionManager.getCwd()),
-				);
+				return applyDateCwdReminder(transformed, false);
 			};
+			// Synchronous, non-mutating counterpart used for context-fit previews (e.g. Antigravity replay budget).
+			const preview = (context: Context, transformModel: Model): Context => {
+				const evictionStep = cfgImagesEvictionStep.get(settings);
+				let transformed = clampProviderContextAudio(context, transformModel, evictionStep);
+				transformed = obfuscateProviderContext(secrets.obfuscator, transformed);
+				transformed = capArchiveFrameBytes(transformed, transformModel);
+				const evictedImages = imageEvictions.peek(transformModel, session?.sentFormEpochFor(transformModel) ?? 0);
+				transformed = clampProviderContextImages(transformed, transformModel, evictionStep, evictedImages);
+				transformed = clampProviderContextImageBytes(transformed, transformModel, evictionStep, evictedImages);
+				return applyDateCwdReminder(transformed, true);
+			};
+			return { transform, preview };
 		};
-		const transformProviderContext = createTransformProviderContext(
-			createSessionDateCwdReminderJournal(sessionManager),
-		);
+		const mainProviderContext = createTransformProviderContext(createSessionDateCwdReminderJournal(sessionManager));
+		const transformProviderContext = mainProviderContext.transform;
 		const onPayload = async (payload: unknown, model?: Model, signal?: AbortSignal) => {
 			return await extensionRunner.emitBeforeProviderRequest(payload, model, signal);
 		};
@@ -6376,8 +6401,23 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			mcpManagerToolNames: initialMcpManagerToolNames,
 			transformContext,
 			transformProviderContext,
+			previewProviderMessages: (messages, targetModel) => {
+				const llmMessages = convertToLlmFinal(
+					wrapSteeringForModel(stripLegacyImageDescriptions(messages)),
+					targetModel,
+					targetModel,
+				);
+				return mainProviderContext.preview(
+					{
+						systemPrompt: agent?.state.systemPrompt ?? systemPrompt,
+						messages: llmMessages,
+						tools: agent?.wireTools?.tools ? [...agent.wireTools.tools] : agent?.state.tools,
+					},
+					targetModel,
+				).messages;
+			},
 			persistentThinking,
-			createAdvisorTransformProviderContext: () => createTransformProviderContext(),
+			createAdvisorTransformProviderContext: () => createTransformProviderContext().transform,
 			imageDescriptions,
 			onPayload,
 			onResponse,
@@ -7224,7 +7264,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					transformProviderContext: createTransformProviderContext({
 						...createSessionDateCwdReminderJournal(sessionManager),
 						record: () => {},
-					}),
+					}).transform,
 					temperature: agent.temperature,
 					topP: agent.topP,
 					topK: agent.topK,

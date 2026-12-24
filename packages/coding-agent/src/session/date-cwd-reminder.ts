@@ -59,6 +59,8 @@ export interface DateCwdReminderJournal {
 	 * injector then forgets what it sent: that history's turns were sent with its own reminders.
 	 */
 	scope?(): string | undefined;
+	/** Read-only form of {@link scope}, for previews that must not advance scope tracking. */
+	peekScope?(): string | undefined;
 }
 
 function placementOfEntry(entry: SessionEntry): DateCwdReminderPlacement | undefined {
@@ -128,6 +130,12 @@ export function createSessionDateCwdReminderJournal(sessionManager: {
 			session = id;
 			leaf = current;
 			return `${id}#${generation}`;
+		},
+		peekScope: () => {
+			const id = sessionManager.getSessionId();
+			const current = sessionManager.getLeafId();
+			const nextGeneration = id !== session || !continues(current, leaf) ? generation + 1 : generation;
+			return `${id}#${nextGeneration}`;
 		},
 	};
 }
@@ -258,6 +266,28 @@ export class DateCwdReminderInjector {
 		const reminder = renderDateCwdReminder(date, cwd);
 		const messages = this.#inject(context.messages, reminder);
 		return messages === context.messages ? context : { ...context, messages };
+	}
+
+	/** Apply the current reminder without changing this injector's state or writing to its journal. */
+	preview(context: Context, date: string, cwd: string): Context {
+		if (!context.systemPrompt || context.systemPrompt.length === 0 || context.messages.length === 0) return context;
+		const scope = this.#journal?.peekScope ? this.#journal.peekScope() : this.#scope;
+		const clone = new DateCwdReminderInjector(
+			this.#journal ? { load: () => this.#journal!.load(), record: () => {} } : undefined,
+		);
+		if (scope === this.#scope) {
+			for (const [root, state] of this.#states) {
+				clone.#states.set(root, {
+					conversation: state.conversation,
+					reminder: state.reminder,
+					injections: new Map(Array.from(state.injections, ([key, injection]) => [key, { ...injection }])),
+					controls: [...state.controls],
+					seen: new Set(state.seen),
+					counts: new Map(state.counts),
+				});
+			}
+		}
+		return clone.transform(context, date, cwd);
 	}
 
 	/**

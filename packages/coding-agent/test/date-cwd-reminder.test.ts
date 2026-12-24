@@ -1019,4 +1019,44 @@ describe("date-cwd reminder on the provider wire", () => {
 			{ type: "text", text: "second" },
 		]);
 	});
+
+	it("previews reminders without mutating injector state, journal scope, or recorded entries", () => {
+		const sessionManager = SessionManager.inMemory("/work");
+		const journal = createSessionDateCwdReminderJournal(sessionManager);
+		const injector = new DateCwdReminderInjector(journal);
+		const first = user("first", 1);
+		const second = user("second", 2);
+		const sentFirst = injector.transform({ systemPrompt: ["system"], messages: [first, second] }, D14, "/work");
+		expect(journal.load()).toHaveLength(1);
+		const entriesBefore = sessionManager.getEntries().length;
+		const scopeBefore = journal.peekScope?.();
+
+		// Turn 2 was sent under D14 (no journal entry added for it), so preview on D15 must place a control after it.
+		const previewed = injector.preview({ systemPrompt: ["system"], messages: [first, second] }, D15, "/work");
+		expect(previewed.messages).toHaveLength(3);
+		expect(isDateCwdReminderControl(previewed.messages[2]!)).toBe(true);
+		expect(previewed.messages[0]).toEqual(sentFirst.messages[0]);
+		expect(sessionManager.getEntries()).toHaveLength(entriesBefore);
+		expect(journal.peekScope?.()).toBe(scopeBefore);
+
+		// Real transform afterwards still sees the unchanged state and matches the preview.
+		const real = injector.transform({ systemPrompt: ["system"], messages: [first, second] }, D15, "/work");
+		expect(wire(real.messages)).toEqual(wire(previewed.messages));
+		expect(journal.load()).toHaveLength(2);
+
+		// Switching branches invalidates peekScope without advancing the live injector's scope.
+		injector.transform({ systemPrompt: ["system"], messages: [first, second] }, D15, "/work");
+		const firstEntry = sessionManager.getEntries().find(entry => entry.type === "custom")!;
+		sessionManager.branch(firstEntry.id);
+		const branchScope = journal.peekScope?.();
+		expect(branchScope).not.toBe(scopeBefore);
+		const previewAfterBranch = injector.preview(
+			{ systemPrompt: ["system"], messages: [user("other", 3)] },
+			D16,
+			"/work",
+		);
+		expect(previewAfterBranch.messages[0]?.content).toBe(prefixed(D16, "other"));
+		expect(journal.load()).toHaveLength(1);
+		expect(journal.peekScope?.()).toBe(branchScope);
+	});
 });

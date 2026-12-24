@@ -638,6 +638,8 @@ export interface SessionMaintenanceHost {
 	evalStateContextMessage(): CustomMessage | undefined;
 	/** With `withImageDescriptions`, images are replaced by the descriptions {@link prepareImageDescriptions} made. */
 	convertToLlmForSideRequest: SessionProviderBoundary["convertToLlmForSideRequest"];
+	/** Synchronously previews the messages a live turn to `model` would send, without mutating session state. */
+	previewProviderMessages?(messages: AgentMessage[], model: Model): Message[];
 	/** The model to describe images for when `reader` gets history as text; undefined when none is needed. */
 	imageDescriptionModel(reader: Model): Model | undefined;
 	/** Describe the images of `messages` for `model`, a model that cannot see them. */
@@ -6010,11 +6012,10 @@ export class SessionMaintenance {
 	 */
 	#antigravityReplayFits(messages: AgentMessage[], model: Model): boolean {
 		if (model.api !== "antigravity-acp") return true;
-		return antigravityCliReplayFits(
-			convertToLlm(messages, model),
-			this.#host.providerSessionState,
-			this.#host.sessionId(),
-		);
+		const outgoing = this.#host.previewProviderMessages
+			? this.#host.previewProviderMessages(messages, model)
+			: convertToLlm(messages, model);
+		return antigravityCliReplayFits(outgoing, this.#host.providerSessionState, this.#host.sessionId());
 	}
 
 	/**
