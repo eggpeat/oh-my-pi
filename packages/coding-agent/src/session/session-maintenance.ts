@@ -67,7 +67,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { providerManagesServerContext } from "@oh-my-pi/pi-ai/provider-session-state";
-import { antigravityCliReplayedDigests } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
+import { antigravityCliReplayedDigests, antigravityCliReplayFits } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
 import { transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
@@ -5912,6 +5912,8 @@ export class SessionMaintenance {
 	 * prior behavior). A model that stands on another compaction boundary (see
 	 * `BuildSessionContextOptions.model`) is judged on its own rebuilt context,
 	 * so a switch never lands on re-expanded history its window cannot hold.
+	 * Candidates with a hard replay byte ceiling (Antigravity CLI) must also hold
+	 * the replay they would send.
 	 */
 	contextFitsModel(model: Model, excludedMessage?: AssistantMessage): boolean {
 		const contextWindow = model.contextWindow ?? 0;
@@ -5961,20 +5963,21 @@ export class SessionMaintenance {
 				: -1;
 			const sentMessages =
 				excludedIndex === -1 ? readerMessages : readerMessages.filter((_, index) => index !== excludedIndex);
+			const sentAsRead = this.#messagesAsRead(sentMessages, branch, model);
 			const readerTokens =
 				computeNonMessageTokens(this.#host.nonMessageTokenSource(), tokenizer, this.#host.settings.revision) +
-				tokenizer.countMessages(this.#messagesAsRead(sentMessages, branch, model), {
+				tokenizer.countMessages(sentAsRead, {
 					excludeEncryptedReasoning: true,
 				});
-			return readerTokens <= fitBudget;
+			return readerTokens <= fitBudget && this.#antigravityReplayFits(sentAsRead, model);
 		}
 		// Provider usage carries the reasoning the active model's request replayed,
 		// so it moves into `model`'s domain by the difference in replayed
 		// reasoning. Usage leaves out the anchor turn's own output, so this may
 		// subtract reasoning it never held; the local floor below still bounds it.
+		const retained = activeExcludedMessage ? messages.filter(m => m !== activeExcludedMessage) : messages;
 		let replayedReasoningShift = 0;
 		if (tokenizer !== this.#tokenizer) {
-			const retained = activeExcludedMessage ? messages.filter(m => m !== activeExcludedMessage) : messages;
 			replayedReasoningShift =
 				tokenizer.replayedReasoningTokens(retained) - this.#tokenizer.replayedReasoningTokens(retained);
 		}
@@ -5994,7 +5997,24 @@ export class SessionMaintenance {
 				) - storedExcludedTokens,
 			),
 		);
-		return residualTokens <= fitBudget;
+		if (residualTokens > fitBudget) return false;
+		return this.#antigravityReplayFits(
+			this.#messagesAsRead(retained, this.#host.sessionManager.getBranchView(), model),
+			model,
+		);
+	}
+
+	/**
+	 * Antigravity CLI caps replayed history text at a byte ceiling far below its token
+	 * window; `model` fits only when the replay it would actually send stays under it.
+	 */
+	#antigravityReplayFits(messages: AgentMessage[], model: Model): boolean {
+		if (model.api !== "antigravity-acp") return true;
+		return antigravityCliReplayFits(
+			convertToLlm(messages, model),
+			this.#host.providerSessionState,
+			this.#host.sessionId(),
+		);
 	}
 
 	/**

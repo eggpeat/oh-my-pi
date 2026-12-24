@@ -6,6 +6,7 @@
 import { describe, expect, it } from "bun:test";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model, ProviderSessionState } from "@oh-my-pi/pi-ai";
+import { transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { convertCodexResponsesMessages } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -67,6 +68,7 @@ function maintenance(
 		messages: () => agent.state.messages,
 		nonMessageTokenSource: () => ({}),
 		providerSessionState: options.providerSessionState,
+		sessionId: () => "test-session",
 		sessionManager,
 		buildDisplaySessionContext: (model: Model = active) => sessionManager.buildSessionContext({ model }),
 		getContextUsage: ({ contextWindow }: { contextWindow: number }) =>
@@ -200,5 +202,69 @@ describe("SessionMaintenance.contextFitsModel", () => {
 		expect(maintenance(live, { sessionManager }).contextFitsModel(deepseek)).toBe(false);
 		// Control: a reader of the frames fits the same window.
 		expect(maintenance(live, { sessionManager }).contextFitsModel({ ...claude, contextWindow: 60_000 })).toBe(true);
+	});
+
+	it("skips an antigravity-cli candidate whose replay exceeds the CLI byte limit inside its token window", () => {
+		const agy = getBundledModel("antigravity-cli", "gemini-4-carbon");
+		const messages = [user("x".repeat(200_000), 0)];
+		// ~50k tokens fit agy's 1M-token window, but not its 150,000-byte replay ceiling.
+		expect(maintenance(messages).contextFitsModel(agy)).toBe(false);
+		// Control: the same history fits a candidate without that byte ceiling at the same token budget.
+		expect(maintenance(messages).contextFitsModel({ ...claude, contextWindow: 1_000_000 })).toBe(true);
+		// A conversation under the byte ceiling still fits agy.
+		expect(maintenance([user("x".repeat(100_000), 0)]).contextFitsModel(agy)).toBe(true);
+	});
+
+	it("excludes the failed turn from an antigravity-cli candidate's replay byte check", () => {
+		const agy = getBundledModel("antigravity-cli", "gemini-4-carbon");
+		const failed = codexTurn("z".repeat(100_000), 1);
+		const messages = [user("y".repeat(100_000), 0), failed, user("Continue.", 2)];
+		// With the failed turn (~200 KB) agy cannot replay it; dropping it leaves ~100 KB, which fits.
+		expect(maintenance(messages).contextFitsModel(agy)).toBe(false);
+		expect(maintenance(messages).contextFitsModel(agy, failed)).toBe(true);
+	});
+
+	it("judges an antigravity-cli candidate that cannot replay a remote compaction on the history behind it", () => {
+		const agy = getBundledModel("antigravity-cli", "gemini-4-carbon");
+		const sessionManager = remoteCompacted(sm => {
+			sm.appendMessage(user("x".repeat(160_000), 0));
+			return sm.appendMessage(codexTurn("Compacted answer.", 1));
+		});
+		sessionManager.appendMessage(user("After compaction.", 2));
+		const live = sessionManager.buildSessionContext({ model: active }).messages;
+		// Replaying the remote compaction sends almost nothing, but agy reads the ~160 KB behind it.
+		expect(maintenance(live, { sessionManager }).contextFitsModel(candidate)).toBe(true);
+		expect(maintenance(live, { sessionManager }).contextFitsModel(agy)).toBe(false);
+	});
+
+	it("accepts an antigravity-cli candidate when a checkpoint keeps the replay under the byte limit", () => {
+		const agy = getBundledModel("antigravity-cli", "gemini-4-carbon");
+		const bigOld = user("q".repeat(160_000), 0);
+		const answer: AssistantMessage = {
+			role: "assistant",
+			content: [{ type: "text", text: "Checkpoint answer." }],
+			api: agy.api,
+			provider: agy.provider,
+			model: agy.id,
+			usage: {
+				input: 1,
+				output: 1,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 2,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: 1,
+		};
+		answer.providerPayload = {
+			type: "antigravityCli",
+			conversationId: "conv-agy-checkpoint",
+			digest: transcriptDigest([bigOld, answer]),
+			checkpoint: { steps: 4, generations: 4, executions: 4 },
+		};
+		const messages = [bigOld, answer, user("Next question.", 2)];
+		// Only the turn after the checkpoint replays, so the 160 KB prefix behind it is not sent as text.
+		expect(maintenance(messages).contextFitsModel(agy)).toBe(true);
 	});
 });

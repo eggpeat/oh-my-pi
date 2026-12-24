@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `antigravityCliReplayFits` and `replayFitsLimit` to check whether a transcript fits Antigravity CLI's conversation replay byte limit, accounting for a live conversation or checkpoint ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Added
