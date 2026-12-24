@@ -47,8 +47,9 @@ function makeSession(
 	concurrency = 2,
 	freshAgents = false,
 	deliveries?: Array<{ id: string; text: string }>,
+	managerOptions: ConstructorParameters<typeof AsyncJobManager>[0] = {},
 ): ToolSession {
-	const manager = new AsyncJobManager({});
+	const manager = new AsyncJobManager(managerOptions);
 	if (deliveries) {
 		manager.registerDeliverySink("Main", (id, text) => {
 			deliveries.push({ id, text });
@@ -173,6 +174,7 @@ function stubFollowUps(before?: () => unknown, result = (id: string) => singleRe
 }
 
 afterEach(async () => {
+	vi.useRealTimers();
 	for (const manager of managers) await manager.dispose();
 	managers.clear();
 	vi.restoreAllMocks();
@@ -331,6 +333,28 @@ describe("WorkPool dispatch", () => {
 		expect(workpool.peek().pending).toBe(0);
 		expect(workpool.peek().batches).toHaveLength(1);
 		expect(consume).toHaveBeenCalledWith([workpool.batches[0]!.jobId]);
+	});
+
+	it("lets a finished batch expire while another batch is still running", async () => {
+		vi.useFakeTimers();
+		const session = makeSession([], 2, false, undefined, { retentionMs: 100, consumedResultEvictionMs: 25 });
+		const { gates } = gatedFirstTurns();
+		const workpool = pool(session, "expiry");
+		workpool.push(["fast", "slow"]);
+		await until(() => workpool.agents.length === 2 && workpool.batches.length === 2);
+		const fastJobId = workpool.batches[0]!.jobId;
+		const slowJobId = workpool.batches[1]!.jobId;
+
+		gates.get(workpool.agents[0]!.id)?.resolve();
+		await until(() => workpool.batches[0]?.status === "completed");
+		await session.asyncJobManager?.getJob(fastJobId)?.promise;
+		vi.advanceTimersByTime(150);
+
+		expect(session.asyncJobManager?.getJob(fastJobId)).toBeUndefined();
+		expect(session.asyncJobManager?.getJob(slowJobId)).toBeDefined();
+
+		gates.get(workpool.agents[1]!.id)?.resolve();
+		await finishPool(session, workpool);
 	});
 
 	it("auto-delivers one aggregate completion under the pool id", async () => {

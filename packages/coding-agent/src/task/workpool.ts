@@ -198,7 +198,7 @@ export class WorkPool {
 						}),
 					);
 					manager.consumeJobResults(batchIds);
-					manager.unwatchJobs(batchIds);
+					manager.unwatchJobs(batchIds, { holdEviction: false });
 					this.closed = true;
 					const summary = `Pool \`${this.name}\` drained: ${this.items.length} item(s), ${this.batches.length} batch(es).`;
 					this.#card(signal.aborted ? "cancelled" : "completed", this.ownerId, summary);
@@ -433,7 +433,9 @@ export class WorkPool {
 		);
 		batch.jobId = jobId;
 		agent.jobId = jobId;
-		manager.watchJobs([jobId]);
+		// The pool keeps each batch's result for its aggregate summary, so these
+		// watches only silence per-batch deliveries; they must not pin finished rows.
+		manager.watchJobs([jobId], { holdEviction: false });
 	}
 
 	async #settleTurn(agent: WorkPoolAgent, batch: WorkPoolBatch, result: TurnOutcome): Promise<string> {
