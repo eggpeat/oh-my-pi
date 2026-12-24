@@ -20,7 +20,7 @@ import { drainAgySideCleanups } from "@oh-my-pi/pi-ai/providers/antigravity-cli/
 import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-import { $env, isRecord, logger, Snowflake, stringifyJsonLine, toError } from "@oh-my-pi/pi-utils";
+import { $env, isRecord, logger, postmortem, Snowflake, stringifyJsonLine, toError } from "@oh-my-pi/pi-utils";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import { COMPUTER_PRELUDE } from "../../eval/mentionable-preludes";
 import {
@@ -1783,20 +1783,37 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// stdout froze the whole worker, stdin reader included. An fd write stream
 	// writes from the threadpool and reports backpressure, letting the writer spool.
 	const stdout = process.platform === "win32" ? fs.createWriteStream("", { fd: 1, autoClose: false }) : process.stdout;
+	let localMcpDisposal: Promise<void> | undefined;
+	const disposeLocalMcpOnce = (): Promise<void> => {
+		localMcpDisposal ??= disposeLocalMcpHost();
+		return localMcpDisposal;
+	};
+	// The writer can fail before the bridge is constructed.
+	let dictationBridge: RpcDictationBridge | undefined = undefined;
+	// cli.ts exits through postmortem on stdout EPIPE before RpcOutputWriter's
+	// failure callback runs. Register session disposal before the first write so
+	// exit waits for session.dispose() and the side-chat removals it starts.
+	const cancelShutdownCleanup = postmortem.register("rpc-mode-session", async reason => {
+		dictationBridge?.dispose();
+		try {
+			await session.dispose({ reason });
+		} finally {
+			await disposeLocalMcpOnce();
+		}
+	});
 	// process.exit() skips the registered shutdown callback, so a slow agy exit
 	// would leave the copied chat on disk. Both RPC exits wait here first.
 	const exitAfterSideCleanup = async (code: number): Promise<never> => {
 		await drainAgySideCleanups();
+		cancelShutdownCleanup();
 		process.exit(code);
 	};
-	// The writer can fail before the bridge is constructed.
-	let dictationBridge: RpcDictationBridge | undefined = undefined;
 	const outputWriter = new RpcOutputWriter(stdout, failure => {
 		logger.error("RPC output delivery failed", { error: String(failure) });
 		dictationBridge?.dispose();
 		void session
 			.dispose()
-			.finally(() => disposeLocalMcpHost())
+			.finally(disposeLocalMcpOnce)
 			.finally(() => exitAfterSideCleanup(1));
 	});
 	outputWriter.write(
@@ -2290,10 +2307,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			await liveBridge.stop();
 			await session.dispose();
 			// Releasing the session's leases starts private unit shutdown.
-			await disposeLocalMcpHost();
+			await disposeLocalMcpOnce();
 		} catch (error) {
 			if (!persistenceFailure || error !== persistenceFailure) throw error;
-			await disposeLocalMcpHost();
+			await disposeLocalMcpOnce();
 			// The notice frame this failure queued must reach the client before the
 			// process ends (review 3983906393).
 			await outputWriter.close();

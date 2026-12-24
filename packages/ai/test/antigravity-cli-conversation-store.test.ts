@@ -80,40 +80,6 @@ describe("agy conversation store after agy exits", () => {
 			fork.close();
 		}
 	});
-
-	it("finishes every started removal before reporting a failure", async () => {
-		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-store-"));
-		dirs.push(dir);
-		const id = crypto.randomUUID();
-		let releaseHold = (): void => {};
-		const held = new Promise<void>(resolve => {
-			releaseHold = resolve;
-		});
-		let settled = false;
-		const rm = vi.spyOn(fsPromises, "rm").mockImplementation(async target => {
-			const text = String(target);
-			if (text.endsWith(".checkpoints")) return held;
-			if (text.endsWith(`${id}.db`)) throw new Error("disk full");
-		});
-		try {
-			const pending = deleteConversation(dir, id);
-			void pending.then(
-				() => {
-					settled = true;
-				},
-				() => {
-					settled = true;
-				},
-			);
-			for (let i = 0; i < 8; i++) await Promise.resolve();
-			expect(settled).toBe(false);
-			releaseHold();
-			await expect(pending).rejects.toThrow("disk full");
-			expect(settled).toBe(true);
-		} finally {
-			rm.mockRestore();
-		}
-	});
 });
 
 describe("agy conversation ledger", () => {

@@ -22,6 +22,7 @@ import {
 import type { AssistantMessage, Context, Message, ProviderSessionState, UserMessage } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { postmortem } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { runRpcMode } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
@@ -180,6 +181,9 @@ async function main(): Promise<void> {
 	if (!(sideHost instanceof AgyHost) || !sideHost.conversationId) throw new Error("Missing side host");
 	const forkStore = seedStore(directory, sideHost.conversationId);
 	fs.writeFileSync(path.join(root, "paths.json"), JSON.stringify({ forkStore, mainStore }));
+	// Match cli.ts so a broken stdout pipe enters postmortem before RpcOutputWriter fails.
+	postmortem.installProcessHandlers();
+	postmortem.registerStdioDisconnectHandling();
 	fs.writeFileSync(path.join(root, "ready"), "1");
 	await runRpcMode(session);
 }
