@@ -1594,13 +1594,23 @@ fn plan_operations(
 		let mut operation = Cow::Borrowed(&operations[index]);
 		let mut located = locate_operation(&haystack, &operation, number, path);
 		// A diff-shaped operation whose prefixed rows the file does not hold
-		// verbatim may have its `-`/`+`/` ` prefixes stripped.
+		// verbatim may have its `-`/`+`/` ` prefixes stripped, provided the
+		// stripped rows match whole lines and do not discard a non-fuzzy
+		// whole-line match of literal `-` rows.
 		let exact = matches!(&located, Ok((_, candidates)) if candidates.iter().all(|c| c.raw));
 		if !exact
 			&& let Some(unprefixed) = diff_unprefixed(&operation)
-			&& let Ok(found) = locate_operation(&haystack, &unprefixed, number, path)
+			&& !(unprefixed.find_marked
+				&& matches!(&located, Ok((_, candidates)) if candidates.iter().all(|c| {
+					!c.fuzzy && covers_whole_lines(content, c.start, c.end)
+				})))
+			&& let Ok(found) = locate_operation(&haystack, &unprefixed.operation, number, path)
+			&& found
+				.1
+				.iter()
+				.all(|c| covers_whole_lines(content, c.start, c.end))
 		{
-			operation = Cow::Owned(unprefixed);
+			operation = Cow::Owned(unprefixed.operation);
 			located = Ok(found);
 		}
 		let operation = operation.as_ref();
@@ -1640,11 +1650,16 @@ fn locate_operation(
 	})
 }
 
+struct UnprefixedDiff {
+	operation:   Operation,
+	find_marked: bool,
+}
+
 /// `operation` without unified-diff row prefixes, when it is shaped like a
 /// diff hunk: every Find row starts with `-` or a space, every replacement
 /// row with `+` or a space (blank rows aside), and some row carries a `-` or
 /// `+`. A replacement row starting with `-` (a Markdown list) never qualifies.
-fn diff_unprefixed(operation: &Operation) -> Option<Operation> {
+fn diff_unprefixed(operation: &Operation) -> Option<UnprefixedDiff> {
 	let OperationRewrite::Explicit { text } = &operation.rewrite else {
 		return None;
 	};
@@ -1681,17 +1696,20 @@ fn diff_unprefixed(operation: &Operation) -> Option<Operation> {
 	if pattern_text.trim().is_empty() {
 		return None;
 	}
-	Some(Operation {
-		pattern_text,
-		rewrite: OperationRewrite::Explicit {
-			text: if operation.delete {
-				String::new()
-			} else {
-				strip(text)
+	Some(UnprefixedDiff {
+		operation: Operation {
+			pattern_text,
+			rewrite: OperationRewrite::Explicit {
+				text: if operation.delete {
+					String::new()
+				} else {
+					strip(text)
+				},
 			},
+			all: operation.all,
+			delete: operation.delete,
 		},
-		all: operation.all,
-		delete: operation.delete,
+		find_marked,
 	})
 }
 

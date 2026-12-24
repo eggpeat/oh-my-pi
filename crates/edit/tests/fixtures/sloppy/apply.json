@@ -1444,6 +1444,20 @@
    }
   },
   {
+   "name": "deleting a space-normalized Markdown list item does not strip its dash into a substring of another line",
+   "files": {
+    "a.md": "- remove  me\n- never remove me\n"
+   },
+   "args": {
+    "input": "@@:open a.md\n@@:find\n- remove me\n@@:rep\n"
+   },
+   "expect": {
+    "files": {
+     "a.md": "- never remove me\n"
+    }
+   }
+  },
+  {
    "name": "a withheld overlapping op never matches text the earlier op wrote",
    "files": {
     "a.ts": "foo();\nbar();\n"
