@@ -469,7 +469,11 @@ function installFakeClock(options?: { fakeTimers?: boolean }): FakeClock {
 function diag(message: string, line = 0, severity: Diagnostic["severity"] = 1): Diagnostic {
 	return { range: { start: { line, character: 0 }, end: { line, character: 6 } }, message, severity };
 }
-type CodeActionParams = { textDocument: { uri: string }; context: { diagnostics: Diagnostic[] } };
+type CodeActionParams = {
+	textDocument: { uri: string };
+	range: { start: { line: number; character: number }; end: { line: number; character: number } };
+	context: { diagnostics: Diagnostic[] };
+};
 
 /** Fake server answering every code action request with one quick fix per received diagnostic. */
 function quickFixServer(
@@ -826,9 +830,15 @@ describe("lsp regressions", () => {
 
 		await runLsp({ action: "code_actions", file: targetPath, line: 20, query: "Remove unused value", apply: true });
 
-		const contexts = codeActionContexts(server);
-		expect(contexts.length).toBeGreaterThan(0);
-		for (const diagnostics of contexts) expect(diagnostics).toEqual([late]);
+		const requests = server.messages("textDocument/codeAction").map(message => message.params as CodeActionParams);
+		expect(requests.length).toBeGreaterThan(0);
+		for (const request of requests) {
+			expect(request.range).toEqual({
+				start: { line: 19, character: 0 },
+				end: { line: 19, character: lines[19].length },
+			});
+			expect(request.context.diagnostics).toEqual([late]);
+		}
 		const updated = (await Bun.file(targetPath).text()).split("\n");
 		expect(updated[1]).toBe("const value2 = 2;");
 		expect(updated[19]).toBe("let value20 = 20;");
@@ -891,9 +901,15 @@ describe("lsp regressions", () => {
 			apply: true,
 		});
 
-		const contexts = codeActionContexts(server);
-		expect(contexts.length).toBeGreaterThan(0);
-		for (const diagnostics of contexts) expect(diagnostics).toEqual([symbolDiagnostic]);
+		const requests = server.messages("textDocument/codeAction").map(message => message.params as CodeActionParams);
+		expect(requests.length).toBeGreaterThan(0);
+		for (const request of requests) {
+			expect(request.range).toEqual({
+				start: { line: 19, character: 6 },
+				end: { line: 19, character: 6 },
+			});
+			expect(request.context.diagnostics).toEqual([symbolDiagnostic]);
+		}
 		expect((await Bun.file(targetPath).text()).split("\n")[19]).toBe("const usedVar = 20;");
 	});
 

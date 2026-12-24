@@ -697,6 +697,29 @@ export async function resolveSymbolColumn(filePath: string, line: number, symbol
 	}
 }
 
+/** Return the UTF-16 length of 1-indexed `line` in `filePath`, excluding any line terminator. */
+export async function readLineLength(filePath: string, line: number): Promise<number> {
+	const lineNumber = Math.max(1, line);
+	let fileText: string;
+	try {
+		fileText = await readTextFromDisk(filePath);
+	} catch (error) {
+		if (isEnoent(error)) {
+			throw new Error(`File not found: ${filePath}`);
+		}
+		throw error;
+	}
+	let start = 0;
+	for (let current = 1; current < lineNumber; current++) {
+		const newline = fileText.indexOf("\n", start);
+		if (newline === -1) return 0;
+		start = newline + 1;
+	}
+	const end = fileText.indexOf("\n", start);
+	const rawEnd = end === -1 ? fileText.length : end;
+	return rawEnd > start && fileText.charCodeAt(rawEnd - 1) === 13 ? rawEnd - start - 1 : rawEnd - start;
+}
+
 /**
  * Position of `symbolSpec` (`name` or `name#N`) when no line was given: its Nth
  * whole-word occurrence in the file, falling back to case-insensitive matches.
