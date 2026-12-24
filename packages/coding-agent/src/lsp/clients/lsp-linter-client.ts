@@ -3,7 +3,14 @@
  * Uses the Language Server Protocol for formatting and diagnostics.
  */
 import { untilAborted } from "@oh-my-pi/pi-utils";
-import { getOrCreateClient, notifySaved, sendRequest, syncContent } from "../../lsp/client";
+import {
+	clientWorkspaceRoot,
+	getOrCreateClient,
+	notifySaved,
+	sendRequest,
+	syncContent,
+	workspaceDocumentPath,
+} from "../../lsp/client";
 import { applyTextEditsToString } from "../../lsp/edits";
 import { resolveFormatOptions } from "../../lsp/format-options";
 import type { Diagnostic, LinterClient, LspClient, ServerConfig, TextEdit } from "../../lsp/types";
@@ -33,22 +40,24 @@ export class LspLinterClient implements LinterClient {
 
 	async format(filePath: string, content: string): Promise<string> {
 		const client = await this.#getClient();
-		const uri = fileToUri(filePath);
-		await syncContent(client, filePath, content);
+		const documentPath = await workspaceDocumentPath(clientWorkspaceRoot(client), filePath);
+		const uri = fileToUri(documentPath);
+		await syncContent(client, documentPath, content);
 		if (!client.serverCapabilities?.documentFormattingProvider) return content;
 
 		const edits = (await sendRequest(client, "textDocument/formatting", {
 			textDocument: { uri },
-			options: resolveFormatOptions(filePath, content),
+			options: resolveFormatOptions(documentPath, content),
 		})) as TextEdit[] | null;
 		return !edits || edits.length === 0 ? content : applyTextEditsToString(content, edits);
 	}
 
 	async lint(filePath: string, signal?: AbortSignal): Promise<Diagnostic[]> {
 		const client = await this.#getClient(signal);
-		const uri = fileToUri(filePath);
+		const documentPath = await workspaceDocumentPath(clientWorkspaceRoot(client), filePath);
+		const uri = fileToUri(documentPath);
 		// Saving triggers diagnostics; poll until the server publishes them.
-		await notifySaved(client, filePath, signal);
+		await notifySaved(client, documentPath, signal);
 		const start = Date.now();
 		while (Date.now() - start < DIAGNOSTICS_TIMEOUT_MS) {
 			const published = client.diagnostics.get(uri);

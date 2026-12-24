@@ -86,6 +86,7 @@ import {
 import {
 	applyEditsThenRename,
 	flattenWorkspaceTextEdits,
+	positionsEqual,
 	type RenameReferenceEdit,
 	rangesOverlap,
 	sortAndValidateTextEdits,
@@ -1104,22 +1105,33 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			// project-primary (project-aware) server on overlap, and apply once
 			// per URI from a single snapshot.
 			const serverConfigByKey = new Map(servers.map(([key, [, serverConfig]]) => [key, serverConfig]));
+			const isSameTextEdit = (a: TextEdit, b: TextEdit) =>
+				positionsEqual(a.range.start, b.range.start) &&
+				positionsEqual(a.range.end, b.range.end) &&
+				a.newText === b.newText;
 			interface AcceptedBucket {
 				primaryServer: string;
+				filePath: string;
 				edits: TextEdit[];
 				discarded: number;
 				conflictServers: Set<string>;
 			}
-			const acceptedByUri = new Map<string, AcceptedBucket>();
+			// Group by canonical physical file so edits reported under symlink and real
+			// spellings of one file are merged and written once.
+			const acceptedByFile = new Map<string, AcceptedBucket>();
 			for (const { serverKey, edit } of perServerEdits) {
 				const cfg = serverConfigByKey.get(serverKey);
 				const incomingPrimary = cfg ? isProjectAwareLspServer(cfg) : false;
 				const flat = flattenWorkspaceTextEdits(edit);
 				for (const [uri, edits] of flat) {
-					const existing = acceptedByUri.get(uri);
+					const filePath = uriToFile(uri);
+					const resolvedFile = await realPathOf(filePath);
+					const fileKey = process.platform === "win32" ? resolvedFile.toLowerCase() : resolvedFile;
+					const existing = acceptedByFile.get(fileKey);
 					if (!existing) {
-						acceptedByUri.set(uri, {
+						acceptedByFile.set(fileKey, {
 							primaryServer: serverKey,
+							filePath,
 							edits: [...edits],
 							discarded: 0,
 							conflictServers: new Set(),
@@ -1129,10 +1141,11 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 					const existingCfg = serverConfigByKey.get(existing.primaryServer);
 					const existingIsPrimary = existingCfg ? isProjectAwareLspServer(existingCfg) : false;
 					if (incomingPrimary && !existingIsPrimary) {
-						// Promote incoming to primary; keep existing edits that don't overlap.
+						// Promote incoming to primary; keep existing edits that neither duplicate nor overlap.
 						const keptOld: TextEdit[] = [];
 						let discardedOld = 0;
 						for (const oe of existing.edits) {
+							if (edits.some(ne => isSameTextEdit(ne, oe))) continue;
 							if (edits.some(ne => rangesOverlap(ne.range, oe.range))) discardedOld++;
 							else keptOld.push(oe);
 						}
@@ -1141,9 +1154,10 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						existing.primaryServer = serverKey;
 						existing.edits = [...edits, ...keptOld];
 					} else {
-						// Existing wins; discard incoming edits that overlap any accepted edit.
+						// Existing wins; skip identical duplicates and discard overlapping incoming edits.
 						let discardedNew = 0;
 						for (const ne of edits) {
+							if (existing.edits.some(ae => isSameTextEdit(ae, ne))) continue;
 							if (existing.edits.some(ae => rangesOverlap(ae.range, ne.range))) {
 								discardedNew++;
 							} else {
@@ -1161,13 +1175,13 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			// Validate every accepted bucket (overlap + snippet-format rejection)
 			// before writing any file, so a snippet edit in a later URI cannot
 			// leave earlier files half-applied.
-			for (const bucket of acceptedByUri.values()) {
+			for (const bucket of acceptedByFile.values()) {
 				sortAndValidateTextEdits(bucket.edits);
 			}
 
 			const referenceEdits: RenameReferenceEdit[] = [];
-			for (const [uri, bucket] of acceptedByUri) {
-				const filePath = uriToFile(uri);
+			for (const bucket of acceptedByFile.values()) {
+				const { filePath } = bucket;
 				referenceEdits.push({ filePath, edits: bucket.edits });
 				const rel = formatPathRelativeToCwd(filePath, this.session.cwd);
 				summary.push(
@@ -1316,11 +1330,10 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			}
 
 			const [chosenName, chosenConfig] = chosenServer;
-			const documentPath = resolvedTarget ? await workspaceDocumentPath(this.session.cwd, resolvedTarget) : null;
-			let requestParams: unknown;
+			let customPayload: unknown;
 			if (params.payload !== undefined) {
 				try {
-					requestParams = JSON.parse(params.payload);
+					customPayload = JSON.parse(params.payload);
 				} catch (err) {
 					const msg = err instanceof Error ? err.message : String(err);
 					return {
@@ -1328,22 +1341,25 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						details: { action, serverName: chosenName, success: false, request: params },
 					};
 				}
-			} else if (documentPath) {
-				const uri = fileToUri(documentPath);
-				if (line !== undefined) {
-					const character = await resolveSymbolColumn(documentPath, line, symbol);
-					requestParams = { textDocument: { uri }, position: { line: line - 1, character } };
-				} else {
-					requestParams = { textDocument: { uri } };
-				}
-			} else {
-				requestParams = {};
 			}
 
+			let requestParams: unknown = params.payload !== undefined ? customPayload : {};
 			try {
 				const client = resolvedTarget
 					? await getClientForFile(chosenConfig, this.session.cwd, resolvedTarget, signal)
 					: await getOrCreateClient(chosenConfig, this.session.cwd, undefined, signal);
+				const documentPath = resolvedTarget
+					? await workspaceDocumentPath(clientWorkspaceRoot(client), resolvedTarget)
+					: null;
+				if (params.payload === undefined && documentPath) {
+					const uri = fileToUri(documentPath);
+					if (line !== undefined) {
+						const character = await resolveSymbolColumn(documentPath, line, symbol);
+						requestParams = { textDocument: { uri }, position: { line: line - 1, character } };
+					} else {
+						requestParams = { textDocument: { uri } };
+					}
+				}
 				if (documentPath) {
 					await reconcileFileFromDisk(client, documentPath, signal);
 				}

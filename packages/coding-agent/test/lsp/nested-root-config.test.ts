@@ -31,6 +31,7 @@ import {
 	type LspConfig,
 	loadConfig,
 } from "@oh-my-pi/pi-coding-agent/lsp/config";
+import { applyWorkspaceEdit } from "@oh-my-pi/pi-coding-agent/lsp/edits";
 import type { ServerConfig } from "@oh-my-pi/pi-coding-agent/lsp/types";
 import { fileToUri } from "@oh-my-pi/pi-coding-agent/lsp/uri";
 import type { LspParams } from "@oh-my-pi/pi-coding-agent/tools/details/lsp";
@@ -1140,6 +1141,102 @@ describe("nested project roots", () => {
 		};
 		expect(state.willRenameFiles).toHaveLength(2);
 		expect(state.didRenameFiles).toHaveLength(1);
+	});
+
+	test("keeps one document name and edits once when checked via link then real path", async () => {
+		tempDir = TempDir.createSync("omp-lsp-link-then-real-rename-");
+		const root = tempDir.path();
+		const session = path.join(root, "session");
+		const realProject = path.join(root, "real-project");
+		const linkProject = path.join(root, "link-project");
+		const edit = {
+			range: { start: { line: 0, character: 0 }, end: { line: 0, character: 6 } },
+			newText: "./renamed",
+		};
+		await configureFakeServer(session, ["pyproject.toml"], ["run", FIXTURE], {
+			fileTypes: [".renameprobe"],
+			isLinter: true,
+			initOptions: { willRenameFilesEachOpenDocument: edit },
+		});
+		await Bun.write(path.join(realProject, ".git", "HEAD"), "ref: refs/heads/main\n");
+		await Bun.write(path.join(realProject, "pyproject.toml"), "");
+		await fs.symlink(realProject, linkProject, "junction");
+		const linkIndex = path.join(linkProject, "index.renameprobe");
+		const realIndex = path.join(realProject, "index.renameprobe");
+		const source = path.join(realProject, "json.renameprobe");
+		const dest = path.join(realProject, "renamed.renameprobe");
+		await Bun.write(realIndex, "./json\n");
+		await Bun.write(source, "");
+
+		await runLspTool(session, { action: "diagnostics", file: linkIndex, timeout: 1 });
+		await runLspTool(session, { action: "diagnostics", file: realIndex, timeout: 1 });
+
+		const client = await getOrCreateClient(fakeServerConfig(loadConfig(session), linkIndex), session, 5_000);
+		const beforeState = (await sendRequest(client, "test/state", {})) as { didOpen: Record<string, number> };
+		expect(Object.keys(beforeState.didOpen)).toEqual([fileToUri(linkIndex)]);
+
+		expect(await runLspTool(session, { action: "rename_file", file: source, new_name: dest })).toContain("Renamed");
+		expect(await Bun.file(realIndex).text()).toBe("./renamed\n");
+		expect(await Bun.file(dest).exists()).toBe(true);
+	});
+
+	test("applies rename and workspace edits once per physical file across symlink and real URIs", async () => {
+		tempDir = TempDir.createSync("omp-lsp-dup-uri-edits-");
+		const root = tempDir.path();
+		const session = path.join(root, "session");
+		const realProject = path.join(root, "real-project");
+		const linkProject = path.join(root, "link-project");
+		const edit = {
+			range: { start: { line: 0, character: 0 }, end: { line: 0, character: 6 } },
+			newText: "./renamed",
+		};
+		await Bun.write(path.join(realProject, ".git", "HEAD"), "ref: refs/heads/main\n");
+		await Bun.write(path.join(realProject, "pyproject.toml"), "");
+		await fs.symlink(realProject, linkProject, "junction");
+		const linkIndex = path.join(linkProject, "index.renameprobe");
+		const realIndex = path.join(realProject, "index.renameprobe");
+		const source = path.join(realProject, "json.renameprobe");
+		const dest = path.join(realProject, "renamed.renameprobe");
+		await Bun.write(realIndex, "./json\n");
+		await Bun.write(source, "");
+		await configureFakeServer(session, ["pyproject.toml"], ["run", FIXTURE], {
+			fileTypes: [".renameprobe"],
+			isLinter: true,
+			initOptions: {
+				responses: {
+					"workspace/willRenameFiles": {
+						changes: {
+							[fileToUri(linkIndex)]: [edit],
+							[fileToUri(realIndex)]: [edit],
+						},
+					},
+				},
+			},
+		});
+
+		const output = await runLspTool(session, { action: "rename_file", file: source, new_name: dest });
+		expect(output).toContain("Renamed");
+		expect(output).not.toContain("discarded");
+		expect(await Bun.file(realIndex).text()).toBe("./renamed\n");
+
+		await Bun.write(realIndex, "./json\n");
+		await applyWorkspaceEdit(
+			{ changes: { [fileToUri(linkIndex)]: [edit], [fileToUri(realIndex)]: [edit] } },
+			session,
+		);
+		expect(await Bun.file(realIndex).text()).toBe("./renamed\n");
+
+		await Bun.write(realIndex, "./json\n");
+		await applyWorkspaceEdit(
+			{
+				documentChanges: [
+					{ textDocument: { uri: fileToUri(linkIndex), version: 1 }, edits: [edit] },
+					{ textDocument: { uri: fileToUri(realIndex), version: 1 }, edits: [edit] },
+				],
+			},
+			session,
+		);
+		expect(await Bun.file(realIndex).text()).toBe("./renamed\n");
 	});
 
 	test("does not share a Python server launched in another folder for the same workspace", async () => {

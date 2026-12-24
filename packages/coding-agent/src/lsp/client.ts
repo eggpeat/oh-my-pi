@@ -12,6 +12,8 @@ import {
 	pathIsWithinLexical,
 	postmortem,
 	ptree,
+	relativePathWithinNormalizedRoot,
+	resolveEquivalentPath,
 	stableStringifyJson,
 	untilAborted,
 } from "@oh-my-pi/pi-utils";
@@ -1532,13 +1534,21 @@ export async function getClientForFile(
 	return getOrCreateClient({ ...config, rootDir: root }, cwd, undefined, signal);
 }
 
-/** Use the resolved spelling for foreign documents, with or without workspace-folder support. Leave other paths as supplied. */
+/**
+ * Name a document the way a client rooted at `cwd` opens it: a physical file under the
+ * client's root uses the root's spelling even when reached through its real path or another
+ * symlink; a file outside the root uses its resolved spelling so aliases collapse to one name.
+ */
 export async function workspaceDocumentPath(cwd: string, filePath: string): Promise<string> {
+	const root = path.resolve(cwd);
 	const resolved = await realPathOf(filePath);
-	if (resolved === filePath) return filePath;
-	// An alias outside a client rooted at the file's own checkout ({@link getClientForFile}).
-	if (!isPathInsideWorkspace(filePath, cwd) && isPathInsideWorkspace(resolved, cwd)) return resolved;
-	return (await foreignCheckoutForRealPath(cwd, resolved)) ? resolved : filePath;
+	const realRoot = await realPathOf(root);
+	const relative = relativePathWithinNormalizedRoot(realRoot, resolved);
+	if (relative !== null) {
+		// Keep aliases spelled inside `root` (e.g. a symlinked directory inside the workspace).
+		return isPathInsideWorkspace(filePath, root) ? path.resolve(filePath) : path.join(root, relative);
+	}
+	return resolved;
 }
 
 /**
@@ -1749,9 +1759,13 @@ async function reconcileExecutedChanges(
 	);
 
 	for (const activeClient of activeClients) {
+		const clientRoot = clientWorkspaceRoot(activeClient);
+		const clientDeletedRoots = await Promise.all(
+			Array.from(deletedRoots, async root => fileToUri(await workspaceDocumentPath(clientRoot, uriToFile(root)))),
+		);
 		for (const uri of Array.from(activeClient.openFiles.keys())) {
 			let deleted = false;
-			for (const root of deletedRoots) {
+			for (const root of clientDeletedRoots) {
 				if (uriIsWithin(uri, root)) {
 					deleted = true;
 					break;
@@ -1761,8 +1775,9 @@ async function reconcileExecutedChanges(
 			await closeDocument(activeClient, uri, signal);
 		}
 		for (const uri of finalUris) {
-			if (!activeClient.openFiles.has(uri)) continue;
-			await refreshFile(activeClient, uriToFile(uri), signal);
+			const documentPath = await workspaceDocumentPath(clientRoot, uriToFile(uri));
+			if (!activeClient.openFiles.has(fileToUri(documentPath))) continue;
+			await refreshFile(activeClient, documentPath, signal);
 		}
 	}
 	await notifyWorkspaceWatchedFiles(cwd, watchedFiles, signal);
@@ -2574,20 +2589,29 @@ function documentSignature(content: string): number | bigint {
  * the server, because the on-disk file is the *stale* side until the write commits.
  * Every call MUST be balanced by {@link endPendingDiskWrite}.
  */
+function pendingDiskWriteKey(filePath: string): string {
+	const resolved = resolveEquivalentPath(filePath, { throughMissing: true });
+	return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function hasPendingDiskWrite(uri: string): boolean {
+	return pendingDiskWrites.has(pendingDiskWriteKey(uriToFile(uri)));
+}
+
 export function beginPendingDiskWrite(filePath: string): void {
-	const uri = fileToUri(filePath);
-	pendingDiskWrites.set(uri, (pendingDiskWrites.get(uri) ?? 0) + 1);
+	const key = pendingDiskWriteKey(filePath);
+	pendingDiskWrites.set(key, (pendingDiskWrites.get(key) ?? 0) + 1);
 }
 
 /** Release a mark set by {@link beginPendingDiskWrite}; the overlay is authoritative until then. */
 export function endPendingDiskWrite(filePath: string): void {
-	const uri = fileToUri(filePath);
-	const count = pendingDiskWrites.get(uri);
+	const key = pendingDiskWriteKey(filePath);
+	const count = pendingDiskWrites.get(key);
 	if (count === undefined) return;
 	if (count > 1) {
-		pendingDiskWrites.set(uri, count - 1);
+		pendingDiskWrites.set(key, count - 1);
 	} else {
-		pendingDiskWrites.delete(uri);
+		pendingDiskWrites.delete(key);
 	}
 }
 
@@ -2611,7 +2635,7 @@ function closeIdleFiles(client: LspClient, signal?: AbortSignal): void {
 	const idleBefore = Date.now() - OPEN_FILE_IDLE_MS;
 	for (const [uri, info] of client.openFiles) {
 		if (info.lastUsedAt > idleBefore) continue;
-		if (pendingDiskWrites.has(uri) || fileOperationLocks.has(`${client.name}:${uri}`)) continue;
+		if (hasPendingDiskWrite(uri) || fileOperationLocks.has(`${client.name}:${uri}`)) continue;
 		client.openFiles.delete(uri);
 		client.diagnostics.delete(uri);
 		client.pulledDiagnostics.delete(uri);
@@ -2666,13 +2690,41 @@ function trackOpenedFile(client: LspClient, uri: string, languageId: string, ver
 	}
 }
 
+/** Opens an already-canonicalized document while the caller holds its `fileOperationLocks` entry. */
+async function openResolvedFile(
+	client: LspClient,
+	documentPath: string,
+	uri: string,
+	signal?: AbortSignal,
+): Promise<void> {
+	throwIfAborted(signal);
+	if (client.openFiles.has(uri)) {
+		return;
+	}
+	let content: string;
+	try {
+		content = await readTextFromDisk(documentPath);
+		throwIfAborted(signal);
+	} catch (err) {
+		if (isEnoent(err)) return;
+		throw err;
+	}
+	await ensureWorkspaceFolder(client, documentPath, signal);
+	const languageId = client.config.languageId ?? detectLanguageId(documentPath);
+	throwIfAborted(signal);
+
+	closeIdleFiles(client, signal);
+	await openTrackedDocument(client, uri, languageId, content, signal);
+}
+
 /**
  * Ensure a file is opened in the LSP client.
  * Sends didOpen notification if the file is not already tracked.
  */
 export async function ensureFileOpen(client: LspClient, filePath: string, signal?: AbortSignal): Promise<void> {
 	throwIfAborted(signal);
-	const uri = fileToUri(filePath);
+	const documentPath = await workspaceDocumentPath(clientWorkspaceRoot(client), filePath);
+	const uri = fileToUri(documentPath);
 	const lockKey = `${client.name}:${uri}`;
 
 	// Check if file is already open
@@ -2690,29 +2742,7 @@ export async function ensureFileOpen(client: LspClient, filePath: string, signal
 	}
 
 	// Lock and open file
-	const openPromise = (async () => {
-		throwIfAborted(signal);
-		// Double-check after acquiring lock
-		if (client.openFiles.has(uri)) {
-			return;
-		}
-
-		let content: string;
-		try {
-			content = await readTextFromDisk(filePath);
-			throwIfAborted(signal);
-		} catch (err) {
-			if (isEnoent(err)) return;
-			throw err;
-		}
-		await ensureWorkspaceFolder(client, filePath, signal);
-		const languageId = client.config.languageId ?? detectLanguageId(filePath);
-		throwIfAborted(signal);
-
-		closeIdleFiles(client, signal);
-		await openTrackedDocument(client, uri, languageId, content, signal);
-	})();
-
+	const openPromise = openResolvedFile(client, documentPath, uri, signal);
 	fileOperationLocks.set(lockKey, openPromise);
 	try {
 		await openPromise;
@@ -2746,15 +2776,16 @@ export async function reconcileFileFromDisk(
 	signal?: AbortSignal,
 ): Promise<boolean> {
 	throwIfAborted(signal);
-	const uri = fileToUri(filePath);
+	const documentPath = await workspaceDocumentPath(clientWorkspaceRoot(client), filePath);
+	const uri = fileToUri(documentPath);
 	const openFile = client.openFiles.get(uri);
 	if (!openFile) {
 		const reopening = client.idleClosedFiles?.has(uri) === true;
-		await ensureFileOpen(client, filePath, signal);
+		await ensureFileOpen(client, documentPath, signal);
 		return reopening && client.openFiles.has(uri);
 	}
 	openFile.lastUsedAt = Date.now();
-	return syncOpenFileFromDisk(client, filePath, uri, "throw", signal);
+	return syncOpenFileFromDisk(client, documentPath, uri, "throw", signal);
 }
 
 /** What a sync does with an open document whose file can no longer be read as text. */
@@ -2787,7 +2818,7 @@ async function syncOpenFileFromDisk(
 	// An in-flight OMP write has already synced newer (possibly formatted) text to
 	// the server ahead of committing it to disk; the on-disk file is the stale side,
 	// so reconciling from it would clobber the overlay. Leave it to the write.
-	if (pendingDiskWrites.has(uri)) {
+	if (hasPendingDiskWrite(uri)) {
 		return false;
 	}
 
@@ -2802,7 +2833,7 @@ async function syncOpenFileFromDisk(
 		throwIfAborted(signal);
 		const info = client.openFiles.get(uri);
 		if (!info) {
-			await ensureFileOpen(client, filePath, signal);
+			await openResolvedFile(client, filePath, uri, signal);
 			return;
 		}
 
@@ -2819,13 +2850,13 @@ async function syncOpenFileFromDisk(
 		} catch (err) {
 			if (!isEnoent(err) && (unreadable === "throw" || signal?.aborted)) throw err;
 			// Deleted (or unreadable) outside OMP; a write that started meanwhile owns the overlay instead.
-			if (!pendingDiskWrites.has(uri)) await closeDocument(client, uri, signal);
+			if (!hasPendingDiskWrite(uri)) await closeDocument(client, uri, signal);
 			return;
 		}
 
 		// Re-check after the (awaited) disk read: a write may have started and
 		// synced its overlay in the meantime, making this disk snapshot stale.
-		if (pendingDiskWrites.has(uri)) return;
+		if (hasPendingDiskWrite(uri)) return;
 		const signature = documentSignature(content);
 		// Stat before read: a change in between leaves an older stamp, which only forces a later re-read.
 		if (stamp !== undefined) info.disk = { stamp, hash: signature };
@@ -2909,9 +2940,10 @@ export async function openEditedDocuments(
 	signal?: AbortSignal,
 ): Promise<boolean> {
 	let opened = false;
+	const clientRoot = clientWorkspaceRoot(client);
 	for (const editedUri of flattenWorkspaceTextEdits(edit).keys()) {
 		if (!editedUri.startsWith("file://")) continue;
-		const filePath = uriToFile(editedUri);
+		const filePath = await workspaceDocumentPath(clientRoot, uriToFile(editedUri));
 		const uri = fileToUri(filePath);
 		if (client.openFiles.has(uri)) continue;
 		await ensureFileOpen(client, filePath, signal);
@@ -2948,9 +2980,17 @@ export async function syncContent(
 	content: string,
 	signal?: AbortSignal,
 ): Promise<void> {
-	const uri = fileToUri(filePath);
-	const lockKey = `${client.name}:${uri}`;
 	throwIfAborted(signal);
+	const clientRoot = path.resolve(clientWorkspaceRoot(client));
+	// Avoid yielding before `closeIdleFiles` for paths already under the client root so a
+	// caller that aborts immediately still dispatches the idle close it chose. Callers with
+	// symlinked files targeting foreign checkouts resolve via `workspaceDocumentPath` first.
+	const resolvedInput = path.resolve(filePath);
+	const documentPath = isPathInsideWorkspace(resolvedInput, clientRoot)
+		? resolvedInput
+		: await workspaceDocumentPath(clientRoot, filePath);
+	const uri = fileToUri(documentPath);
+	const lockKey = `${client.name}:${uri}`;
 
 	const existingLock = fileOperationLocks.get(lockKey);
 	if (existingLock) {
@@ -2968,8 +3008,8 @@ export async function syncContent(
 			throwIfAborted(signal);
 			closeIdleFiles(client, signal);
 			// Open file with provided content instead of reading from disk
-			await ensureWorkspaceFolder(client, filePath, signal);
-			const languageId = client.config.languageId ?? detectLanguageId(filePath);
+			await ensureWorkspaceFolder(client, documentPath, signal);
+			const languageId = client.config.languageId ?? detectLanguageId(documentPath);
 			await openTrackedDocument(client, uri, languageId, content, signal);
 			return;
 		}
@@ -3014,13 +3054,15 @@ function saveIncludesText(client: LspClient): boolean {
  * back only for servers that asked for it.
  */
 export async function notifySaved(client: LspClient, filePath: string, signal?: AbortSignal): Promise<void> {
-	const uri = fileToUri(filePath);
+	throwIfAborted(signal);
+	const documentPath = await workspaceDocumentPath(clientWorkspaceRoot(client), filePath);
+	const uri = fileToUri(documentPath);
 	const info = client.openFiles.get(uri);
 	if (!info) return; // File not open, nothing to notify
 	info.lastUsedAt = Date.now();
 
 	throwIfAborted(signal);
-	const text = saveIncludesText(client) ? await Bun.file(filePath).text() : undefined;
+	const text = saveIncludesText(client) ? await Bun.file(documentPath).text() : undefined;
 	throwIfAborted(signal);
 	await sendNotification(
 		client,
@@ -3089,7 +3131,7 @@ export async function notifyWorkspaceWatchedFiles(
 					const published = client.diagnostics.get(uri);
 					const current =
 						change.type === FileChangeType.Changed &&
-						pendingDiskWrites.has(uri) &&
+						hasPendingDiskWrite(uri) &&
 						published !== undefined &&
 						published.version === client.openFiles.get(uri)?.version;
 					if (!current) {
@@ -3162,7 +3204,8 @@ async function refreshDocument(
 	signal?: AbortSignal,
 ): Promise<boolean> {
 	throwIfAborted(signal);
-	const uri = fileToUri(filePath);
+	const documentPath = await workspaceDocumentPath(clientWorkspaceRoot(client), filePath);
+	const uri = fileToUri(documentPath);
 	const lockKey = `${client.name}:${uri}`;
 
 	const existingLock = fileOperationLocks.get(lockKey);
@@ -3175,7 +3218,7 @@ async function refreshDocument(
 		throwIfAborted(signal);
 		// A pending OMP write's overlay leads disk; reopening or rebuilding from disk would revert it.
 		const fromDisk = purpose === "reopen" || purpose === "rebuild";
-		if (fromDisk && pendingDiskWrites.has(uri)) return;
+		if (fromDisk && hasPendingDiskWrite(uri)) return;
 		// Drop cached diagnostics for this URI before asking the server to recompute.
 		// Otherwise an unrelated publishDiagnostics notification can advance the global
 		// diagnostics version and cause waiters to accept stale unversioned diagnostics.
@@ -3184,22 +3227,22 @@ async function refreshDocument(
 		const info = client.openFiles.get(uri);
 
 		if (!info) {
-			if (purpose !== "resync") await ensureFileOpen(client, filePath, signal);
+			if (purpose !== "resync") await openResolvedFile(client, documentPath, uri, signal);
 			return;
 		}
 		if (purpose !== "resync") info.lastUsedAt = Date.now();
 
 		let content: string;
 		try {
-			content = await readTextFromDisk(filePath);
+			content = await readTextFromDisk(documentPath);
 			throwIfAborted(signal);
 		} catch (err) {
 			if (!isEnoent(err)) throw err;
 			// The file is gone; a pending write's overlay still leads disk (new file not yet committed).
-			if (!pendingDiskWrites.has(uri)) await closeDocument(client, uri, signal);
+			if (!hasPendingDiskWrite(uri)) await closeDocument(client, uri, signal);
 			return;
 		}
-		if (fromDisk && pendingDiskWrites.has(uri)) return;
+		if (fromDisk && hasPendingDiskWrite(uri)) return;
 		const version = ++info.version;
 		throwIfAborted(signal);
 

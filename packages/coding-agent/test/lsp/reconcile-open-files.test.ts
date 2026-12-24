@@ -14,7 +14,10 @@ import { fileToUri } from "@oh-my-pi/pi-coding-agent/lsp/uri";
 import { rejectionOf } from "../helpers/rejection";
 
 /** Minimal client double: open files, a diagnostics map, and a frame sink. */
-function fakeClient(openFiles: Map<string, { version: number; languageId: string; lastUsedAt?: number }>): {
+function fakeClient(
+	cwd: string,
+	openFiles: Map<string, { version: number; languageId: string; lastUsedAt?: number }>,
+): {
 	client: LspClient;
 	frames: string[];
 } {
@@ -28,6 +31,8 @@ function fakeClient(openFiles: Map<string, { version: number; languageId: string
 	};
 	const client = {
 		name: "fake",
+		cwd,
+		config: {},
 		lastActivity: 0,
 		writeQueue: Promise.resolve(),
 		proc: { stdin: sink },
@@ -48,7 +53,7 @@ async function openFile(name: string, text: string | undefined, info: Partial<Op
 	if (text !== undefined) await fs.writeFile(file, text);
 	const uri = fileToUri(file);
 	const languageId = name.endsWith(".py") ? "python" : "typescript";
-	const { client, frames } = fakeClient(new Map([[uri, { version: 1, languageId, ...info }]]));
+	const { client, frames } = fakeClient(dir, new Map([[uri, { version: 1, languageId, ...info }]]));
 	return {
 		file,
 		uri,

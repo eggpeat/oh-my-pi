@@ -1,8 +1,8 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { isEexist, isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { isEexist, isEnoent, logger, pathIsWithinLexical } from "@oh-my-pi/pi-utils";
 import { type FileSnapshot, readSnapshot } from "../commit/selective/journal";
-import { formatPathRelativeToCwd } from "../tools/path-utils";
+import { formatPathRelativeToCwd, resolveSyscallTarget } from "../tools/path-utils";
 import type { FileChangeReport } from "../tools/registry";
 import { ToolError } from "../tools/tool-errors";
 import type {
@@ -232,27 +232,46 @@ type WorkspaceEditOp =
  * for folder rename/delete, any descendant URI) so that renames, creates, and
  * deletes always see the correct prior file state.
  */
-function planDocumentChanges(documentChanges: NonNullable<WorkspaceEdit["documentChanges"]>): WorkspaceEditOp[] {
-	const ops: WorkspaceEditOp[] = [];
-	const pending = new Map<string, TextEdit[]>();
+async function canonicalFileKey(uri: string): Promise<string> {
+	if (!uri.startsWith("file://")) return uri;
+	const filePath = uriToFile(uri);
+	const resolved = (await resolveSyscallTarget(filePath, true)) ?? path.resolve(filePath);
+	return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
 
-	const flushUri = (uri: string) => {
-		const edits = pending.get(uri);
-		if (!edits) return;
-		pending.delete(uri);
-		ops.push({ kind: "text", uri, edits });
+function planDocumentChanges(
+	documentChanges: NonNullable<WorkspaceEdit["documentChanges"]>,
+	keyByUri: Map<string, string>,
+): WorkspaceEditOp[] {
+	const ops: WorkspaceEditOp[] = [];
+	// Group pending edits by canonical file key so symlink and real spellings of one
+	// physical file coalesce into a single write.
+	const pending = new Map<string, { uri: string; edits: TextEdit[] }>();
+	const keyOf = (uri: string) => keyByUri.get(uri) ?? uri;
+
+	const flushKey = (key: string) => {
+		const entry = pending.get(key);
+		if (!entry) return;
+		pending.delete(key);
+		ops.push({ kind: "text", uri: entry.uri, edits: entry.edits });
 	};
 
-	// Flush the exact URI plus every pending descendant (for folder-level
+	// Flush the exact file plus every pending descendant (for folder-level
 	// resource ops where the queued edits target child files of the target).
 	const flushSubtree = (uri: string) => {
-		const prefix = uri.endsWith("/") ? uri : `${uri}/`;
+		const key = keyOf(uri);
+		const isFile = uri.startsWith("file://");
+		const prefix = key.endsWith("/") ? key : `${key}/`;
 		const matches: string[] = [];
-		for (const candidate of pending.keys()) {
-			if (candidate === uri || candidate.startsWith(prefix)) matches.push(candidate);
+		for (const [candidate, entry] of pending) {
+			const within =
+				isFile && entry.uri.startsWith("file://")
+					? pathIsWithinLexical(key, candidate)
+					: candidate === key || candidate.startsWith(prefix);
+			if (within) matches.push(candidate);
 		}
 		for (const target of matches) {
-			flushUri(target);
+			flushKey(target);
 		}
 	};
 
@@ -260,16 +279,17 @@ function planDocumentChanges(documentChanges: NonNullable<WorkspaceEdit["documen
 		if ("textDocument" in change && change.textDocument && "edits" in change && change.edits) {
 			const tdc = change as TextDocumentEdit;
 			const uri = tdc.textDocument.uri;
+			const key = keyOf(uri);
 			const textEdits = tdc.edits.filter((e): e is TextEdit => "range" in e && "newText" in e);
 			if (textEdits.length > 0) {
-				const prev = pending.get(uri);
-				if (prev) prev.push(...textEdits);
-				else pending.set(uri, [...textEdits]);
+				const prev = pending.get(key);
+				if (prev) prev.edits.push(...textEdits);
+				else pending.set(key, { uri, edits: [...textEdits] });
 			}
 		} else if ("kind" in change && change.kind) {
 			if (change.kind === "create") {
 				const createOp = change as CreateFile;
-				flushUri(createOp.uri);
+				flushKey(keyOf(createOp.uri));
 				ops.push({ kind: "create", uri: createOp.uri, options: createOp.options });
 			} else if (change.kind === "rename") {
 				const renameOp = change as RenameFile;
@@ -295,8 +315,8 @@ function planDocumentChanges(documentChanges: NonNullable<WorkspaceEdit["documen
 	}
 
 	// Flush text edits not followed by a resource op.
-	for (const uri of Array.from(pending.keys())) {
-		flushUri(uri);
+	for (const key of Array.from(pending.keys())) {
+		flushKey(key);
 	}
 
 	return ops;
@@ -414,7 +434,24 @@ export async function applyWorkspaceEdit(
 	};
 
 	if (edit.documentChanges) {
-		const ops = planDocumentChanges(edit.documentChanges);
+		const keyByUri = new Map<string, string>();
+		const recordKey = async (uri: string) => {
+			if (!keyByUri.has(uri)) keyByUri.set(uri, await canonicalFileKey(uri));
+		};
+		for (const change of edit.documentChanges) {
+			if ("textDocument" in change && change.textDocument && "edits" in change && change.edits) {
+				await recordKey((change as TextDocumentEdit).textDocument.uri);
+			} else if ("kind" in change && change.kind) {
+				if (change.kind === "rename") {
+					const renameOp = change as RenameFile;
+					await recordKey(renameOp.oldUri);
+					await recordKey(renameOp.newUri);
+				} else if (change.kind === "create" || change.kind === "delete") {
+					await recordKey((change as CreateFile | DeleteFile).uri);
+				}
+			}
+		}
+		const ops = planDocumentChanges(edit.documentChanges, keyByUri);
 		for (const op of ops) {
 			if (op.kind === "text") sortAndValidateTextEdits(op.edits);
 		}
@@ -531,18 +568,25 @@ export async function applyWorkspaceEdit(
 			}
 		}
 	} else if (edit.changes) {
-		// Legacy changes-map path: validate every file's edits before writing any.
+		// Legacy changes-map path: coalesce symlink/real spellings of one physical file
+		// and validate every file's edits before writing any.
 		const changes = edit.changes;
-		for (const uri in changes) {
-			sortAndValidateTextEdits(changes[uri]);
-		}
+		const grouped = new Map<string, { uri: string; filePath: string; edits: TextEdit[] }>();
 		for (const uri in changes) {
 			const textEdits = changes[uri];
 			if (textEdits.length === 0) continue;
-			const filePath = uriToFile(uri);
-			await applyJournaledTextEdits(filePath, textEdits, recordFileChange);
-			applied.push(`Applied ${textEdits.length} edit(s) to ${formatPathRelativeToCwd(filePath, cwd)}`);
-			record({ kind: "edit", uri });
+			const key = await canonicalFileKey(uri);
+			const existing = grouped.get(key);
+			if (existing) existing.edits.push(...textEdits);
+			else grouped.set(key, { uri, filePath: uriToFile(uri), edits: [...textEdits] });
+		}
+		for (const bucket of grouped.values()) {
+			sortAndValidateTextEdits(bucket.edits);
+		}
+		for (const bucket of grouped.values()) {
+			await applyJournaledTextEdits(bucket.filePath, bucket.edits, recordFileChange);
+			applied.push(`Applied ${bucket.edits.length} edit(s) to ${formatPathRelativeToCwd(bucket.filePath, cwd)}`);
+			record({ kind: "edit", uri: bucket.uri });
 		}
 	}
 

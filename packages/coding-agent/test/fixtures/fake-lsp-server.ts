@@ -7,6 +7,8 @@ export interface FakeLspOptions {
 	responses?: Record<string, unknown>;
 	/** When set, answers `workspace/willRenameFiles` with `edit` targeting `file` under the client's `rootPath`. */
 	willRenameFilesEdit?: { file: string; edit: unknown };
+	/** When set, answers `workspace/willRenameFiles` with this edit for every currently open document. */
+	willRenameFilesEachOpenDocument?: unknown;
 }
 
 interface JsonRpcMessage {
@@ -173,6 +175,14 @@ async function handleRequest(message: JsonRpcMessage): Promise<void> {
 				if (renameEdit && initializeParams?.rootPath !== undefined) {
 					const target = pathToFileURL(path.join(String(initializeParams.rootPath), renameEdit.file)).href;
 					respond(id, { changes: { [target]: [renameEdit.edit] } });
+					break;
+				}
+				if (initializationOptions?.willRenameFilesEachOpenDocument !== undefined) {
+					const changes: Record<string, unknown[]> = {};
+					for (const uri of documents.keys()) {
+						changes[uri] = [initializationOptions.willRenameFilesEachOpenDocument];
+					}
+					respond(id, { changes });
 					break;
 				}
 			}
