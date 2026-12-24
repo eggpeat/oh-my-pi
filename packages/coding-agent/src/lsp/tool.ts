@@ -8,7 +8,15 @@ import type {
 	AgentToolUpdateCallback,
 	ToolApprovalDecision,
 } from "@oh-my-pi/pi-agent-core";
-import { isEnoent, isFsError, logger, prompt, ptree, untilAborted } from "@oh-my-pi/pi-utils";
+import {
+	isEnoent,
+	isFsError,
+	logger,
+	normalizePathForComparison,
+	prompt,
+	ptree,
+	untilAborted,
+} from "@oh-my-pi/pi-utils";
 import { earlierCalls, OBSERVED_BY } from "../tools/earlier-calls";
 import { findRepoRoot } from "../capability/fs";
 import lspDescription from "../prompts/tools/lsp.md" with { type: "text" };
@@ -929,7 +937,9 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			const collectRelevant = (filePath: string) => {
 				for (const [name, serverConfig] of getLspServersForFile(config, filePath)) {
 					const root = path.resolve(serverConfig.rootDir ?? this.session.cwd);
-					const key = JSON.stringify([name, root]);
+					// Key by physical root so a project reached through a symlink and its real path
+					// is asked once; keep `serverConfig` untouched so requests use its spelling.
+					const key = JSON.stringify([name, normalizePathForComparison(root)]);
 					if (!serversByProject.has(key)) serversByProject.set(key, [name, serverConfig]);
 				}
 			};

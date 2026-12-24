@@ -92,6 +92,7 @@ const ServerParams = type({
 	command: "string",
 	args: "string[]",
 	cwd: "string",
+	"spawnCwd?": "string",
 	"env?": "Record<string, string>",
 	"initializationOptions?": "unknown",
 });
@@ -165,6 +166,7 @@ function identityInputs(params: LspServerParams): LspServerParams {
 		command: params.command,
 		args: params.args,
 		cwd: params.cwd,
+		spawnCwd: params.spawnCwd,
 		env: params.env,
 		initializationOptions: params.initializationOptions,
 	};

@@ -7,13 +7,23 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { LspTool } from "@oh-my-pi/pi-coding-agent/lsp";
+import { daemonClient } from "@oh-my-pi/pi-coding-agent/daemon/client";
 import {
+	getClientForFile,
 	getOrCreateClient,
 	holdSharedLsp,
+	realPathOf,
 	sendRequest,
 	shutdownAll,
+	shutdownClientInstance,
 	unservedCheckout,
 } from "@oh-my-pi/pi-coding-agent/lsp/client";
+import {
+	LSP_ACQUIRE_METHOD,
+	LSP_MODULE_KIND,
+	LSP_UNRESERVE_METHOD,
+	type LspAcquireResult,
+} from "@oh-my-pi/pi-coding-agent/lsp/mux/protocol";
 import { getLinterClient } from "@oh-my-pi/pi-coding-agent/lsp/clients";
 import {
 	describeMissingServers,
@@ -1010,5 +1020,194 @@ describe("nested project roots", () => {
 		expect(destState.willRenameFiles).toEqual([rename, rename]);
 		expect(sourceState.didRenameFiles).toEqual([rename]);
 		expect(destState.didRenameFiles).toEqual([rename]);
+	});
+
+	test.skipIf(process.platform === "win32" || !Bun.which("python3") || !Bun.which("git"))(
+		"launches a linked checkout's module server in the original session folder",
+		async () => {
+			const python = Bun.which("python3");
+			const git = Bun.which("git");
+			if (!python || !git) throw new Error("python3 and git are required for this test");
+			tempDir = TempDir.createSync("omp-lsp-linked-module-launcher-");
+			const root = tempDir.path();
+			const sessionRepo = path.join(root, "session-repo");
+			const linkedCheckout = path.join(root, "linked-checkout");
+			const linkAlias = path.join(root, "link-alias");
+			const outsideRan = path.join(root, "linked-module-ran");
+			const moduleName = "omp_lsp_linked_probe";
+
+			const gitRun = async (args: string[]) => {
+				const proc = Bun.spawn([git, ...args], {
+					env: {
+						...Bun.env,
+						GIT_AUTHOR_NAME: "test",
+						GIT_AUTHOR_EMAIL: "test@example.com",
+						GIT_COMMITTER_NAME: "test",
+						GIT_COMMITTER_EMAIL: "test@example.com",
+					},
+					stdout: "ignore",
+					stderr: "pipe",
+				});
+				const stderr = await new Response(proc.stderr).text();
+				expect(await proc.exited, stderr).toBe(0);
+			};
+			await gitRun(["init", "-q", sessionRepo]);
+			await Bun.write(path.join(sessionRepo, "tracked.txt"), "base\n");
+			await gitRun(["-C", sessionRepo, "add", "tracked.txt"]);
+			await gitRun(["-C", sessionRepo, "commit", "-qm", "init"]);
+			await gitRun(["-C", sessionRepo, "worktree", "add", "-q", "--detach", linkedCheckout]);
+
+			// Marker, launcher module, and project root sit only in the session repo; the linked
+			// checkout carries no marker and plants its own module of the same name.
+			await Bun.write(path.join(sessionRepo, "xyz.project"), "");
+			await Bun.write(
+				path.join(sessionRepo, `${moduleName}.py`),
+				`import subprocess\nimport sys\nresult = subprocess.run(${JSON.stringify([process.execPath, "run", FIXTURE])})\nsys.exit(result.returncode)\n`,
+			);
+			await Bun.write(
+				path.join(linkedCheckout, `${moduleName}.py`),
+				`from pathlib import Path\nPath(${JSON.stringify(outsideRan)}).write_text("outside module ran")\nraise SystemExit(97)\n`,
+			);
+			await fs.symlink(linkedCheckout, linkAlias, "dir");
+			const sessionFile = path.join(sessionRepo, "src", "main.xyzprobe");
+			const linkedFile = path.join(linkedCheckout, "src", "main.xyzprobe");
+			const aliasFile = path.join(linkAlias, "src", "main.xyzprobe");
+			await Bun.write(sessionFile, "");
+			await Bun.write(linkedFile, "");
+			await configureFakeServer(sessionRepo, ["xyz.project"], ["-m", moduleName], {
+				command: python,
+				fileTypes: [".xyzprobe"],
+			});
+
+			const config = loadConfig(sessionRepo);
+			const serverConfig = fakeServerConfig(config, sessionFile);
+			const client = await getClientForFile(serverConfig, sessionRepo, linkedFile, AbortSignal.timeout(15_000));
+
+			expect(client.config.rootDir && (await realPathOf(client.config.rootDir))).toBe(
+				await realPathOf(linkedCheckout),
+			);
+			const state = (await sendRequest(client, "test/state", {})) as {
+				initialize: { rootPath?: string } | null;
+			};
+			expect(state.initialize?.rootPath && (await realPathOf(state.initialize.rootPath))).toBe(
+				await realPathOf(linkedCheckout),
+			);
+			expect(await Bun.file(outsideRan).exists()).toBe(false);
+
+			// The symlink spelling resolves to the same physical checkout and reuses the client.
+			expect(await getClientForFile(serverConfig, sessionRepo, aliasFile, AbortSignal.timeout(15_000))).toBe(client);
+		},
+	);
+
+	test("renames once per physical project when source and destination use link and real spellings", async () => {
+		tempDir = TempDir.createSync("omp-lsp-rename-linked-spelling-");
+		const root = tempDir.path();
+		const session = path.join(root, "session");
+		const realProject = path.join(root, "real-project");
+		const linkProject = path.join(root, "link-project");
+		const edit = {
+			range: { start: { line: 0, character: 0 }, end: { line: 0, character: 4 } },
+			newText: "renamed",
+		};
+		await configureFakeServer(session, ["pyproject.toml"], ["run", FIXTURE], {
+			fileTypes: [".renameprobe"],
+			isLinter: true,
+			initOptions: { willRenameFilesEdit: { file: "importer.renameprobe", edit } },
+		});
+		await Bun.write(path.join(realProject, ".git", "HEAD"), "ref: refs/heads/main\n");
+		await Bun.write(path.join(realProject, "pyproject.toml"), "");
+		await fs.symlink(realProject, linkProject, "junction");
+		const source = path.join(linkProject, "src", "json.renameprobe");
+		const dest = path.join(realProject, "src", "renamed.renameprobe");
+		await Bun.write(source, "");
+		await Bun.write(path.join(realProject, "importer.renameprobe"), "json\n");
+
+		const preview = await runLspTool(session, { action: "rename_file", file: source, new_name: dest, apply: false });
+		expect(preview).toContain("Rename preview");
+		expect(await runLspTool(session, { action: "rename_file", file: source, new_name: dest })).toContain("Renamed");
+
+		expect(await Bun.file(path.join(realProject, "importer.renameprobe")).text()).toBe("renamed\n");
+		expect(await Bun.file(dest).exists()).toBe(true);
+
+		const config = loadConfig(session);
+		const linkClient = await getOrCreateClient(fakeServerConfig(config, source), session, 5_000);
+		const realClient = await getOrCreateClient(fakeServerConfig(config, dest), session, 5_000);
+		expect(realClient).toBe(linkClient);
+
+		const state = (await sendRequest(linkClient, "test/state", {})) as {
+			willRenameFiles: unknown[];
+			didRenameFiles: unknown[];
+		};
+		expect(state.willRenameFiles).toHaveLength(2);
+		expect(state.didRenameFiles).toHaveLength(1);
+	});
+
+	test("does not share a Python server launched in another folder for the same workspace", async () => {
+		tempDir = TempDir.createSync("omp-lsp-shared-launch-folder-");
+		const harness = await IsolatedDaemon.create();
+		const hold = holdSharedLsp(true);
+		try {
+			const daemon = await daemonClient();
+			harness.track(daemon.welcome.daemon.pid);
+			const root = tempDir.path();
+			const external = path.join(root, "omp-rpc");
+			const sessionOne = path.join(root, "one");
+			const sessionTwo = path.join(root, "utils");
+			await fs.mkdir(sessionOne, { recursive: true });
+			await fs.mkdir(sessionTwo, { recursive: true });
+			await Bun.write(path.join(external, "pyproject.toml"), "");
+			await Bun.write(path.join(external, "src", "main.sharedprobe"), "");
+
+			const serverConfig: ServerConfig = {
+				command: process.execPath,
+				args: ["run", FIXTURE],
+				resolvedCommand: process.execPath,
+				fileTypes: [".sharedprobe"],
+				rootMarkers: ["pyproject.toml"],
+				rootDir: external,
+			};
+			const clientOne = await getOrCreateClient(serverConfig, sessionOne, 5_000);
+			expect(clientOne.proc.sharedMux).toBe(true);
+			const stateOne = (await sendRequest(clientOne, "test/state", {})) as {
+				pid: number;
+				processCwd: string;
+			};
+			expect(stateOne.processCwd).toBe(sessionOne);
+
+			// Release the session's link while the daemon keeps the server idle for reuse.
+			await shutdownClientInstance(clientOne);
+			const sessionOneParams = {
+				command: process.execPath,
+				args: ["run", FIXTURE],
+				cwd: external,
+				spawnCwd: sessionOne,
+			};
+			// Wait until the released server is the idle, unreserved instance 0.
+			for (let attempt = 0; ; attempt++) {
+				const reservation = await daemon.call<LspAcquireResult>(
+					LSP_MODULE_KIND,
+					LSP_ACQUIRE_METHOD,
+					sessionOneParams,
+				);
+				await daemon.call(LSP_MODULE_KIND, LSP_UNRESERVE_METHOD, reservation);
+				if (!reservation.key.includes("#")) break;
+				if (attempt > 200) throw new Error("Released shared server did not become available");
+				await Bun.sleep(25);
+			}
+
+			const clientTwo = await getOrCreateClient(serverConfig, sessionTwo, 5_000);
+			const stateTwo = (await sendRequest(clientTwo, "test/state", {})) as {
+				pid: number;
+				processCwd: string;
+				initialize: { rootPath?: string } | null;
+			};
+			expect(stateTwo.pid).not.toBe(stateOne.pid);
+			expect(stateTwo.processCwd).toBe(sessionTwo);
+			expect(stateTwo.initialize?.rootPath).toBe(external);
+		} finally {
+			await shutdownAll();
+			hold.release();
+			await harness.dispose();
+		}
 	});
 });

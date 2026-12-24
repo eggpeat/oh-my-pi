@@ -1,8 +1,12 @@
+import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import { MessageFramer } from "../../src/jsonrpc/message-framing";
 
 export interface FakeLspOptions {
 	capabilities?: Record<string, unknown>;
 	responses?: Record<string, unknown>;
+	/** When set, answers `workspace/willRenameFiles` with `edit` targeting `file` under the client's `rootPath`. */
+	willRenameFilesEdit?: { file: string; edit: unknown };
 }
 
 interface JsonRpcMessage {
@@ -124,6 +128,8 @@ async function handleRequest(message: JsonRpcMessage): Promise<void> {
 			respond(id, {
 				initializeCount,
 				processId,
+				pid: process.pid,
+				processCwd: process.cwd(),
 				initializationOptions,
 				initialize: initializeParams,
 				env: { VIRTUAL_ENV: process.env.VIRTUAL_ENV ?? null, PATH: process.env.PATH ?? null },
@@ -161,7 +167,15 @@ async function handleRequest(message: JsonRpcMessage): Promise<void> {
 			respond(id, null);
 			break;
 		default: {
-			if (message.method === "workspace/willRenameFiles") willRenameFiles.push(message.params);
+			if (message.method === "workspace/willRenameFiles") {
+				willRenameFiles.push(message.params);
+				const renameEdit = initializationOptions?.willRenameFilesEdit;
+				if (renameEdit && initializeParams?.rootPath !== undefined) {
+					const target = pathToFileURL(path.join(String(initializeParams.rootPath), renameEdit.file)).href;
+					respond(id, { changes: { [target]: [renameEdit.edit] } });
+					break;
+				}
+			}
 			const response = initializationOptions?.responses?.[message.method];
 			if (response === undefined) {
 				respond(id, undefined, { code: -32601, message: `Method not found: ${message.method}` });

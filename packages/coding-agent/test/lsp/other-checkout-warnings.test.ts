@@ -5,6 +5,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { LspTool } from "@oh-my-pi/pi-coding-agent/lsp";
 import {
+	getClientForFile,
 	getOrCreateClient,
 	notifyWorkspaceWatchedFiles,
 	sendRequest,
@@ -269,7 +270,7 @@ it.each(["a linked worktree", "a copy borrowing the repository's objects"] as co
 		const output = await references([location(queriedFile, 0, 4)], false);
 		expect(output).toContain(`${FILE}:1:5`);
 		expect(output).not.toContain("cannot load the checkout");
-		const checkoutClient = await getOrCreateClient(getConfig(cwd).servers[SERVER_NAME]!, checkout);
+		const checkoutClient = await getClientForFile(getConfig(cwd).servers[SERVER_NAME]!, cwd, queriedFile);
 		const state = (await sendRequest(checkoutClient, "test/state", {})) as { didOpen: Record<string, number> };
 		expect(Object.keys(state.didOpen)).toEqual([fileToUri(path.join(checkout, "src", FILE))]);
 		expect(Object.keys((await serverState()).didOpen)).toEqual([]);

@@ -8,6 +8,7 @@ import {
 	isEnoent,
 	isRecord,
 	logger,
+	normalizePathForComparison,
 	pathIsWithinLexical,
 	postmortem,
 	ptree,
@@ -1527,13 +1528,8 @@ export async function getClientForFile(
 	const client = await getOrCreateClient(config, cwd, undefined, signal);
 	const root = await siblingCheckoutRoot(client, filePath);
 	if (!root) return client;
-	// The checkout is the workspace the sibling client works in, not the config's original root.
-	return getOrCreateClient(
-		config.rootDir === undefined ? config : { ...config, rootDir: root },
-		root,
-		undefined,
-		signal,
-	);
+	// The checkout is the workspace the sibling client works in; it launches in the original session folder.
+	return getOrCreateClient({ ...config, rootDir: root }, cwd, undefined, signal);
 }
 
 /** Use the resolved spelling for foreign documents, with or without workspace-folder support. Leave other paths as supplied. */
@@ -2167,15 +2163,18 @@ const EXIT_TIMEOUT_MS = 1_000;
  */
 function clientKey(config: ServerConfig, cwd: string): string {
 	const spawnCommand = anchorLauncherCommand(config.resolvedCommand ?? config.command, cwd, false);
+	// Real paths identify the physical project and launch folder so a symlink and its target
+	// share one process, while `client.cwd` and `config.rootDir` keep the caller's spelling for requests.
+	const canonicalCwd = normalizePathForComparison(cwd);
+	const canonicalRoot = normalizePathForComparison(config.rootDir ?? cwd);
 	const identity = stableStringifyJson([
-		// Two projects with the same server must not share a client: each announces its own root.
-		config.rootDir ?? null,
+		canonicalRoot,
 		config.args ?? [],
 		config.initOptions ?? null,
 		config.settings ?? null,
 		config.languageId ?? null,
 	]);
-	return `${spawnCommand}:${cwd}:${identity}`;
+	return `${spawnCommand}:${canonicalCwd}:${identity}`;
 }
 
 /**
