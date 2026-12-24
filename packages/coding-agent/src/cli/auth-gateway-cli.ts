@@ -50,6 +50,7 @@ import {
 	cfgOperatorAuthGatewayExtensions,
 } from "../config/model-settings";
 import { resolveExplicitModelRole, resolveProviderModelReference, resolveRoleChain } from "../config/model-resolver";
+import { operatorAuthoritySettings } from "../config/operator-authority";
 import type { Settings } from "../config/settings";
 import { installDaemonProviderSlotBroker } from "../daemon/modules/provider-slots";
 import { loadCliExtensionProviders } from "../sdk";
@@ -214,7 +215,7 @@ export async function loadGatewayExtensionProviders(
 	settings: Settings,
 	flags: AuthServiceExtensionFlags,
 ): Promise<void> {
-	const allowDiscovery = cfgOperatorAuthGatewayExtensions.get(settings);
+	const allowDiscovery = cfgOperatorAuthGatewayExtensions.get(await operatorAuthoritySettings(settings));
 	if ((!allowDiscovery || flags.noExtensions) && !flags.extensions?.length) return;
 	await loadCliExtensionProviders(registry, settings, getProjectDir(), {
 		...authServiceExtensionDiscovery(flags, allowDiscovery),

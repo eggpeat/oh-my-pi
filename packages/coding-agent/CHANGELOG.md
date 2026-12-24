@@ -5,6 +5,7 @@
 ### Fixed
 
 - `omp auth-broker`, `omp auth-gateway serve`, and `omp plugin doctor` only honor their extension-loading settings (`auth.broker.extensions`, `auth.gateway.extensions`, `plugins.doctor.loadExtensions`) from operator config, never project `.omp/config.yml` ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat)).
+- A project `.env` can no longer turn those extension-loading settings on for `omp auth-broker`, `omp auth-gateway serve`, and `omp plugin doctor` by naming config files in `PI_CONFIG_FILES` or an agent directory in `PI_CODING_AGENT_DIR`; your own environment and global `config.yml` still do ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.8.14] - 2026-12-24
 

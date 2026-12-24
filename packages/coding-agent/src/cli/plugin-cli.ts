@@ -7,6 +7,7 @@
 import * as path from "node:path";
 import { APP_NAME, getPluginsNodeModules, getProjectDir, postmortem } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
+import { operatorAuthoritySettings } from "../config/operator-authority";
 import { Settings } from "../config/settings";
 import { resolveOrDefaultProjectRegistryPath } from "../discovery/helpers";
 import { PluginManager, parseSettingValue, validateSetting } from "../extensibility/plugins";
@@ -763,7 +764,9 @@ async function handleDoctor(
 ): Promise<void> {
 	if (flags.fix) refuseDryRun(flags, "doctor --fix");
 	const settings = await Settings.loadReadOnly({ cwd: getProjectDir() });
-	const loadExtensions = flags.loadExtensions === true || cfgOperatorPluginsDoctorLoadExtensions.get(settings);
+	const loadExtensions =
+		flags.loadExtensions === true ||
+		cfgOperatorPluginsDoctorLoadExtensions.get(await operatorAuthoritySettings(settings));
 	const checks = await manager.doctor({ fix: flags.fix, loadExtensions });
 
 	if (flags.json) {

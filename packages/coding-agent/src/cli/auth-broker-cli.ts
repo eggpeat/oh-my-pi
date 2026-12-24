@@ -55,6 +55,7 @@ import chalk from "@oh-my-pi/pi-utils/chalk";
 import { setTransports as setLoggerTransports } from "@oh-my-pi/pi-utils/logger";
 import { $ } from "bun";
 import { cfgOperatorAuthBrokerExtensions } from "../config/model-settings";
+import { operatorAuthoritySettings } from "../config/operator-authority";
 import { usableProviderRegistrations } from "../config/provider-trial";
 import { isCommandConfigValue } from "../config/resolve-config-value";
 import type { Settings } from "../config/settings";
@@ -165,7 +166,7 @@ export async function loadBrokerExtensionProviders(
 	flags: AuthServiceExtensionFlags,
 	storage?: AuthStorage,
 ): Promise<void> {
-	const allowDiscovery = cfgOperatorAuthBrokerExtensions.get(settings);
+	const allowDiscovery = cfgOperatorAuthBrokerExtensions.get(await operatorAuthoritySettings(settings));
 	if ((!allowDiscovery || flags.noExtensions) && !flags.extensions?.length) return;
 	const { runtime } = await loadSessionExtensions(
 		authServiceExtensionDiscovery(flags, allowDiscovery),

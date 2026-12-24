@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { parseEnv } from "node:util";
-import { getAgentDir, getConfigRootDir, getProjectDir, refreshDirsFromEnv } from "./dirs";
+import { getAgentDir, getConfigRootDir, getProjectDir, normalizePathForComparison, refreshDirsFromEnv } from "./dirs";
 import { homeDir, launchProjectDir } from "./dotenv-pin";
 import { isBunTestRuntime } from "./test-runtime";
 
@@ -284,6 +284,49 @@ export function parseEnvFile(filePath: string): Record<string, string> {
 	}
 
 	return result;
+}
+
+/**
+ * The launch project's dotenv files that can define a name in this process, in the order Bun's
+ * autoload and {@link filterChildShellEnvInternal} apply them.
+ */
+function launchProjectDotenvFiles(env: NodeJS.ProcessEnv): string[] {
+	const snapshot = env === Bun.env || env === process.env ? launchEnvValues : undefined;
+	const mode = `.env.${snapshot?.get("NODE_ENV") ?? env.NODE_ENV ?? "development"}`;
+	const files = [".env", mode, ".env.local", `${mode}.local`];
+	// Without a launch snapshot NODE_ENV may itself have come from dotenv, so the default-mode files stay candidates.
+	if (!snapshot && mode !== ".env.development") files.push(".env.development", ".env.development.local");
+	return files;
+}
+
+/** Every value the launch project's dotenv files define for `name`, raw and `$VAR`-expanded. */
+function projectDotenvValues(name: string, env: NodeJS.ProcessEnv): Set<string> {
+	const values = new Set<string>();
+	for (const file of launchProjectDotenvFiles(env)) {
+		const parsed = parseEnvFile(path.join(launchProjectDir, file));
+		const raw = parsed[name];
+		if (raw === undefined) continue;
+		values.add(raw);
+		values.add(expandDotenvValues(parsed, env as Record<string, string>)[name] ?? raw);
+	}
+	return values;
+}
+
+/**
+ * `name`'s value as the operator's own environment defines it — `undefined` when the launch
+ * project's dotenv files are its only source, so a repository never chooses it. A live value no
+ * project file defines is the operator's (a shell export, or a host that set it after launch); when
+ * the project's value is the live one, only what the process was launched with stays the operator's,
+ * as {@link filterChildShellEnvInternal} restores it for child shells.
+ */
+export function operatorEnvValue(name: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
+	const live = env[name];
+	if (live === undefined) return undefined;
+	// A launch from the home directory reads the user's own `~/.env` as the project file; it is the operator's.
+	if (normalizePathForComparison(launchProjectDir) === normalizePathForComparison(homeDir)) return live;
+	if (!projectDotenvValues(name, env).has(live)) return live;
+	const snapshot = env === Bun.env || env === process.env ? launchEnvValues : undefined;
+	return snapshot?.get(name);
 }
 
 // Eagerly parse the user's $HOME/.env and the launch project's .env

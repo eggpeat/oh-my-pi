@@ -209,6 +209,8 @@ export interface SettingsOptions {
 	overrides?: Readonly<Record<string, unknown>>;
 	/** Extra config.yml-style overlays loaded after global/project settings */
 	configFiles?: string[];
+	/** Environment the `--config` / `PI_CONFIG_FILES` overlay list is read from; defaults to the process environment. */
+	overlayEnv?: NodeJS.ProcessEnv;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -961,7 +963,7 @@ export class Settings {
 		this.#cwd = path.normalize(options.cwd ?? getProjectDir());
 		this.#agentDir = path.normalize(options.agentDir ?? getAgentDir());
 		this.#configPath = options.inMemory ? null : path.join(this.#agentDir, MAIN_CONFIG_FILENAMES[0]);
-		this.#configFiles = configOverlayPaths(this.#cwd, options.configFiles);
+		this.#configFiles = configOverlayPaths(this.#cwd, options.configFiles, options.overlayEnv ?? process.env);
 		this.#persist = !options.inMemory && options.readOnly !== true;
 		if (!projection) liveSettingsInstances.add(new WeakRef(this));
 		if (options.overrides) this.#overrides = this.#overrideLayer(options.overrides);

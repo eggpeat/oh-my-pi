@@ -108,8 +108,8 @@ export function resolveProfileEnv(omp: string | undefined, pi: string | undefine
 	return normalizeProfileName(omp !== undefined ? omp : pi);
 }
 
-function getProfileFromEnv(): string | undefined {
-	return resolveProfileEnv(process.env.OMP_PROFILE, process.env.PI_PROFILE);
+function getProfileFromEnv(env: NodeJS.ProcessEnv = process.env): string | undefined {
+	return resolveProfileEnv(env.OMP_PROFILE, env.PI_PROFILE);
 }
 
 /**
@@ -120,27 +120,27 @@ function getProfileFromEnv(): string | undefined {
  * CLI re-validates the env (see `runCli` in coding-agent/src/cli.ts) so the
  * user still gets a clean "Invalid OMP profile" message.
  */
-function readProfileFromEnvSafe(): string | undefined {
+function readProfileFromEnvSafe(env: NodeJS.ProcessEnv = process.env): string | undefined {
 	try {
-		return getProfileFromEnv();
+		return getProfileFromEnv(env);
 	} catch {
 		return undefined;
 	}
 }
 
 /** Profile-independent config root (~/.omp), shared by every omp profile. */
-export function getBaseConfigRoot(): string {
-	return path.join(os.homedir(), getConfigDirName());
+export function getBaseConfigRoot(env: NodeJS.ProcessEnv = process.env): string {
+	return path.join(os.homedir(), getConfigDirName(env));
 }
 
-function getProfileConfigRoot(profile: string | undefined): string {
-	const root = getBaseConfigRoot();
+function getProfileConfigRoot(profile: string | undefined, env: NodeJS.ProcessEnv = process.env): string {
+	const root = getBaseConfigRoot(env);
 	return profile ? path.join(root, "profiles", profile) : root;
 }
 
-function readPiProfileFromEnvSafe(): string | undefined {
+function readPiProfileFromEnvSafe(env: NodeJS.ProcessEnv = process.env): string | undefined {
 	try {
-		return normalizeProfileName(process.env.PI_PROFILE);
+		return normalizeProfileName(env.PI_PROFILE);
 	} catch {
 		return undefined;
 	}
@@ -392,8 +392,8 @@ export function getSafeProjectCwd(dir?: string): string {
 }
 
 /** Get the config directory name relative to home (e.g. ".omp" or PI_CONFIG_DIR override). */
-export function getConfigDirName(): string {
-	return process.env.PI_CONFIG_DIR || CONFIG_DIR_NAME;
+export function getConfigDirName(env: NodeJS.ProcessEnv = process.env): string {
+	return env.PI_CONFIG_DIR || CONFIG_DIR_NAME;
 }
 
 // =============================================================================
@@ -435,9 +435,10 @@ class DirResolver {
 		cache: new Map(),
 	};
 
-	constructor(options: { agentDirOverride?: string; profile?: string } = {}) {
+	constructor(options: { agentDirOverride?: string; profile?: string; env?: NodeJS.ProcessEnv } = {}) {
+		const env = options.env ?? process.env;
 		const profile = normalizeProfileName(options.profile);
-		this.configRoot = getProfileConfigRoot(profile);
+		this.configRoot = getProfileConfigRoot(profile, env);
 
 		const defaultAgent = path.join(this.configRoot, "agent");
 		const agentDirOverride = profile ? undefined : options.agentDirOverride;
@@ -462,7 +463,7 @@ class DirResolver {
 		const xdgPlatform = process.platform === "linux" || process.platform === "darwin";
 		if (xdgPlatform && isDefault) {
 			const resolveIf = (envVar: string) => {
-				const value = process.env[envVar];
+				const value = env[envVar];
 				if (!value) return undefined;
 				try {
 					const appRoot = path.join(value, APP_NAME);
@@ -487,7 +488,7 @@ class DirResolver {
 		// (sockets, tokens), so there is no migration to protect.
 		const resolveBase = (envVar: string) => {
 			if (!xdgPlatform) return undefined;
-			const value = process.env[envVar];
+			const value = env[envVar];
 			if (!value) return undefined;
 			try {
 				const appRoot = path.join(value, APP_NAME);
@@ -507,7 +508,7 @@ class DirResolver {
 			state: xdgState ?? this.agentDir,
 			cache: xdgCache ?? this.agentDir,
 		};
-		const baseRoot = getBaseConfigRoot();
+		const baseRoot = getBaseConfigRoot(env);
 		this.baseRootDirs = {
 			data: resolveBase("XDG_DATA_HOME") ?? baseRoot,
 			state: resolveBase("XDG_STATE_HOME") ?? baseRoot,
@@ -573,10 +574,24 @@ let activeProfile = readProfileFromEnvSafe();
  * {@link resolvePreProfileAgentDir}). Shared by the module-load resolver and
  * {@link refreshDirsFromEnv} so both apply identical logic.
  */
-function resolveActiveAgentDirOverride(): string | undefined {
-	return activeProfile
+function agentDirOverrideFromEnv(profile: string | undefined, env: NodeJS.ProcessEnv): string | undefined {
+	return profile
 		? undefined
-		: resolvePreProfileAgentDir(undefined, process.env.PI_CODING_AGENT_DIR, readPiProfileFromEnvSafe());
+		: resolvePreProfileAgentDir(undefined, env.PI_CODING_AGENT_DIR, readPiProfileFromEnvSafe(env));
+}
+
+function resolveActiveAgentDirOverride(): string | undefined {
+	return agentDirOverrideFromEnv(activeProfile, process.env);
+}
+
+/**
+ * The agent dir `env` resolves to, without touching the live resolver or the process environment:
+ * an operator-only view for authority checks, built from an environment copy that leaves out what a
+ * project `.env` chose (`PI_CODING_AGENT_DIR`, `PI_CONFIG_DIR`, the profile names).
+ */
+export function resolveAgentDirFromEnv(env: NodeJS.ProcessEnv): string {
+	const profile = readProfileFromEnvSafe(env);
+	return new DirResolver({ agentDirOverride: agentDirOverrideFromEnv(profile, env), profile, env }).agentDir;
 }
 
 let dirs = new DirResolver({
