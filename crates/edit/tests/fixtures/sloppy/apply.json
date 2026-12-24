@@ -1416,6 +1416,20 @@
    }
   },
   {
+   "name": "strips diff row prefixes when a space-prefixed Find matches only after normalization",
+   "files": {
+    "example.py": "FIRST = 1\nSECOND = 2\n"
+   },
+   "args": {
+    "input": "@@:open example.py\n@@:find\n FIRST = 1\n SECOND = 2\n@@:rep\n FIRST = 1\n+ADDED = 3\n SECOND = 2\n"
+   },
+   "expect": {
+    "files": {
+     "example.py": "FIRST = 1\nADDED = 3\nSECOND = 2\n"
+    }
+   }
+  },
+  {
    "name": "keeps Markdown list rows that look like diff rows",
    "files": {
     "a.md": "# Title\n- item one\n- item two\n"

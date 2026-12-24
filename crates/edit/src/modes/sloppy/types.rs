@@ -154,6 +154,9 @@ pub struct Candidate {
 	pub literal_gaps: bool,
 	/// Located by the fuzzy tier: the file text differs from the Find's.
 	pub fuzzy:        bool,
+	/// Located verbatim in the source text (`MatchMode::Raw`), not after
+	/// normalization or fuzzy matching.
+	pub raw:          bool,
 }
 
 impl Candidate {
@@ -165,6 +168,7 @@ impl Candidate {
 			tuple: Vec::new(),
 			literal_gaps: false,
 			fuzzy: false,
+			raw: true,
 		}
 	}
 }

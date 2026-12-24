@@ -662,6 +662,7 @@ fn collect_candidates(
 						.literal_indices
 						.iter()
 						.any(|index| self.chosen[index].distance > 0),
+					raw: self.mode == MatchMode::Raw,
 				};
 				if !self.candidates.iter().any(|existing| {
 					existing.start == candidate.start
@@ -1092,6 +1093,7 @@ fn locate(
 							tuple:        vec![occurrence.start],
 							literal_gaps: true,
 							fuzzy:        false,
+							raw:          false,
 						}
 					})
 					.collect::<Vec<_>>();
@@ -1592,8 +1594,8 @@ fn plan_operations(
 		let mut operation = Cow::Borrowed(&operations[index]);
 		let mut located = locate_operation(&haystack, &operation, number, path);
 		// A diff-shaped operation whose prefixed rows the file does not hold
-		// exactly may have its `-`/`+`/` ` prefixes stripped.
-		let exact = matches!(&located, Ok((_, candidates)) if candidates.iter().all(|c| !c.fuzzy));
+		// verbatim may have its `-`/`+`/` ` prefixes stripped.
+		let exact = matches!(&located, Ok((_, candidates)) if candidates.iter().all(|c| c.raw));
 		if !exact
 			&& let Some(unprefixed) = diff_unprefixed(&operation)
 			&& let Ok(found) = locate_operation(&haystack, &unprefixed, number, path)
@@ -1725,6 +1727,7 @@ fn verbatim_ellipses(
 			tuple:        vec![occurrence.start],
 			literal_gaps: true,
 			fuzzy:        false,
+			raw:          true,
 		})
 		.collect();
 	Some(
