@@ -354,15 +354,7 @@ function resolveBareForRequire(
 			return { resolved: manifestResolved, direct: true };
 		}
 	}
-	try {
-		return { resolved: req.resolve(id, options), direct: false };
-	} catch (error) {
-		if (mode === "source") {
-			const manifestResolved = resolveInstalledPackageModule(id, baseDir, "require");
-			if (manifestResolved) return { resolved: manifestResolved, direct: true };
-		}
-		throw error;
-	}
+	return { resolved: req.resolve(id, options), direct: false };
 }
 
 function buildRequire(fromPath: string, packageRoot: string | undefined): NodeJS.Require {
@@ -450,21 +442,18 @@ function resolveBareSpecifierWithinProject(source: string, baseDir: string): str
 			resolved = Bun.resolveSync(source, baseDir);
 		} catch (error) {
 			if (!String(error).includes("Cannot find package")) throw error;
-			if (mode === "source") resolved = resolveInstalledPackageModule(source, baseDir, "import");
-			if (resolved === undefined) {
-				// A compiled binary reports the same failure for an installed package whose
-				// manifest points its entry at a nested file: its resolver only finds a root
-				// `index.js`, so the cached-listing message would be wrong.
-				if (mode === "compiled") throw error;
-				const installed = findInstalledPackageDir(source, baseDir);
-				if (!installed) throw error;
-				// Bun caches node_modules listings per process: a package installed after this worker
-				// first looked there stays invisible to it until the worker restarts.
-				throw new Error(
-					`${error instanceof Error ? error.message : String(error)}\n${installed} exists on disk but was installed after this JS worker first resolved packages there; rerun the cell with reset: true to load it.`,
-					{ cause: error },
-				);
-			}
+			// A compiled binary reports the same failure for an installed package whose
+			// manifest points its entry at a nested file: its resolver only finds a root
+			// `index.js`, so the cached-listing message would be wrong.
+			if (mode === "compiled") throw error;
+			const installed = findInstalledPackageDir(source, baseDir);
+			if (!installed) throw error;
+			// Bun caches node_modules listings per process: a package installed after this worker
+			// first looked there stays invisible to it until the worker restarts.
+			throw new Error(
+				`${error instanceof Error ? error.message : String(error)}\n${installed} exists on disk but was installed after this JS worker first resolved packages there; rerun the cell with reset: true to load it.`,
+				{ cause: error },
+			);
 		}
 	}
 	if (!path.isAbsolute(resolved)) {

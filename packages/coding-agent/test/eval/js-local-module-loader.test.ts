@@ -35,27 +35,6 @@ async function installPackage(
 }
 
 describe("LocalModuleLoader bare package resolution", () => {
-	it("resolves a package whose manifest points its entry at a nested file", async () => {
-		const root = await project();
-		await installPackage(
-			root,
-			"plain-dep",
-			{ type: "module", exports: { ".": { import: "./dist/index.js" } }, main: "./dist/index.js" },
-			{ "dist/index.js": "export const value = 1;\n" },
-		);
-		// Stand in for the compiled-binary resolver, which only finds a root `index.js`.
-		spyOn(utilsEnv, "isCompiledBinary").mockReturnValue(false);
-		spyOn(Bun, "resolveSync").mockImplementation(() => {
-			throw new Error(`Cannot find package 'plain-dep' imported from ${root}`);
-		});
-		const loader = new LocalModuleLoader("nested-entry");
-
-		await expect(loader.resolveForRun(root, "plain-dep")).resolves.toEqual({
-			mode: "external",
-			target: pathToFileURL(path.join(root, "node_modules/plain-dep/dist/index.js")).href,
-		});
-	});
-
 	it("prefers the manifest entry over a root index.js the compiled resolver finds", async () => {
 		const root = await project();
 		await installPackage(
@@ -329,19 +308,5 @@ describe("LocalModuleLoader bare package resolution", () => {
 			},
 			noExecResolved: noExecIndex,
 		});
-	});
-
-	it("requires a package whose manifest points its entry at a nested file", async () => {
-		const root = await project();
-		await installPackage(
-			root,
-			"plain-dep",
-			{ exports: { ".": { require: "./dist/index.js" } }, main: "./dist/index.js" },
-			{ "dist/index.js": "module.exports = { value: 1 };\n" },
-		);
-		const require = new LocalModuleLoader("require-entry").requireForFile(undefined, root);
-
-		expect(require.resolve("plain-dep")).toBe(path.join(root, "node_modules/plain-dep/dist/index.js"));
-		expect(require("plain-dep")).toEqual({ value: 1 });
 	});
 });
