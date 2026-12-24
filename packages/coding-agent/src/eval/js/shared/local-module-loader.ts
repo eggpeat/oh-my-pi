@@ -3,6 +3,7 @@ import { createRequire, isBuiltin } from "node:module";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as vm from "node:vm";
+import { stripWindowsExtendedLengthPathPrefix } from "@oh-my-pi/pi-utils/path";
 import {
 	findInstalledPackageDir,
 	isBareSpecifier,
@@ -517,11 +518,11 @@ function isManagedLocalModulePath(target: string): boolean {
 	return (
 		path.isAbsolute(target) &&
 		LOCAL_MODULE_EXTENSIONS.has(path.extname(target)) &&
-		!target.includes(`${path.sep}node_modules${path.sep}`)
+		!target.replaceAll("\\", "/").includes("/node_modules/")
 	);
 }
 
 function normalizeImportTarget(target: string): string {
-	if (path.isAbsolute(target)) return pathToFileURL(target).href;
+	if (path.isAbsolute(target)) return pathToFileURL(stripWindowsExtendedLengthPathPrefix(target)).href;
 	return target;
 }

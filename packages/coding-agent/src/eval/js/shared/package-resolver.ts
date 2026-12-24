@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseBabel, type ParserPlugin } from "@babel/parser";
 import { isCompiledBinary } from "@oh-my-pi/pi-utils/env";
+import { stripWindowsExtendedLengthPathPrefix } from "@oh-my-pi/pi-utils/path";
 import {
 	isBareSpecifier,
 	isLocalPathSpecifier,
@@ -12,11 +13,10 @@ import {
 } from "@oh-my-pi/pi-utils/package-resolution";
 
 let installed = false;
-let bunResolutionOnly = false;
 let resolvingPackageFile = false;
 
-/** `compiled` reads installed manifests first, `source` only after Bun misses, `bun` never. */
-export type PackageResolutionMode = "compiled" | "source" | "bun";
+/** `compiled` reads installed manifests first; `source` only after Bun misses. */
+export type PackageResolutionMode = "compiled" | "source";
 
 type PreparedKind = "plain" | "esm" | "cjs";
 
@@ -35,7 +35,6 @@ const hookedPaths = new Set<string>();
 const transpilers = new Map<Bun.Loader, Bun.Transpiler>();
 
 const SOURCE_EXTENSIONS = /\.(?:mjs|cjs|jsx|mts|cts|tsx|js|ts)$/;
-const NODE_MODULES_SEGMENT = `${path.sep}node_modules${path.sep}`;
 
 interface AstNode {
 	type: string;
@@ -81,25 +80,34 @@ function filesystemPath(specifier: string): string | undefined {
 	}
 	const query = filename.indexOf("?");
 	if (query !== -1) filename = filename.slice(0, query);
-	if (!path.isAbsolute(filename) || filename.includes("$bunfs")) return undefined;
-	return filename;
+	const clean = stripWindowsExtendedLengthPathPrefix(filename);
+	if (!path.isAbsolute(clean) || clean.includes("$bunfs") || clean.includes("~BUN")) return undefined;
+	return clean;
 }
 
 function realpathOrSelf(filePath: string): string {
 	try {
-		return fs.realpathSync(filePath);
+		return stripWindowsExtendedLengthPathPrefix(fs.realpathSync(filePath));
 	} catch {
-		return filePath;
+		return stripWindowsExtendedLengthPathPrefix(filePath);
 	}
 }
 
+/** Map key tolerant of Windows separator and casing differences in Bun hook paths. */
+function pathKey(filePath: string): string {
+	const stripped = stripWindowsExtendedLengthPathPrefix(filePath);
+	return process.platform === "win32" ? stripped.replaceAll("\\", "/").toLowerCase() : stripped;
+}
+
 function isInstalledPackageFile(filename: string): boolean {
-	return filename.includes(NODE_MODULES_SEGMENT);
+	return /[/\\]node_modules[/\\]/.test(filename);
 }
 
 function isKnownPackageFile(filename: string): boolean {
 	return (
-		isInstalledPackageFile(filename) || preparedFiles.has(filename) || preparedFiles.has(realpathOrSelf(filename))
+		isInstalledPackageFile(filename) ||
+		preparedFiles.has(pathKey(filename)) ||
+		preparedFiles.has(pathKey(realpathOrSelf(filename)))
 	);
 }
 
@@ -197,7 +205,7 @@ function stringLiteralRange(node: AstNode | null): { specifier: string; start: n
 }
 
 function specifierText(resolved: string): string {
-	return JSON.stringify(resolved.replaceAll("\\", "/"));
+	return JSON.stringify(stripWindowsExtendedLengthPathPrefix(resolved).replaceAll("\\", "/"));
 }
 
 function resolveRelativeSpecifier(specifier: string, importerPath: string): string | null {
@@ -586,11 +594,11 @@ function registerLoadHook(
 	paths: readonly string[],
 	onLoad: (args: Bun.OnLoadArgs) => Bun.OnLoadResult,
 ): void {
-	const newPaths = paths.filter(candidate => !hookedPaths.has(candidate));
+	const newPaths = paths.filter(candidate => !hookedPaths.has(pathKey(candidate)));
 	if (newPaths.length === 0) return;
-	for (const candidate of newPaths) hookedPaths.add(candidate);
-	const alternation = newPaths.map(candidate => RegExp.escape(candidate)).join("|");
-	const filter = new RegExp(`^(?:${alternation})$`);
+	for (const candidate of newPaths) hookedPaths.add(pathKey(candidate));
+	const alternation = newPaths.map(pathFilterPattern).join("|");
+	const filter = new RegExp(`^(?:${alternation})$`, process.platform === "win32" ? "i" : "");
 	Bun.plugin({
 		name: `omp:eval-js-pkg-${kind}:${Bun.hash(newPaths.join("\0")).toString(36)}`,
 		setup(build) {
@@ -599,9 +607,19 @@ function registerLoadHook(
 	});
 }
 
+/** Exact-path regex source accepting either Windows slash direction for a file path. */
+function pathFilterPattern(filePath: string): string {
+	const windows = process.platform === "win32";
+	let pattern = "";
+	for (const char of stripWindowsExtendedLengthPathPrefix(filePath)) {
+		pattern += char === "/" || (windows && char === "\\") ? "[/\\\\]" : RegExp.escape(char);
+	}
+	return pattern;
+}
+
 function evaluateCompiledCommonJs(modulePath: string): unknown {
 	const realPath = realpathOrSelf(modulePath);
-	const definition = cjsDefinitions.get(modulePath) ?? cjsDefinitions.get(realPath);
+	const definition = cjsDefinitions.get(pathKey(modulePath)) ?? cjsDefinitions.get(pathKey(realPath));
 	if (!definition) {
 		throw new Error(`Missing compiled CommonJS package definition: ${modulePath}`);
 	}
@@ -683,8 +701,8 @@ function ensureCompiledRequireRegistered(): void {
 ensureCompiledRequireRegistered();
 
 function recordPrepared(filePath: string, realPath: string, kind: PreparedKind): PreparedKind {
-	preparedFiles.set(filePath, kind);
-	preparedFiles.set(realPath, kind);
+	preparedFiles.set(pathKey(filePath), kind);
+	preparedFiles.set(pathKey(realPath), kind);
 	return kind;
 }
 
@@ -692,7 +710,7 @@ function preparePackageFile(filename: string): PreparedKind {
 	const filePath = filesystemPath(filename);
 	if (!filePath || !SOURCE_EXTENSIONS.test(filePath)) return "plain";
 	const realPath = realpathOrSelf(filePath);
-	const cached = preparedFiles.get(filePath) ?? preparedFiles.get(realPath);
+	const cached = preparedFiles.get(pathKey(filePath)) ?? preparedFiles.get(pathKey(realPath));
 	if (cached) return cached;
 	if (visitingFiles.has(realPath)) return "plain";
 
@@ -723,9 +741,9 @@ function preparePackageFile(filename: string): PreparedKind {
 
 		if (isModule) {
 			const loader = bunLoaderForPath(realPath);
-			for (const entry of paths) esmSources.set(entry, rewritten);
+			for (const entry of paths) esmSources.set(pathKey(entry), rewritten);
 			registerLoadHook("esm", paths, args => {
-				const contents = esmSources.get(args.path) ?? esmSources.get(realpathOrSelf(args.path)) ?? rewritten;
+				const contents = esmSources.get(pathKey(args.path)) ?? rewritten;
 				return { contents, loader };
 			});
 			return recordPrepared(filePath, realPath, "esm");
@@ -736,7 +754,7 @@ function preparePackageFile(filename: string): PreparedKind {
 			dirname: path.dirname(realPath),
 			source: compileCommonJsSource(rewritten, realPath),
 		};
-		for (const entry of paths) cjsDefinitions.set(entry, definition);
+		for (const entry of paths) cjsDefinitions.set(pathKey(entry), definition);
 		registerLoadHook("cjs", paths, args => {
 			return { exports: toModuleNamespace(evaluateCompiledCommonJs(args.path)), loader: "object" };
 		});
@@ -768,20 +786,16 @@ export function requireCompiledPackageTarget(req: NodeJS.Require, resolved: stri
 	const filePath = filesystemPath(resolved);
 	if (!filePath || !SOURCE_EXTENSIONS.test(filePath)) return req(resolved);
 	const realPath = realpathOrSelf(filePath);
-	const kind = isKnownPackageFile(filePath) ? preparePackageFile(filePath) : (preparedFiles.get(realPath) ?? "plain");
+	const kind = isKnownPackageFile(filePath)
+		? preparePackageFile(filePath)
+		: (preparedFiles.get(pathKey(realPath)) ?? "plain");
 	if (kind === "cjs") return evaluateCompiledCommonJs(realPath);
 	return req(resolved);
 }
 
 /** How this process resolves bare packages. */
 export function packageResolutionMode(): PackageResolutionMode {
-	if (bunResolutionOnly) return "bun";
 	return isCompiledBinary() ? "compiled" : "source";
-}
-
-/** Leave bare package resolution in this process to Bun alone. */
-export function useBunPackageResolution(): void {
-	bunResolutionOnly = true;
 }
 
 /**

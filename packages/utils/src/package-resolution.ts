@@ -232,10 +232,14 @@ export function isLocalPathSpecifier(source: string): boolean {
 	return (
 		source.startsWith("./") ||
 		source.startsWith("../") ||
+		source.startsWith(".\\") ||
+		source.startsWith("..\\") ||
 		source === "." ||
 		source === ".." ||
 		source.startsWith("/") ||
+		source.startsWith("\\") ||
 		source.startsWith("~/") ||
+		source.startsWith("~\\") ||
 		/^[a-zA-Z]:[\\/]/.test(source)
 	);
 }

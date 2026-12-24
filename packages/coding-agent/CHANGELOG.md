@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed JavaScript eval imports of packages whose `package.json` points `exports` or `main` at a nested entry instead of a root `index.js` in compiled Linux and macOS binaries ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- Fixed JavaScript eval imports of packages whose `package.json` points `exports` or `main` at a nested entry instead of a root `index.js` in compiled binaries ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.8.2] - 2026-12-18
 
