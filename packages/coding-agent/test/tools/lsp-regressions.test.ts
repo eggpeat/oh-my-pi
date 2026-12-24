@@ -817,9 +817,14 @@ describe("lsp regressions", () => {
 	it("sends only diagnostics on the requested line to code actions and applies that line's fix", async () => {
 		const targetPath = path.join(cwd, "lines.ts");
 		const lines = Array.from({ length: 20 }, (_, index) => `const value${index + 1} = ${index + 1};`);
+		lines[19] = `  ${lines[19]}`;
 		await Bun.write(targetPath, `${lines.join("\n")}\n`);
 		const early = diag("unused value", 1);
-		const late = diag("unused value", 19);
+		const late: Diagnostic = {
+			range: { start: { line: 19, character: 2 }, end: { line: 19, character: 8 } },
+			message: "unused value",
+			severity: 1,
+		};
 		const server = quickFixServer(
 			() => "Remove unused value",
 			() => "let ",
@@ -834,14 +839,14 @@ describe("lsp regressions", () => {
 		expect(requests.length).toBeGreaterThan(0);
 		for (const request of requests) {
 			expect(request.range).toEqual({
-				start: { line: 19, character: 0 },
+				start: { line: 19, character: 2 },
 				end: { line: 19, character: lines[19].length },
 			});
 			expect(request.context.diagnostics).toEqual([late]);
 		}
 		const updated = (await Bun.file(targetPath).text()).split("\n");
 		expect(updated[1]).toBe("const value2 = 2;");
-		expect(updated[19]).toBe("let value20 = 20;");
+		expect(updated[19]).toBe("  let value20 = 20;");
 	});
 
 	it("keeps every diagnostic for a code actions request with no line or symbol", async () => {

@@ -118,7 +118,7 @@ import {
 	formatWorkspaceEdit,
 	mergeCodeActions,
 	parseSymbolSpec,
-	readLineLength,
+	readLineBounds,
 	resolveDiagnosticTargets,
 	resolveSymbolColumn,
 	symbolKindToIcon,
@@ -1591,17 +1591,14 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 					? await findSymbolInFile(targetFile, symbol)
 					: undefined;
 			const resolvedLine = located?.line ?? line ?? 1;
-			const lineRangeEnd =
+			const lineBounds =
 				action === "code_actions" && line !== undefined && !symbol && targetFile
-					? await readLineLength(targetFile, resolvedLine)
+					? await readLineBounds(targetFile, resolvedLine)
 					: undefined;
 			const resolvedCharacter =
 				located?.character ??
-				(lineRangeEnd !== undefined
-					? 0
-					: targetFile
-						? await resolveSymbolColumn(targetFile, resolvedLine, symbol)
-						: 0);
+				lineBounds?.start ??
+				(targetFile ? await resolveSymbolColumn(targetFile, resolvedLine, symbol) : 0);
 			const position = { line: resolvedLine - 1, character: resolvedCharacter };
 			const symbolName = symbol ? parseSymbolSpec(symbol).symbol : undefined;
 
@@ -1836,10 +1833,10 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						line === undefined && !symbol ? undefined : symbol ? position : { line: position.line },
 					);
 					const requestRange =
-						lineRangeEnd !== undefined
+						lineBounds !== undefined
 							? {
-									start: { line: position.line, character: 0 },
-									end: { line: position.line, character: lineRangeEnd },
+									start: { line: position.line, character: lineBounds.start },
+									end: { line: position.line, character: lineBounds.end },
 								}
 							: { start: position, end: position };
 					const requestActions = async (only: string[] | undefined) => {

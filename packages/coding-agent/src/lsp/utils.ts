@@ -697,8 +697,8 @@ export async function resolveSymbolColumn(filePath: string, line: number, symbol
 	}
 }
 
-/** Return the UTF-16 length of 1-indexed `line` in `filePath`, excluding any line terminator. */
-export async function readLineLength(filePath: string, line: number): Promise<number> {
+/** Return the first non-whitespace column and UTF-16 end column of 1-indexed `line`, excluding its terminator. */
+export async function readLineBounds(filePath: string, line: number): Promise<{ start: number; end: number }> {
 	const lineNumber = Math.max(1, line);
 	let fileText: string;
 	try {
@@ -712,12 +712,14 @@ export async function readLineLength(filePath: string, line: number): Promise<nu
 	let start = 0;
 	for (let current = 1; current < lineNumber; current++) {
 		const newline = fileText.indexOf("\n", start);
-		if (newline === -1) return 0;
+		if (newline === -1) return { start: 0, end: 0 };
 		start = newline + 1;
 	}
 	const end = fileText.indexOf("\n", start);
 	const rawEnd = end === -1 ? fileText.length : end;
-	return rawEnd > start && fileText.charCodeAt(rawEnd - 1) === 13 ? rawEnd - start - 1 : rawEnd - start;
+	const lineEnd = rawEnd > start && fileText.charCodeAt(rawEnd - 1) === 13 ? rawEnd - 1 : rawEnd;
+	const lineText = fileText.slice(start, lineEnd);
+	return { start: firstNonWhitespaceColumn(lineText), end: lineText.length };
 }
 
 /**
