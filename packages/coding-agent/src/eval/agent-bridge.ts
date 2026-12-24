@@ -213,6 +213,8 @@ export interface EvalAgentBridgeOptions {
 export interface EvalAgentHandleResult {
 	id: string;
 	agent: string;
+	/** Actual async job id when registration suffixed it to avoid colliding with an active job row. */
+	jobId?: string;
 	generation?: number;
 }
 
@@ -363,7 +365,7 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 		}
 		const id = await reserveStructuredSubagentId(options.session, { label: parsed.label });
 		const ownerId = options.session.getAgentId?.() ?? MAIN_AGENT_ID;
-		manager.register(
+		const jobId = manager.register(
 			"task",
 			id,
 			async ({ signal, reportProgress, markRunning }) => {
@@ -402,13 +404,14 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 			},
 			{ id, agentId: id, ownerId },
 		);
-		const registeredJob = manager.getJob(id);
+		const registeredJob = manager.getJob(jobId);
 		if (registeredJob) {
-			retainAgentHandleJob(ownerId, id, manager, registeredJob);
+			retainAgentHandleJob(ownerId, jobId, manager, registeredJob);
 		}
 		return {
 			id,
 			agent: policy.agentName,
+			...(jobId !== id ? { jobId } : {}),
 			...(registeredJob ? { generation: registeredJob.generation } : {}),
 		};
 	} catch (error) {

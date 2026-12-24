@@ -2,7 +2,7 @@ import { afterEach, expect, test, vi } from "bun:test";
 import { AsyncJobManager } from "../../src/async";
 import { Settings } from "../../src/config/settings";
 import { getAgentHandleSnapshot, runEvalAgent } from "../../src/eval/agent-bridge";
-import { runEvalWait } from "../../src/eval/handle-bridge";
+import { runEvalCancel, runEvalWait } from "../../src/eval/handle-bridge";
 import * as taskDiscovery from "../../src/task/discovery";
 import * as taskExecutor from "../../src/task/executor";
 import type { SingleResult } from "../../src/task/task-details";
@@ -648,4 +648,117 @@ test("runEvalWait drops only the matched generation's queued delivery when two e
 	vi.advanceTimersByTime(1_000);
 	await draining;
 	expect(deliveries).toEqual([{ jobId: "first", text: "turn-2" }]);
+});
+
+test("runEvalAgent uses the registered job id when a follow-up already holds the reserved agent name", async () => {
+	vi.spyOn(taskDiscovery, "discoverAgents").mockResolvedValue({
+		agents: [{ name: "task", description: "Task agent", systemPrompt: "Handle task", source: "bundled" }],
+		projectAgentsDir: null,
+	});
+	const releaseFollowUp = Promise.withResolvers<string>();
+	const releaseSecond = Promise.withResolvers<SingleResult>();
+	const firstStarted = Promise.withResolvers<void>();
+	vi.spyOn(taskExecutor, "runSubprocess").mockImplementation(async options => {
+		if (options.assignment === "first") {
+			firstStarted.resolve();
+			return {
+				index: 0,
+				id: options.id,
+				agent: "task",
+				agentSource: "bundled",
+				task: "first",
+				exitCode: 0,
+				output: "turn-1",
+				stderr: "",
+				truncated: false,
+				durationMs: 1,
+				tokens: 0,
+				requests: 0,
+			};
+		}
+		const onAbort = () =>
+			releaseSecond.resolve({
+				index: 0,
+				id: options.id,
+				agent: "task",
+				agentSource: "bundled",
+				task: "second",
+				exitCode: 1,
+				output: "",
+				stderr: "",
+				truncated: false,
+				durationMs: 1,
+				tokens: 0,
+				requests: 0,
+				aborted: true,
+				abortReason: "Cancelled by eval handle",
+			});
+		if (options.signal?.aborted) onAbort();
+		else options.signal?.addEventListener("abort", onAbort, { once: true });
+		try {
+			return await releaseSecond.promise;
+		} finally {
+			options.signal?.removeEventListener("abort", onAbort);
+		}
+	});
+
+	const manager = new AsyncJobManager({});
+	managers.push(manager);
+	const session = {
+		cwd: "/tmp",
+		hasUI: false,
+		settings: Settings.isolated(),
+		asyncJobManager: manager,
+		getAgentId: () => "Main",
+		getSessionSpawns: () => "*",
+		getSessionFile: () => null,
+	} as unknown as ToolSession;
+
+	try {
+		// First helper reserves agent name "Review" and keeps its job row listed; its follow-up gets job id "Review-2".
+		const first = await runEvalAgent({ prompt: "first", label: "Review" }, { session });
+		expect(first.id).toBe("Review");
+		await firstStarted.promise;
+		const followUpJobId = manager.register("task", "Review", () => releaseFollowUp.promise, {
+			id: "Review",
+			ownerId: "Main",
+			agentId: "Review",
+		});
+		expect(followUpJobId).toBe("Review-2");
+		const followUpJob = manager.getJob(followUpJobId)!;
+
+		// A second helper labelled "Review" reserves agent name "Review-2", so its job id becomes "Review-2-2".
+		const handle = await runEvalAgent({ prompt: "second", label: "Review" }, { session });
+		expect(handle.id).toBe("Review-2");
+		expect(handle.jobId).toBe("Review-2-2");
+		expect(handle.generation).toBe(manager.getJob("Review-2-2")!.generation);
+		expect(handle.generation).not.toBe(followUpJob.generation);
+
+		expect(
+			runEvalCancel(
+				{ item: { kind: "agent", id: handle.jobId ?? handle.id, generation: handle.generation } },
+				{ session },
+			),
+		).toEqual({ cancelled: true });
+		expect(manager.getJob("Review-2")?.status).toBe("running");
+		expect(manager.getJob("Review-2-2")?.status).toBe("cancelled");
+	} finally {
+		releaseFollowUp.resolve("turn-2");
+		releaseSecond.resolve({
+			index: 0,
+			id: "Review-2",
+			agent: "task",
+			agentSource: "bundled",
+			task: "second",
+			exitCode: 1,
+			output: "",
+			stderr: "",
+			truncated: false,
+			durationMs: 1,
+			tokens: 0,
+			requests: 0,
+			aborted: true,
+			abortReason: "Cancelled by eval handle",
+		});
+	}
 });

@@ -542,4 +542,60 @@ describe("python prelude", () => {
 			}
 		}
 	});
+
+	it("controls the registered jobId while keeping the agent name for handle links and messages", async () => {
+		const manager = new AsyncJobManager({});
+		try {
+			const session = { asyncJobManager: manager, getAgentId: () => "Main" } as Partial<ToolSession> as ToolSession;
+			const releaseFollowUp = Promise.withResolvers<string>();
+			const releaseSecond = Promise.withResolvers<string>();
+			manager.register("task", "Review", () => releaseFollowUp.promise, {
+				id: "Review-2",
+				ownerId: "Main",
+				agentId: "Review",
+			});
+			const secondJobId = manager.register("task", "Review-2", () => releaseSecond.promise, {
+				id: "Review-2",
+				ownerId: "Main",
+				agentId: "Review-2",
+			});
+			expect(secondJobId).toBe("Review-2-2");
+			const secondGen = manager.getJob(secondJobId)!.generation;
+			const messages: Array<Record<string, unknown>> = [];
+
+			const { output } = await withBridge(
+				[
+					'h = agent("second", label="Review")',
+					'h.send("note")',
+					"cancelled = h.cancel()",
+					'print(json.dumps({"id": h.id, "handle": h.handle, "cancelled": cancelled, "status": h.status}))',
+				].join("\n"),
+				request => {
+					if (request.name === "__agent__") {
+						return { id: "Review-2", agent: "task", jobId: secondJobId, generation: secondGen };
+					}
+					if (request.name === "__status__") return runEvalStatus(request.args, { session });
+					if (request.name === "__cancel__") return runEvalCancel(request.args, { session });
+					if (request.name === "write") {
+						messages.push(request.args);
+						return { text: "sent" };
+					}
+					throw new Error(`unexpected bridge call: ${request.name}`);
+				},
+			);
+			expect(JSON.parse(output.trim())).toEqual({
+				id: "Review-2",
+				handle: "agent://Review-2",
+				cancelled: true,
+				status: "cancelled",
+			});
+			expect(messages).toEqual([{ path: "agent://Review-2", content: "note", i: "Messaging agent" }]);
+			expect(manager.getJob("Review-2")?.status).toBe("running");
+			expect(manager.getJob("Review-2-2")?.status).toBe("cancelled");
+			releaseSecond.resolve("stopped");
+			releaseFollowUp.resolve("follow-up-done");
+		} finally {
+			await manager.dispose();
+		}
+	});
 });

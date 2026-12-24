@@ -264,19 +264,21 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 	};
 
 	class EvalHandle {
-		constructor(kind, id, schema, generation) {
+		constructor(kind, id, schema, generation, jobId) {
 			this.kind = kind;
 			this.id = id;
 			this._schema = schema;
 			this._result = HANDLE_UNSET;
 			this._error = HANDLE_UNSET;
 			this._generation = Number.isInteger(generation) && generation >= 0 ? generation : undefined;
+			this._jobId = typeof jobId === "string" && jobId.length > 0 ? jobId : undefined;
 		}
 
 		_ref() {
+			const id = this._jobId ?? this.id;
 			return this._generation === undefined
-				? { kind: this.kind, id: this.id }
-				: { kind: this.kind, id: this.id, generation: this._generation };
+				? { kind: this.kind, id }
+				: { kind: this.kind, id, generation: this._generation };
 		}
 
 		async status() {
@@ -306,8 +308,8 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 	}
 
 	class AgentHandle extends EvalHandle {
-		constructor(id, agentName, schema, generation) {
-			super("agent", id, schema, generation);
+		constructor(id, agentName, schema, generation, jobId) {
+			super("agent", id, schema, generation, jobId);
 			this.agent = agentName;
 			this.handle = `agent://${id}`;
 		}
@@ -668,7 +670,7 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 			);
 			const result = await globalThis.__omp_call_tool__("__agent__", { prompt, ...options });
 			if (!result || typeof result.id !== "string") throw new Error("agent() did not return a handle");
-			return new AgentHandle(result.id, result.agent, options.schema, result.generation);
+			return new AgentHandle(result.id, result.agent, options.schema, result.generation, result.jobId);
 		})();
 		return new PendingHandle(promise);
 	};

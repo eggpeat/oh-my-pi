@@ -724,19 +724,20 @@ if "__omp_prelude_loaded__" not in globals():
     class _Handle:
         """Shared process-local agent/completion handle behavior."""
 
-        __slots__ = ("id", "_schema", "_result", "_error", "_generation")
+        __slots__ = ("id", "_schema", "_result", "_error", "_generation", "_job_id")
 
         kind = ""
 
-        def __init__(self, id, schema=None, generation=None):
+        def __init__(self, id, schema=None, generation=None, job_id=None):
             self.id = id
             self._schema = schema
             self._result = _HANDLE_UNSET
             self._error = _HANDLE_UNSET
             self._generation = generation if type(generation) is int and generation >= 0 else None
+            self._job_id = job_id if isinstance(job_id, str) and job_id else None
 
         def _ref(self):
-            item = {"kind": self.kind, "id": self.id}
+            item = {"kind": self.kind, "id": self._job_id or self.id}
             if self._generation is not None:
                 item["generation"] = self._generation
             return item
@@ -777,8 +778,8 @@ if "__omp_prelude_loaded__" not in globals():
         __slots__ = ("agent", "handle")
         kind = "agent"
 
-        def __init__(self, id, agent, schema=None, generation=None):
-            super().__init__(id, schema, generation)
+        def __init__(self, id, agent, schema=None, generation=None, job_id=None):
+            super().__init__(id, schema, generation, job_id)
             self.agent = agent
             self.handle = f"agent://{id}"
 
@@ -1123,7 +1124,13 @@ if "__omp_prelude_loaded__" not in globals():
         result = _bridge_call("__agent__", args)
         if not isinstance(result, dict) or not isinstance(result.get("id"), str):
             raise RuntimeError("agent() did not return a handle")
-        return AgentHandle(result["id"], result.get("agent"), schema, result.get("generation"))
+        return AgentHandle(
+            result["id"],
+            result.get("agent"),
+            schema,
+            result.get("generation"),
+            result.get("jobId"),
+        )
 
     class WorkPool:
         """Pool of keep-alive subagents fed through the host workpool bridge."""

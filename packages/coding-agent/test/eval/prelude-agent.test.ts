@@ -369,6 +369,54 @@ describe("eval js wait() timeout (issue #12549)", () => {
 			}
 		},
 	);
+
+	it("controls the registered jobId while keeping the agent name for handle links and messages", async () => {
+		const manager = new AsyncJobManager({});
+		try {
+			const session = { asyncJobManager: manager, getAgentId: () => "Main" } as Partial<ToolSession> as ToolSession;
+			const releaseFollowUp = Promise.withResolvers<string>();
+			const releaseSecond = Promise.withResolvers<string>();
+			manager.register("task", "Review", () => releaseFollowUp.promise, {
+				id: "Review-2",
+				ownerId: "Main",
+				agentId: "Review",
+			});
+			const secondJobId = manager.register("task", "Review-2", () => releaseSecond.promise, {
+				id: "Review-2",
+				ownerId: "Main",
+				agentId: "Review-2",
+			});
+			expect(secondJobId).toBe("Review-2-2");
+			const secondGen = manager.getJob(secondJobId)!.generation;
+			const messages: Array<Record<string, unknown>> = [];
+
+			const { run } = prelude({
+				__agent__: () => ({ id: "Review-2", agent: "task", jobId: secondJobId, generation: secondGen }),
+				__status__: args => runEvalStatus(args, { session }),
+				__cancel__: args => runEvalCancel(args, { session }),
+				__wait__: args => runEvalWait(args, { session }),
+				write: args => {
+					messages.push(args);
+					return { text: "sent" };
+				},
+			});
+
+			const summary = await run(`(async () => {
+				const h = await agent("second", { label: "Review" });
+				await h.send("note");
+				const cancelled = await h.cancel();
+				return { id: h.id, handle: h.handle, cancelled, status: await h.status() };
+			})()`);
+			expect(summary).toEqual({ id: "Review-2", handle: "agent://Review-2", cancelled: true, status: "cancelled" });
+			expect(messages).toEqual([{ path: "agent://Review-2", content: "note", i: "Messaging agent" }]);
+			expect(manager.getJob("Review-2")?.status).toBe("running");
+			expect(manager.getJob("Review-2-2")?.status).toBe("cancelled");
+			releaseSecond.resolve("stopped");
+			releaseFollowUp.resolve("follow-up-done");
+		} finally {
+			await manager.dispose();
+		}
+	});
 });
 
 describe("eval js read() URI delegation", () => {
