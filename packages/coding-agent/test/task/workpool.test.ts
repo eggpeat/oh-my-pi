@@ -357,6 +357,40 @@ describe("WorkPool dispatch", () => {
 		await finishPool(session, workpool);
 	});
 
+	it("cancels and consumes its own batches when the manager projects fresh rows per lookup", async () => {
+		const session = makeSession([], 1);
+		const real = session.asyncJobManager!;
+		// Worker-thread managers rebuild the row object on every lookup (see
+		// RemoteAsyncJobManager.getJob), so a pool must recognize its batches by
+		// id and generation, never by object identity.
+		session.asyncJobManager = new Proxy(real, {
+			get(target, prop) {
+				if (prop === "getJob") {
+					return (id: string) => {
+						const job = target.getJob(id);
+						return job ? { ...job } : undefined;
+					};
+				}
+				const value = Reflect.get(target, prop);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const first = Promise.withResolvers<void>();
+		stubFirstTurns(() => first.promise);
+		const workpool = pool(session, "projected");
+		workpool.push(["one"]);
+		await until(() => workpool.batches.length === 1);
+		const batchJobId = workpool.batches[0]!.jobId;
+		expect(real.getJob(batchJobId)?.status).toBe("running");
+
+		real.cancel(workpool.name, { ownerId: "Main" });
+		expect(real.getJob(batchJobId)?.status).toBe("cancelled");
+
+		first.resolve();
+		await finishPool(session, workpool);
+		expect(real.isJobResultConsumed(batchJobId)).toBe(true);
+	});
+
 	it("does not cancel another pool that claimed an expired batch job id", async () => {
 		vi.useFakeTimers();
 		const session = makeSession([], 2, false, undefined, { retentionMs: 100, consumedResultEvictionMs: 25 });

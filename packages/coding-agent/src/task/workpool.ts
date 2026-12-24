@@ -132,7 +132,7 @@ export class WorkPool {
 	#dispatchChain: Promise<void> = Promise.resolve();
 	#poolJobStarted = false;
 	readonly #drainWaiters: PromiseWithResolvers<void>[] = [];
-	readonly #batchJobs = new Map<WorkPoolBatch, AsyncJob>();
+	readonly #batchJobRefs = new Map<WorkPoolBatch, { id: string; generation: number }>();
 	readonly #freshQueue: WorkPoolItem[] = [];
 
 	constructor(session: ToolSession, options: WorkPoolCreateOptions) {
@@ -197,7 +197,7 @@ export class WorkPool {
 					await this.#waitForDrain();
 					await Promise.allSettled(
 						this.batches.flatMap(batch => {
-							const job = this.#batchJobs.get(batch);
+							const job = this.#liveBatchJob(batch);
 							return job ? [job.promise] : [];
 						}),
 					);
@@ -442,7 +442,7 @@ export class WorkPool {
 		batch.jobId = jobId;
 		agent.jobId = jobId;
 		const job = manager.getJob(jobId);
-		if (job) this.#batchJobs.set(batch, job);
+		if (job) this.#batchJobRefs.set(batch, { id: job.id, generation: job.generation });
 		// The pool keeps each batch's result for its aggregate summary, so these
 		// watches only silence per-batch deliveries; they must not pin finished rows.
 		manager.watchJobs([jobId], { holdEviction: false });
@@ -452,12 +452,15 @@ export class WorkPool {
 	 * Return this batch's job row only while it is still registered under its id.
 	 * Unpinned batch rows expire before the pool drains; another job or pool may
 	 * later claim the same id and must never be cancelled, awaited, or consumed
-	 * on this batch's behalf.
+	 * on this batch's behalf. Identity is the id plus the manager-unique
+	 * generation: worker-thread managers rebuild row objects on every lookup,
+	 * so comparing object references would never match over a worker link.
 	 */
 	#liveBatchJob(batch: WorkPoolBatch): AsyncJob | undefined {
-		const tracked = this.#batchJobs.get(batch);
-		if (!tracked) return undefined;
-		return this.session.asyncJobManager?.getJob(tracked.id) === tracked ? tracked : undefined;
+		const ref = this.#batchJobRefs.get(batch);
+		if (!ref) return undefined;
+		const job = this.session.asyncJobManager?.getJob(ref.id);
+		return job?.generation === ref.generation ? job : undefined;
 	}
 
 	async #settleTurn(agent: WorkPoolAgent, batch: WorkPoolBatch, result: TurnOutcome): Promise<string> {
