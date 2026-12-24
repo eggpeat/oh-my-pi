@@ -1,4 +1,3 @@
-import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -8,12 +7,9 @@ import {
 	isEnoent,
 	isRecord,
 	logger,
-	normalizePathForComparison,
 	pathIsWithinLexical,
 	postmortem,
 	ptree,
-	relativePathWithinNormalizedRoot,
-	resolveEquivalentPath,
 	stableStringifyJson,
 	untilAborted,
 } from "@oh-my-pi/pi-utils";
@@ -33,7 +29,6 @@ import { daemonClient } from "../daemon/client";
 import type { DaemonTunnel } from "../daemon/protocol";
 import { workerEnvFromParent } from "../subprocess/worker-client";
 import { isTimeoutError } from "../utils/fetch-timeout";
-import { isTrustedProjectRoot, isTrustedSessionRoot } from "./roots";
 import {
 	LSP_ACQUIRE_METHOD,
 	LSP_MODULE_KIND,
@@ -81,6 +76,9 @@ export class LspResponseError extends Error {
 		this.name = "LspResponseError";
 	}
 }
+
+/** JSON-RPC `ContentModified`: the server's state changed while it computed its answer. */
+export const LSP_CONTENT_MODIFIED = -32801;
 
 /** A request the server did not answer within its timeout; it may still be computing the answer. */
 export class LspRequestTimeoutError extends Error {
@@ -285,7 +283,6 @@ async function connectSharedLspTransport(opts: {
 	command: string;
 	args: string[];
 	cwd: string;
-	spawnCwd: string;
 	env?: Record<string, string>;
 	initializationOptions: unknown;
 	signal?: AbortSignal;
@@ -297,7 +294,6 @@ async function connectSharedLspTransport(opts: {
 			command: opts.command,
 			args: opts.args,
 			cwd: opts.cwd,
-			spawnCwd: opts.spawnCwd,
 			env: opts.env,
 			initializationOptions: opts.initializationOptions,
 			spawnEnv: workerEnvFromParent(opts.env),
@@ -891,478 +887,13 @@ function workspaceFolder(folder: string): { uri: string; name: string } {
 	return { uri: fileToUri(folder), name: path.basename(folder) || "workspace" };
 }
 
-function isExistingFile(filePath: string): boolean {
-	try {
-		return nodeFs.statSync(filePath).isFile();
-	} catch {
-		return false;
-	}
-}
-
-function isExplicitRelativePath(arg: string): boolean {
-	return (
-		arg === "." ||
-		arg === ".." ||
-		arg.startsWith("./") ||
-		arg.startsWith("../") ||
-		arg.startsWith(".\\") ||
-		arg.startsWith("..\\")
-	);
-}
-
-const SCRIPT_FILE_EXTENSIONS = new Set([
-	".js",
-	".mjs",
-	".cjs",
-	".ts",
-	".mts",
-	".cts",
-	".jsx",
-	".tsx",
-	".py",
-	".pyw",
-	".rb",
-	".pl",
-	".pm",
-	".php",
-	".lua",
-	".sh",
-	".bash",
-	".zsh",
-	".ksh",
-	".ps1",
-	".psm1",
-	".jar",
-]);
-
-const NODE_VALUE_FLAGS = new Set([
-	"-r",
-	"--require",
-	"--import",
-	"--loader",
-	"--experimental-loader",
-	"-C",
-	"--conditions",
-	"--input-type",
-	"--env-file",
-	"--env-file-if-exists",
-	"--diagnostic-dir",
-	"--heapsnapshot-signal",
-	"--prof-process",
-	"--redirect-warnings",
-	"--title",
-	"--v8-pool-size",
-	"--watch-path",
-	"--inspect-port",
-]);
-const NODE_STOP_FLAGS = new Set([
-	"-e",
-	"--eval",
-	"-p",
-	"--print",
-	"-i",
-	"--interactive",
-	"-v",
-	"--version",
-	"-h",
-	"--help",
-]);
-const BUN_SUBCOMMANDS_WITHOUT_SCRIPT = new Set([
-	"x",
-	"init",
-	"install",
-	"add",
-	"remove",
-	"pm",
-	"update",
-	"outdated",
-	"link",
-	"unlink",
-	"build",
-	"upgrade",
-	"completions",
-	"discord",
-	"help",
-]);
-const BUN_VALUE_FLAGS = new Set([
-	"-r",
-	"--preload",
-	"--import",
-	"--cwd",
-	"--config",
-	"-c",
-	"--env-file",
-	"--extension-order",
-	"--main-fields",
-	"--conditions",
-	"--tsconfig-override",
-	"--origin",
-	"--port",
-	"-p",
-]);
-const BUN_STOP_FLAGS = new Set(["-e", "--eval", "--print", "-v", "--version", "-h", "--help"]);
-const PYTHON_VALUE_FLAGS = new Set(["-W", "-X", "--check-hash-based-pycs"]);
-const PYTHON_STOP_FLAGS = new Set(["-c", "-m", "-V", "--version", "-h", "--help"]);
-const SHELL_VALUE_FLAGS = new Set(["-o", "+o", "--rcfile", "--init-file"]);
-const SHELL_STOP_FLAGS = new Set(["-c", "-s", "-i", "-v", "--version", "--help"]);
-const PWSH_VALUE_FLAGS = new Set([
-	"-executionpolicy",
-	"-ep",
-	"-configurationname",
-	"-config",
-	"-inputformat",
-	"-if",
-	"-outputformat",
-	"-of",
-	"-windowstyle",
-	"-w",
-	"-workingdirectory",
-	"-wd",
-]);
-const PWSH_STOP_FLAGS = new Set([
-	"-c",
-	"-command",
-	"-e",
-	"-encodedcommand",
-	"-ec",
-	"-h",
-	"-help",
-	"-?",
-	"-v",
-	"-version",
-]);
-const PRELOAD_EQ_FLAGS = new Set(["--require", "--import", "--loader", "--experimental-loader", "--preload"]);
-const ENV_FILE_EQ_FLAGS = new Set(["--env-file", "--env-file-if-exists"]);
-
-function launcherBinaryName(command: string): string {
-	return path
-		.basename(command)
-		.toLowerCase()
-		.replace(/\.(?:exe|cmd|bat)$/i, "");
-}
-
-function hasScriptExtension(arg: string): boolean {
-	return SCRIPT_FILE_EXTENSIONS.has(path.extname(arg).toLowerCase());
-}
-
-/**
- * Index in `args` of the script file executed by an interpreter launcher (`node`, `bun`,
- * `python`, `ruby`, `perl`, `php`, `lua`, shells, `deno run`, etc., including `env` and
- * `uv`/`poetry`/`pipenv run` wrappers), or `-1` when the command takes none.
- */
-function findLauncherScriptArg(
-	command: string,
-	args: readonly string[],
-	startIndex = 0,
-	commandIndices = new Set<number>(),
-): { scriptIndex: number; commandIndices: ReadonlySet<number>; inlineArgIndices: ReadonlySet<number> } {
-	const inlineArgIndices = new Set<number>();
-	const bin = launcherBinaryName(command);
-
-	if (bin === "env") {
-		let i = startIndex;
-		while (i < args.length) {
-			const token = args[i]!;
-			if (token === "--") {
-				i++;
-				break;
-			}
-			if (
-				token === "-u" ||
-				token === "--unset" ||
-				token === "-C" ||
-				token === "--chdir" ||
-				token === "-S" ||
-				token === "--split-string"
-			) {
-				i += 2;
-				continue;
-			}
-			if (token.startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(token)) {
-				i++;
-				continue;
-			}
-			break;
-		}
-		if (i < args.length) {
-			commandIndices.add(i);
-			return findLauncherScriptArg(args[i]!, args, i + 1, commandIndices);
-		}
-		return { scriptIndex: -1, commandIndices, inlineArgIndices };
-	}
-
-	if ((bin === "uv" || bin === "poetry" || bin === "pipenv") && args[startIndex] === "run") {
-		let i = startIndex + 1;
-		while (i < args.length && args[i]!.startsWith("-")) i++;
-		if (i < args.length) {
-			commandIndices.add(i);
-			return findLauncherScriptArg(args[i]!, args, i + 1, commandIndices);
-		}
-		return { scriptIndex: -1, commandIndices, inlineArgIndices };
-	}
-
-	const scanPositional = (
-		from: number,
-		valueFlags: ReadonlySet<string>,
-		stopFlags: ReadonlySet<string>,
-		caseInsensitive = false,
-	): number => {
-		for (let i = from; i < args.length; i++) {
-			const raw = args[i]!;
-			const flag = caseInsensitive ? raw.toLowerCase() : raw;
-			if (raw === "--") return i + 1 < args.length ? i + 1 : -1;
-			if (stopFlags.has(flag)) {
-				if (
-					(flag === "-e" ||
-						flag === "--eval" ||
-						flag === "-p" ||
-						flag === "--print" ||
-						flag === "-c" ||
-						flag === "-command" ||
-						flag === "-m" ||
-						flag === "-r") &&
-					i + 1 < args.length
-				) {
-					inlineArgIndices.add(i + 1);
-				}
-				return -1;
-			}
-			if (caseInsensitive && (flag === "-file" || flag === "-f")) {
-				return i + 1 < args.length ? i + 1 : -1;
-			}
-			if (valueFlags.has(flag)) {
-				i++;
-				continue;
-			}
-			if (raw.startsWith("-")) continue;
-			return i;
-		}
-		return -1;
-	};
-
-	if (/^node(?:js|\d+(?:\.\d+)*)?$/.test(bin) || bin === "tsx" || bin === "ts-node") {
-		return {
-			scriptIndex: scanPositional(startIndex, NODE_VALUE_FLAGS, NODE_STOP_FLAGS),
-			commandIndices,
-			inlineArgIndices,
-		};
-	}
-	if (bin === "bun") {
-		let i = startIndex;
-		while (i < args.length) {
-			const raw = args[i]!;
-			if (BUN_STOP_FLAGS.has(raw)) {
-				if ((raw === "-e" || raw === "--eval" || raw === "--print") && i + 1 < args.length) {
-					inlineArgIndices.add(i + 1);
-				}
-				return { scriptIndex: -1, commandIndices, inlineArgIndices };
-			}
-			if (BUN_VALUE_FLAGS.has(raw)) {
-				i += 2;
-				continue;
-			}
-			if (raw.startsWith("-")) {
-				i++;
-				continue;
-			}
-			break;
-		}
-		if (i >= args.length || BUN_SUBCOMMANDS_WITHOUT_SCRIPT.has(args[i]!)) {
-			return { scriptIndex: -1, commandIndices, inlineArgIndices };
-		}
-		if (args[i] === "run" || args[i] === "test") i++;
-		return { scriptIndex: scanPositional(i, BUN_VALUE_FLAGS, BUN_STOP_FLAGS), commandIndices, inlineArgIndices };
-	}
-	if (bin === "deno") {
-		if (args[startIndex] !== "run") return { scriptIndex: -1, commandIndices, inlineArgIndices };
-		const idx = scanPositional(
-			startIndex + 1,
-			new Set(["-c", "--config", "--import-map", "--lock", "--cert", "--location", "--seed", "--v8-flags"]),
-			new Set(["-h", "--help", "-V", "--version"]),
-		);
-		if (idx !== -1 && /^(?:https?:|npm:|jsr:)/i.test(args[idx]!)) {
-			return { scriptIndex: -1, commandIndices, inlineArgIndices };
-		}
-		return { scriptIndex: idx, commandIndices, inlineArgIndices };
-	}
-	if (/^python(?:\d+(?:\.\d+)*)?$/.test(bin) || bin === "py") {
-		return {
-			scriptIndex: scanPositional(startIndex, PYTHON_VALUE_FLAGS, PYTHON_STOP_FLAGS),
-			commandIndices,
-			inlineArgIndices,
-		};
-	}
-	if (/^(?:ruby|perl)(?:\d+(?:\.\d+)*)?$/.test(bin)) {
-		return {
-			scriptIndex: scanPositional(
-				startIndex,
-				new Set(["-I", "-C", "-M", "-F"]),
-				new Set(["-e", "-E", "-v", "--version", "-h", "--help"]),
-			),
-			commandIndices,
-			inlineArgIndices,
-		};
-	}
-	if (/^php(?:\d+(?:\.\d+)*)?$/.test(bin)) {
-		const idx = scanPositional(
-			startIndex,
-			new Set(["-c", "-d", "-z"]),
-			new Set(["-r", "-B", "-R", "-F", "-E", "-a", "-v", "--version", "-h", "--help", "-i"]),
-		);
-		if (idx !== -1 && args[idx] === "-f") {
-			return { scriptIndex: idx + 1 < args.length ? idx + 1 : -1, commandIndices, inlineArgIndices };
-		}
-		return { scriptIndex: idx, commandIndices, inlineArgIndices };
-	}
-	if (/^lua(?:jit|\d+(?:\.\d+)*)?$/.test(bin)) {
-		return {
-			scriptIndex: scanPositional(startIndex, new Set(["-l"]), new Set(["-e", "-i", "-v"])),
-			commandIndices,
-			inlineArgIndices,
-		};
-	}
-	if (bin === "java") {
-		for (let i = startIndex; i < args.length; i++) {
-			if (args[i] === "-jar") {
-				return { scriptIndex: i + 1 < args.length ? i + 1 : -1, commandIndices, inlineArgIndices };
-			}
-		}
-		return { scriptIndex: -1, commandIndices, inlineArgIndices };
-	}
-	if (bin === "sh" || bin === "bash" || bin === "zsh" || bin === "dash" || bin === "ksh") {
-		return {
-			scriptIndex: scanPositional(startIndex, SHELL_VALUE_FLAGS, SHELL_STOP_FLAGS),
-			commandIndices,
-			inlineArgIndices,
-		};
-	}
-	if (bin === "pwsh" || bin === "powershell") {
-		return {
-			scriptIndex: scanPositional(startIndex, PWSH_VALUE_FLAGS, PWSH_STOP_FLAGS, true),
-			commandIndices,
-			inlineArgIndices,
-		};
-	}
-	return { scriptIndex: -1, commandIndices, inlineArgIndices };
-}
-
-function anchorLauncherCommand(command: string, trustedDir: string, requireExisting: boolean): string {
-	if (path.isAbsolute(command) || command.startsWith("-")) return command;
-	if (isExplicitRelativePath(command) || command.includes("/") || command.includes("\\")) {
-		const candidate = path.resolve(trustedDir, command);
-		if (requireExisting && !isExistingFile(candidate)) {
-			throw new Error(`LSP launcher path does not exist: ${candidate}`);
-		}
-		return candidate;
-	}
-	return command;
-}
-
-/**
- * Anchor a launcher's command and arguments against the trusted session folder so starting in a
- * discovered project root never resolves the configured script or relative paths from the outside
- * folder. Missing configured scripts are rejected before spawning.
- */
-function anchorLauncher(
-	command: string,
-	args: readonly string[],
-	trustedDir: string,
-	options: { anotherFolder: boolean; requireExisting: boolean },
-): { command: string; args: string[] } {
-	const anchoredCommand = anchorLauncherCommand(command, trustedDir, options.requireExisting);
-	const { scriptIndex, commandIndices, inlineArgIndices } = findLauncherScriptArg(anchoredCommand, args);
-	const anchoredArgs = args.map((arg, index) => {
-		if (inlineArgIndices.has(index) || path.isAbsolute(arg)) return arg;
-		if (commandIndices.has(index)) {
-			return anchorLauncherCommand(arg, trustedDir, options.requireExisting);
-		}
-		if (arg.startsWith("-")) {
-			const eq = arg.indexOf("=");
-			if (eq === -1) return arg;
-			const flag = arg.slice(0, eq);
-			const val = arg.slice(eq + 1);
-			if (!val || path.isAbsolute(val) || /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(val)) return arg;
-			const preload = PRELOAD_EQ_FLAGS.has(flag) && (isExplicitRelativePath(val) || hasScriptExtension(val));
-			const envFile = options.anotherFolder && ENV_FILE_EQ_FLAGS.has(flag);
-			if (!preload && !envFile && !isExplicitRelativePath(val)) return arg;
-			const candidate = path.resolve(trustedDir, val);
-			if (options.requireExisting && (preload || (flag === "--env-file" && envFile)) && !isExistingFile(candidate)) {
-				throw new Error(`LSP launcher path does not exist: ${candidate}`);
-			}
-			return `${flag}=${candidate}`;
-		}
-		if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(arg)) return arg;
-
-		const explicitRelative = isExplicitRelativePath(arg);
-		if (index === scriptIndex) {
-			if (
-				!explicitRelative &&
-				!options.anotherFolder &&
-				!hasScriptExtension(arg) &&
-				!arg.includes("/") &&
-				!arg.includes("\\")
-			) {
-				const candidate = path.resolve(trustedDir, arg);
-				return isExistingFile(candidate) ? candidate : arg;
-			}
-			const candidate = path.resolve(trustedDir, arg);
-			if (options.requireExisting && !isExistingFile(candidate)) {
-				throw new Error(`LSP launcher path does not exist: ${candidate}`);
-			}
-			return candidate;
-		}
-
-		if (explicitRelative) {
-			return path.resolve(trustedDir, arg);
-		}
-		if (/[\r\n\0]/.test(arg)) return arg;
-
-		if (options.anotherFolder && !arg.startsWith("@") && hasScriptExtension(arg)) {
-			const candidate = path.resolve(trustedDir, arg);
-			if (options.requireExisting && !isExistingFile(candidate)) {
-				throw new Error(`LSP launcher path does not exist: ${candidate}`);
-			}
-			return candidate;
-		}
-
-		// Package names (`@vue/language-server`), container images and module paths must reach
-		// the launcher as written when they do not name a file in the trusted folder.
-		if (!arg.startsWith("@") && (arg.includes("/") || arg.includes("\\"))) {
-			const candidate = path.resolve(trustedDir, arg);
-			return nodeFs.existsSync(candidate) ? candidate : arg;
-		}
-		if (!options.anotherFolder || path.extname(arg) === "") return arg;
-		const candidate = path.resolve(trustedDir, arg);
-		return isExistingFile(candidate) ? candidate : arg;
-	});
-	return { command: anchoredCommand, args: anchoredArgs };
-}
-
-/**
- * The project root a client works in: the marker directory its config discovered, or
- * the directory the client was started from.
- */
-export function clientWorkspaceRoot(client: LspClient): string {
-	return client.config.rootDir ?? client.cwd;
-}
-
-/**
- * The directory that identifies the client's checkout for foreign-checkout checks: its
- * workspace root when that lies in a repository, else the session directory (a project
- * root can sit above the repository that holds the session cwd).
- */
-async function clientCheckoutDir(client: LspClient): Promise<string> {
-	const root = clientWorkspaceRoot(client);
-	return (await findRepoRoot(await realPathOf(root))) ? root : client.cwd;
-}
-
 /**
  * Build the workspace folder list advertised to the server: the client's root,
  * then every checkout added since. Identical shape for `initialize` params and
  * `workspace/workspaceFolders` server requests.
  */
 function currentWorkspaceFolders(client: LspClient): Array<{ uri: string; name: string }> {
-	return [clientWorkspaceRoot(client), ...(workspaceFolderStates.get(client)?.added.keys() ?? [])].map(
+	return [client.config.rootDir ?? client.cwd, ...(workspaceFolderStates.get(client)?.added.keys() ?? [])].map(
 		workspaceFolder,
 	);
 }
@@ -1446,9 +977,7 @@ async function workspaceFolderToAdd(
 	canonical = false,
 ): Promise<string | undefined> {
 	if (!client.serverCapabilities?.workspace?.workspaceFolders?.changeNotifications) return undefined;
-	return canonical
-		? foreignCheckoutForRealPath(await clientCheckoutDir(client), filePath)
-		: foreignCheckout(client, filePath);
+	return canonical ? foreignCheckoutForRealPath(client.cwd, filePath) : foreignCheckout(client, filePath);
 }
 
 /**
@@ -1464,7 +993,7 @@ export async function unservedCheckout(client: LspClient, filePath: string): Pro
 
 /** The checkout holding `filePath` when it differs from the one holding the client's root. */
 export async function foreignCheckout(client: LspClient, filePath: string): Promise<string | undefined> {
-	return foreignCheckoutForRealPath(await clientCheckoutDir(client), await realPathOf(filePath));
+	return foreignCheckoutForRealPath(client.cwd, await realPathOf(filePath));
 }
 
 async function foreignCheckoutForRealPath(cwd: string, realFilePath: string): Promise<string | undefined> {
@@ -1508,7 +1037,7 @@ async function gitObjectStore(dir: string): Promise<string | undefined> {
 async function siblingCheckoutRoot(client: LspClient, filePath: string): Promise<string | undefined> {
 	const checkout = await unservedCheckout(client, filePath);
 	if (!checkout) return undefined;
-	const cwd = await realPathOf(await clientCheckoutDir(client));
+	const cwd = await realPathOf(client.cwd);
 	const [ownStore, otherStore] = await Promise.all([gitObjectStore(cwd), gitObjectStore(checkout)]);
 	if (!ownStore || ownStore !== otherStore) return undefined;
 	const ownRoot = await findRepoRoot(cwd);
@@ -1529,26 +1058,16 @@ export async function getClientForFile(
 ): Promise<LspClient> {
 	const client = await getOrCreateClient(config, cwd, undefined, signal);
 	const root = await siblingCheckoutRoot(client, filePath);
-	if (!root) return client;
-	// The checkout is the workspace the sibling client works in; it launches in the original session folder.
-	return getOrCreateClient({ ...config, rootDir: root }, cwd, undefined, signal);
+	return root ? getOrCreateClient(config, root, undefined, signal) : client;
 }
 
-/**
- * Name a document the way a client rooted at `cwd` opens it: a physical file under the
- * client's root uses the root's spelling even when reached through its real path or another
- * symlink; a file outside the root uses its resolved spelling so aliases collapse to one name.
- */
+/** Use the resolved spelling for foreign documents, with or without workspace-folder support. Leave other paths as supplied. */
 export async function workspaceDocumentPath(cwd: string, filePath: string): Promise<string> {
-	const root = path.resolve(cwd);
 	const resolved = await realPathOf(filePath);
-	const realRoot = await realPathOf(root);
-	const relative = relativePathWithinNormalizedRoot(realRoot, resolved);
-	if (relative !== null) {
-		// Keep aliases spelled inside `root` (e.g. a symlinked directory inside the workspace).
-		return isPathInsideWorkspace(filePath, root) ? path.resolve(filePath) : path.join(root, relative);
-	}
-	return resolved;
+	if (resolved === filePath) return filePath;
+	// An alias outside a client rooted at the file's own checkout ({@link getClientForFile}).
+	if (!isPathInsideWorkspace(filePath, cwd) && isPathInsideWorkspace(resolved, cwd)) return resolved;
+	return (await foreignCheckoutForRealPath(cwd, resolved)) ? resolved : filePath;
 }
 
 /**
@@ -1622,13 +1141,11 @@ async function addWorkspaceFolders(
 }
 
 /** Whether a change to `filePath` concerns `client`: inside its root or a checkout added to it. */
-async function clientServesPath(client: LspClient, filePath: string, realRoot: string): Promise<boolean> {
-	if (isPathInsideWorkspace(filePath, path.resolve(clientWorkspaceRoot(client)))) return true;
-	const file = await realPathOf(filePath);
-	// The watcher and edit paths resolve symlinks; a workspace reached through a link must still match.
-	if (isPathInsideWorkspace(file, realRoot)) return true;
+async function clientServesPath(client: LspClient, filePath: string): Promise<boolean> {
+	if (isPathInsideWorkspace(filePath, path.resolve(client.cwd))) return true;
 	const folders = workspaceFolderStates.get(client)?.added;
 	if (!folders?.size) return false;
+	const file = await realPathOf(filePath);
 	return [...folders.keys()].some(folder => isPathInsideWorkspace(file, folder));
 }
 
@@ -1759,13 +1276,9 @@ async function reconcileExecutedChanges(
 	);
 
 	for (const activeClient of activeClients) {
-		const clientRoot = clientWorkspaceRoot(activeClient);
-		const clientDeletedRoots = await Promise.all(
-			Array.from(deletedRoots, async root => fileToUri(await workspaceDocumentPath(clientRoot, uriToFile(root)))),
-		);
 		for (const uri of Array.from(activeClient.openFiles.keys())) {
 			let deleted = false;
-			for (const root of clientDeletedRoots) {
+			for (const root of deletedRoots) {
 				if (uriIsWithin(uri, root)) {
 					deleted = true;
 					break;
@@ -1775,9 +1288,8 @@ async function reconcileExecutedChanges(
 			await closeDocument(activeClient, uri, signal);
 		}
 		for (const uri of finalUris) {
-			const documentPath = await workspaceDocumentPath(clientRoot, uriToFile(uri));
-			if (!activeClient.openFiles.has(fileToUri(documentPath))) continue;
-			await refreshFile(activeClient, documentPath, signal);
+			if (!activeClient.openFiles.has(uri)) continue;
+			await refreshFile(activeClient, uriToFile(uri), signal);
 		}
 	}
 	await notifyWorkspaceWatchedFiles(cwd, watchedFiles, signal);
@@ -2177,19 +1689,15 @@ const EXIT_TIMEOUT_MS = 1_000;
  * does not. JSON-encoded so no value can forge the separator.
  */
 function clientKey(config: ServerConfig, cwd: string): string {
-	const spawnCommand = anchorLauncherCommand(config.resolvedCommand ?? config.command, cwd, false);
-	// Real paths identify the physical project and launch folder so a symlink and its target
-	// share one process, while `client.cwd` and `config.rootDir` keep the caller's spelling for requests.
-	const canonicalCwd = normalizePathForComparison(cwd);
-	const canonicalRoot = normalizePathForComparison(config.rootDir ?? cwd);
+	const spawnCommand = config.resolvedCommand ?? config.command;
 	const identity = stableStringifyJson([
-		canonicalRoot,
+		config.rootDir ?? null,
 		config.args ?? [],
 		config.initOptions ?? null,
 		config.settings ?? null,
 		config.languageId ?? null,
 	]);
-	return `${spawnCommand}:${canonicalCwd}:${identity}`;
+	return `${spawnCommand}:${cwd}:${identity}`;
 }
 
 /**
@@ -2274,9 +1782,8 @@ export function clearInitializationFailure(config: ServerConfig, cwd: string): v
  * Environment that activates the Python virtual environment in `dir` (`.venv` or
  * `venv`), as `source <venv>/bin/activate` would. Python servers analyze against the
  * interpreter they find on PATH; pyright does not look for a project venv on its own.
- * Never used for a project outside the session: its folders may not supply programs.
  */
-async function findVirtualEnv(dir: string): Promise<Record<string, string> | undefined> {
+async function virtualEnvOverlay(dir: string): Promise<Record<string, string> | undefined> {
 	for (const name of [".venv", "venv"]) {
 		const venv = path.join(dir, name);
 		if (!(await Bun.file(path.join(venv, "pyvenv.cfg")).exists())) continue;
@@ -2351,18 +1858,11 @@ export async function getOrCreateClient(
 
 	// Create new client with lock
 	const lockToken = Symbol();
-	// A server discovered for a project root works there, not in a session cwd that is its subdirectory.
+	// A server discovered above the session cwd works in that project, not the subdirectory.
 	const root = config.rootDir ?? cwd;
-	const baseCommand = config.resolvedCommand ?? config.command;
-	const baseArgs = config.args ?? [];
-	// Relative launcher paths belong to the trusted session folder, not to the project the
-	// server is rooted at (see `anchorLauncher`). Validate scripts before locking.
-	const anotherFolder = path.resolve(root) !== path.resolve(cwd);
-	const { command: anchoredBaseCommand, args: anchoredBaseArgs } = anchorLauncher(baseCommand, baseArgs, cwd, {
-		anotherFolder,
-		requireExisting: true,
-	});
 	const clientPromise = (async () => {
+		const baseCommand = config.resolvedCommand ?? config.command;
+		const baseArgs = config.args ?? [];
 		// Sent in both the daemon open params and `initialize`: a reused shared server
 		// answers `initialize` from cache, so the daemon keys servers on these options.
 		// clangd reports per-document build status only when asked; diagnostics waits use it
@@ -2373,43 +1873,23 @@ export async function getOrCreateClient(
 
 		// Wrap with lspmux if available and supported
 		const wrapped = isLspmuxSupported(baseCommand)
-			? await getLspmuxCommand(anchoredBaseCommand, anchoredBaseArgs)
-			: { command: anchoredBaseCommand, args: anchoredBaseArgs };
+			? await getLspmuxCommand(baseCommand, baseArgs)
+			: { command: baseCommand, args: baseArgs };
 		const { command, args } = wrapped;
-		const resolvedCwd = path.resolve(cwd);
-		// Only the session's trusted project within its Git boundary may supply programs.
-		// An outside project's virtualenv never reaches the server, not even as an analysis
-		// setting: a planted interpreter there must not run.
-		const launchRoot = isTrustedSessionRoot(root, resolvedCwd) ? root : undefined;
-		// Module-based launchers (for example `python -m pylsp`) search their process cwd.
-		// Never let an outside workspace supply the module; its root is still announced below.
-		const launchCwd = launchRoot ?? resolvedCwd;
-		const launchVenv =
-			(launchRoot === undefined ? undefined : await findVirtualEnv(launchRoot)) ??
-			(launchRoot !== undefined && path.resolve(launchRoot) !== resolvedCwd && isTrustedProjectRoot(resolvedCwd)
-				? await findVirtualEnv(cwd)
-				: undefined);
-		const env = launchVenv ? { ...wrapped.env, ...launchVenv } : wrapped.env;
+		const venvEnv = await virtualEnvOverlay(cwd);
+		const env = venvEnv ? { ...wrapped.env, ...venvEnv } : wrapped.env;
 
 		// Prefer the daemon-shared server unless an external lspmux wrapper is
 		// already multiplexing this command. Any shared-path failure falls back
 		// to a private spawn so LSP never regresses on daemon trouble.
 		const sharedProc =
-			isSharedLspEnabled() && command === anchoredBaseCommand
-				? await connectSharedLspTransport({
-						command,
-						args,
-						cwd: root,
-						spawnCwd: launchCwd,
-						env,
-						initializationOptions,
-						signal,
-					})
+			isSharedLspEnabled() && command === baseCommand
+				? await connectSharedLspTransport({ command, args, cwd: root, env, initializationOptions, signal })
 				: null;
 		const proc =
 			sharedProc ??
 			ptree.spawn([command, ...args], {
-				cwd: launchCwd,
+				cwd: root,
 				stdin: "pipe",
 				detached: process.platform !== "win32",
 				env: env ? { ...Bun.env, ...env } : undefined,
@@ -2507,7 +1987,7 @@ export async function getOrCreateClient(
 
 			client.status = "ready";
 			if (isRustAnalyzerClient(client))
-				client.cargoManifests = listCargoManifests(clientWorkspaceRoot(client)).catch(() => undefined);
+				client.cargoManifests = listCargoManifests(client.cwd).catch(() => undefined);
 			// Publish only after init succeeds: pre-init clients are reachable
 			// solely through clientLocks, so concurrent callers (warmup vs first
 			// tool call) wait for init instead of using an unacknowledged client.
@@ -2589,29 +2069,20 @@ function documentSignature(content: string): number | bigint {
  * the server, because the on-disk file is the *stale* side until the write commits.
  * Every call MUST be balanced by {@link endPendingDiskWrite}.
  */
-function pendingDiskWriteKey(filePath: string): string {
-	const resolved = resolveEquivalentPath(filePath, { throughMissing: true });
-	return process.platform === "win32" ? resolved.toLowerCase() : resolved;
-}
-
-function hasPendingDiskWrite(uri: string): boolean {
-	return pendingDiskWrites.has(pendingDiskWriteKey(uriToFile(uri)));
-}
-
 export function beginPendingDiskWrite(filePath: string): void {
-	const key = pendingDiskWriteKey(filePath);
-	pendingDiskWrites.set(key, (pendingDiskWrites.get(key) ?? 0) + 1);
+	const uri = fileToUri(filePath);
+	pendingDiskWrites.set(uri, (pendingDiskWrites.get(uri) ?? 0) + 1);
 }
 
 /** Release a mark set by {@link beginPendingDiskWrite}; the overlay is authoritative until then. */
 export function endPendingDiskWrite(filePath: string): void {
-	const key = pendingDiskWriteKey(filePath);
-	const count = pendingDiskWrites.get(key);
+	const uri = fileToUri(filePath);
+	const count = pendingDiskWrites.get(uri);
 	if (count === undefined) return;
 	if (count > 1) {
-		pendingDiskWrites.set(key, count - 1);
+		pendingDiskWrites.set(uri, count - 1);
 	} else {
-		pendingDiskWrites.delete(key);
+		pendingDiskWrites.delete(uri);
 	}
 }
 
@@ -2635,7 +2106,7 @@ function closeIdleFiles(client: LspClient, signal?: AbortSignal): void {
 	const idleBefore = Date.now() - OPEN_FILE_IDLE_MS;
 	for (const [uri, info] of client.openFiles) {
 		if (info.lastUsedAt > idleBefore) continue;
-		if (hasPendingDiskWrite(uri) || fileOperationLocks.has(`${client.name}:${uri}`)) continue;
+		if (pendingDiskWrites.has(uri) || fileOperationLocks.has(`${client.name}:${uri}`)) continue;
 		client.openFiles.delete(uri);
 		client.diagnostics.delete(uri);
 		client.pulledDiagnostics.delete(uri);
@@ -2690,41 +2161,13 @@ function trackOpenedFile(client: LspClient, uri: string, languageId: string, ver
 	}
 }
 
-/** Opens an already-canonicalized document while the caller holds its `fileOperationLocks` entry. */
-async function openResolvedFile(
-	client: LspClient,
-	documentPath: string,
-	uri: string,
-	signal?: AbortSignal,
-): Promise<void> {
-	throwIfAborted(signal);
-	if (client.openFiles.has(uri)) {
-		return;
-	}
-	let content: string;
-	try {
-		content = await readTextFromDisk(documentPath);
-		throwIfAborted(signal);
-	} catch (err) {
-		if (isEnoent(err)) return;
-		throw err;
-	}
-	await ensureWorkspaceFolder(client, documentPath, signal);
-	const languageId = client.config.languageId ?? detectLanguageId(documentPath);
-	throwIfAborted(signal);
-
-	closeIdleFiles(client, signal);
-	await openTrackedDocument(client, uri, languageId, content, signal);
-}
-
 /**
  * Ensure a file is opened in the LSP client.
  * Sends didOpen notification if the file is not already tracked.
  */
 export async function ensureFileOpen(client: LspClient, filePath: string, signal?: AbortSignal): Promise<void> {
 	throwIfAborted(signal);
-	const documentPath = await workspaceDocumentPath(clientWorkspaceRoot(client), filePath);
-	const uri = fileToUri(documentPath);
+	const uri = fileToUri(filePath);
 	const lockKey = `${client.name}:${uri}`;
 
 	// Check if file is already open
@@ -2742,7 +2185,29 @@ export async function ensureFileOpen(client: LspClient, filePath: string, signal
 	}
 
 	// Lock and open file
-	const openPromise = openResolvedFile(client, documentPath, uri, signal);
+	const openPromise = (async () => {
+		throwIfAborted(signal);
+		// Double-check after acquiring lock
+		if (client.openFiles.has(uri)) {
+			return;
+		}
+
+		let content: string;
+		try {
+			content = await readTextFromDisk(filePath);
+			throwIfAborted(signal);
+		} catch (err) {
+			if (isEnoent(err)) return;
+			throw err;
+		}
+		await ensureWorkspaceFolder(client, filePath, signal);
+		const languageId = client.config.languageId ?? detectLanguageId(filePath);
+		throwIfAborted(signal);
+
+		closeIdleFiles(client, signal);
+		await openTrackedDocument(client, uri, languageId, content, signal);
+	})();
+
 	fileOperationLocks.set(lockKey, openPromise);
 	try {
 		await openPromise;
@@ -2776,16 +2241,15 @@ export async function reconcileFileFromDisk(
 	signal?: AbortSignal,
 ): Promise<boolean> {
 	throwIfAborted(signal);
-	const documentPath = await workspaceDocumentPath(clientWorkspaceRoot(client), filePath);
-	const uri = fileToUri(documentPath);
+	const uri = fileToUri(filePath);
 	const openFile = client.openFiles.get(uri);
 	if (!openFile) {
 		const reopening = client.idleClosedFiles?.has(uri) === true;
-		await ensureFileOpen(client, documentPath, signal);
+		await ensureFileOpen(client, filePath, signal);
 		return reopening && client.openFiles.has(uri);
 	}
 	openFile.lastUsedAt = Date.now();
-	return syncOpenFileFromDisk(client, documentPath, uri, "throw", signal);
+	return syncOpenFileFromDisk(client, filePath, uri, "throw", signal);
 }
 
 /** What a sync does with an open document whose file can no longer be read as text. */
@@ -2818,7 +2282,7 @@ async function syncOpenFileFromDisk(
 	// An in-flight OMP write has already synced newer (possibly formatted) text to
 	// the server ahead of committing it to disk; the on-disk file is the stale side,
 	// so reconciling from it would clobber the overlay. Leave it to the write.
-	if (hasPendingDiskWrite(uri)) {
+	if (pendingDiskWrites.has(uri)) {
 		return false;
 	}
 
@@ -2833,7 +2297,7 @@ async function syncOpenFileFromDisk(
 		throwIfAborted(signal);
 		const info = client.openFiles.get(uri);
 		if (!info) {
-			await openResolvedFile(client, filePath, uri, signal);
+			await ensureFileOpen(client, filePath, signal);
 			return;
 		}
 
@@ -2850,13 +2314,13 @@ async function syncOpenFileFromDisk(
 		} catch (err) {
 			if (!isEnoent(err) && (unreadable === "throw" || signal?.aborted)) throw err;
 			// Deleted (or unreadable) outside OMP; a write that started meanwhile owns the overlay instead.
-			if (!hasPendingDiskWrite(uri)) await closeDocument(client, uri, signal);
+			if (!pendingDiskWrites.has(uri)) await closeDocument(client, uri, signal);
 			return;
 		}
 
 		// Re-check after the (awaited) disk read: a write may have started and
 		// synced its overlay in the meantime, making this disk snapshot stale.
-		if (hasPendingDiskWrite(uri)) return;
+		if (pendingDiskWrites.has(uri)) return;
 		const signature = documentSignature(content);
 		// Stat before read: a change in between leaves an older stamp, which only forces a later re-read.
 		if (stamp !== undefined) info.disk = { stamp, hash: signature };
@@ -2940,10 +2404,9 @@ export async function openEditedDocuments(
 	signal?: AbortSignal,
 ): Promise<boolean> {
 	let opened = false;
-	const clientRoot = clientWorkspaceRoot(client);
 	for (const editedUri of flattenWorkspaceTextEdits(edit).keys()) {
 		if (!editedUri.startsWith("file://")) continue;
-		const filePath = await workspaceDocumentPath(clientRoot, uriToFile(editedUri));
+		const filePath = uriToFile(editedUri);
 		const uri = fileToUri(filePath);
 		if (client.openFiles.has(uri)) continue;
 		await ensureFileOpen(client, filePath, signal);
@@ -2980,17 +2443,9 @@ export async function syncContent(
 	content: string,
 	signal?: AbortSignal,
 ): Promise<void> {
-	throwIfAborted(signal);
-	const clientRoot = path.resolve(clientWorkspaceRoot(client));
-	// Avoid yielding before `closeIdleFiles` for paths already under the client root so a
-	// caller that aborts immediately still dispatches the idle close it chose. Callers with
-	// symlinked files targeting foreign checkouts resolve via `workspaceDocumentPath` first.
-	const resolvedInput = path.resolve(filePath);
-	const documentPath = isPathInsideWorkspace(resolvedInput, clientRoot)
-		? resolvedInput
-		: await workspaceDocumentPath(clientRoot, filePath);
-	const uri = fileToUri(documentPath);
+	const uri = fileToUri(filePath);
 	const lockKey = `${client.name}:${uri}`;
+	throwIfAborted(signal);
 
 	const existingLock = fileOperationLocks.get(lockKey);
 	if (existingLock) {
@@ -3008,8 +2463,8 @@ export async function syncContent(
 			throwIfAborted(signal);
 			closeIdleFiles(client, signal);
 			// Open file with provided content instead of reading from disk
-			await ensureWorkspaceFolder(client, documentPath, signal);
-			const languageId = client.config.languageId ?? detectLanguageId(documentPath);
+			await ensureWorkspaceFolder(client, filePath, signal);
+			const languageId = client.config.languageId ?? detectLanguageId(filePath);
 			await openTrackedDocument(client, uri, languageId, content, signal);
 			return;
 		}
@@ -3054,15 +2509,13 @@ function saveIncludesText(client: LspClient): boolean {
  * back only for servers that asked for it.
  */
 export async function notifySaved(client: LspClient, filePath: string, signal?: AbortSignal): Promise<void> {
-	throwIfAborted(signal);
-	const documentPath = await workspaceDocumentPath(clientWorkspaceRoot(client), filePath);
-	const uri = fileToUri(documentPath);
+	const uri = fileToUri(filePath);
 	const info = client.openFiles.get(uri);
 	if (!info) return; // File not open, nothing to notify
 	info.lastUsedAt = Date.now();
 
 	throwIfAborted(signal);
-	const text = saveIncludesText(client) ? await Bun.file(documentPath).text() : undefined;
+	const text = saveIncludesText(client) ? await Bun.file(filePath).text() : undefined;
 	throwIfAborted(signal);
 	await sendNotification(
 		client,
@@ -3108,16 +2561,13 @@ export async function notifyWorkspaceWatchedFiles(
 	);
 	if (activeClients.length === 0) return;
 
+	// Name a file in another checkout the way its documents are opened.
+	const documentPaths = await Promise.all(changes.map(change => workspaceDocumentPath(cwd, change.filePath)));
 	const timeoutSignal = AbortSignal.timeout(WATCHED_FILES_NOTIFY_TIMEOUT_MS);
 	const sendSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 	const results = await Promise.allSettled(
 		activeClients.map(async client => {
-			// Name a file in another checkout — or another project — the way this client opens it.
-			const documentPaths = await Promise.all(
-				changes.map(change => workspaceDocumentPath(clientWorkspaceRoot(client), change.filePath)),
-			);
-			const realRoot = await realPathOf(clientWorkspaceRoot(client));
-			const served = await Promise.all(documentPaths.map(filePath => clientServesPath(client, filePath, realRoot)));
+			const served = await Promise.all(documentPaths.map(filePath => clientServesPath(client, filePath)));
 			const clientChanges = changes
 				.map((change, index) => ({ change, filePath: documentPaths[index], served: served[index] }))
 				.filter(entry => entry.served)
@@ -3131,7 +2581,7 @@ export async function notifyWorkspaceWatchedFiles(
 					const published = client.diagnostics.get(uri);
 					const current =
 						change.type === FileChangeType.Changed &&
-						hasPendingDiskWrite(uri) &&
+						pendingDiskWrites.has(uri) &&
 						published !== undefined &&
 						published.version === client.openFiles.get(uri)?.version;
 					if (!current) {
@@ -3204,8 +2654,7 @@ async function refreshDocument(
 	signal?: AbortSignal,
 ): Promise<boolean> {
 	throwIfAborted(signal);
-	const documentPath = await workspaceDocumentPath(clientWorkspaceRoot(client), filePath);
-	const uri = fileToUri(documentPath);
+	const uri = fileToUri(filePath);
 	const lockKey = `${client.name}:${uri}`;
 
 	const existingLock = fileOperationLocks.get(lockKey);
@@ -3218,7 +2667,7 @@ async function refreshDocument(
 		throwIfAborted(signal);
 		// A pending OMP write's overlay leads disk; reopening or rebuilding from disk would revert it.
 		const fromDisk = purpose === "reopen" || purpose === "rebuild";
-		if (fromDisk && hasPendingDiskWrite(uri)) return;
+		if (fromDisk && pendingDiskWrites.has(uri)) return;
 		// Drop cached diagnostics for this URI before asking the server to recompute.
 		// Otherwise an unrelated publishDiagnostics notification can advance the global
 		// diagnostics version and cause waiters to accept stale unversioned diagnostics.
@@ -3227,22 +2676,22 @@ async function refreshDocument(
 		const info = client.openFiles.get(uri);
 
 		if (!info) {
-			if (purpose !== "resync") await openResolvedFile(client, documentPath, uri, signal);
+			if (purpose !== "resync") await ensureFileOpen(client, filePath, signal);
 			return;
 		}
 		if (purpose !== "resync") info.lastUsedAt = Date.now();
 
 		let content: string;
 		try {
-			content = await readTextFromDisk(documentPath);
+			content = await readTextFromDisk(filePath);
 			throwIfAborted(signal);
 		} catch (err) {
 			if (!isEnoent(err)) throw err;
 			// The file is gone; a pending write's overlay still leads disk (new file not yet committed).
-			if (!hasPendingDiskWrite(uri)) await closeDocument(client, uri, signal);
+			if (!pendingDiskWrites.has(uri)) await closeDocument(client, uri, signal);
 			return;
 		}
-		if (fromDisk && hasPendingDiskWrite(uri)) return;
+		if (fromDisk && pendingDiskWrites.has(uri)) return;
 		const version = ++info.version;
 		throwIfAborted(signal);
 
@@ -3423,6 +2872,11 @@ export async function shutdownClient(key: string): Promise<boolean> {
 
 /** Default timeout for LSP requests when no abort signal is provided (30 seconds) */
 const DEFAULT_REQUEST_TIMEOUT_MS = 30000;
+/**
+ * Pauses before each retry of a request the server cancelled with ContentModified. The first
+ * retry starts right after the change and usually beats the next one; the rest outlast a burst.
+ */
+const CONTENT_MODIFIED_RETRY_DELAYS_MS = [0, 50, 100, 200, 400, 800];
 
 /**
  * Send an LSP request and wait for response.
@@ -3444,36 +2898,40 @@ export async function sendRequest(
 	signal?: AbortSignal,
 	timeoutMs?: number,
 ): Promise<unknown> {
-	const started = Date.now();
-	try {
-		return await sendRequestOnce(client, method, params, signal, timeoutMs);
-	} catch (err) {
-		// A server cancels a request with ContentModified (-32801) when its state changed
-		// under it: another document was synced, a watched file changed, or a checkout
-		// added with didChangeWorkspaceFolders is being indexed. LSP asks clients to retry
-		// them. A command is never re-run: the server may have acted on it before cancelling.
-		const contentModified = err instanceof Error && err.message.startsWith("LSP error -32801");
-		if (!contentModified || method === "workspace/executeCommand") throw err;
-		// The retry waits out a project load in progress and spends what is left of the
-		// first attempt's budget, the default included.
-		const budget = timeoutMs ?? (signal ? undefined : DEFAULT_REQUEST_TIMEOUT_MS);
-		const deadline = budget === undefined ? undefined : started + budget;
-		const deadlineReached = Promise.withResolvers<void>();
-		const deadlineTimer =
-			deadline === undefined ? undefined : setTimeout(deadlineReached.resolve, Math.max(0, deadline - Date.now()));
+	const budget = timeoutMs ?? (signal ? undefined : DEFAULT_REQUEST_TIMEOUT_MS);
+	const deadline = budget === undefined ? undefined : Date.now() + budget;
+	let remaining = timeoutMs;
+	for (let retry = 0; ; retry++) {
 		try {
-			await untilAborted(signal, Promise.race([client.projectLoaded, deadlineReached.promise]));
-		} finally {
-			clearTimeout(deadlineTimer);
+			return await sendRequestOnce(client, method, params, signal, remaining);
+		} catch (err) {
+			// A server cancels a request with ContentModified when its state changed
+			// under it: another document was synced, a watched file changed, or a checkout
+			// added with didChangeWorkspaceFolders is being indexed. LSP asks clients to retry
+			// them, and while files keep changing a retry can be cancelled too. A command is
+			// never re-run: the server may have acted on it before cancelling.
+			const contentModified = err instanceof LspResponseError && err.code === LSP_CONTENT_MODIFIED;
+			const delay = CONTENT_MODIFIED_RETRY_DELAYS_MS[retry];
+			if (!contentModified || method === "workspace/executeCommand" || delay === undefined) throw err;
+			// Each retry also waits out a project load in progress and spends what is left of
+			// the first attempt's budget, the default included.
+			const paused = Promise.withResolvers<void>();
+			const deadlineReached = Promise.withResolvers<void>();
+			const pauseTimer = setTimeout(paused.resolve, delay);
+			const deadlineTimer =
+				deadline === undefined
+					? undefined
+					: setTimeout(deadlineReached.resolve, Math.max(0, deadline - Date.now()));
+			try {
+				const ready = paused.promise.then(() => client.projectLoaded);
+				await untilAborted(signal, Promise.race([ready, deadlineReached.promise]));
+			} finally {
+				clearTimeout(pauseTimer);
+				clearTimeout(deadlineTimer);
+			}
+			if (deadline !== undefined && Date.now() >= deadline) throw err;
+			remaining = deadline === undefined ? undefined : deadline - Date.now();
 		}
-		if (deadline !== undefined && Date.now() >= deadline) throw err;
-		return await sendRequestOnce(
-			client,
-			method,
-			params,
-			signal,
-			deadline === undefined ? undefined : deadline - Date.now(),
-		);
 	}
 }
 
@@ -3640,22 +3098,6 @@ export interface LspServerStatus {
 	progress?: string;
 	/** Daemon-shared server started under a new identity although one of the same command ran; see {@link LspIdentitySplit}. */
 	identitySplit?: LspIdentitySplit;
-}
-
-/**
- * Configs of the clients and pending clients serving `cwd`, including those rooted at a
- * discovered project, for a config reload to revalidate before it tombstones their identities.
- */
-export function getClientConfigsForCwd(cwd: string): ServerConfig[] {
-	const resolved = path.resolve(cwd);
-	const configs: ServerConfig[] = [];
-	for (const client of clients.values()) {
-		if (path.resolve(client.cwd) === resolved) configs.push(client.config);
-	}
-	for (const pending of clientLocks.values()) {
-		if (path.resolve(pending.cwd) === resolved) configs.push(pending.config);
-	}
-	return configs;
 }
 
 /**

@@ -1,16 +1,19 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { isEexist, isEnoent, logger, pathIsWithinLexical } from "@oh-my-pi/pi-utils";
+import { isEexist, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { type FileSnapshot, readSnapshot } from "../commit/selective/journal";
-import { formatPathRelativeToCwd, resolveSyscallTarget } from "../tools/path-utils";
+import { formatPathRelativeToCwd } from "../tools/path-utils";
 import type { FileChangeReport } from "../tools/registry";
 import { ToolError } from "../tools/tool-errors";
 import type {
 	CreateFile,
+	CreateFileOptions,
 	DeleteFile,
+	DeleteFileOptions,
 	Position,
 	Range,
 	RenameFile,
+	RenameFileOptions,
 	TextDocumentEdit,
 	TextEdit,
 	WorkspaceEdit,
@@ -217,54 +220,86 @@ export async function applyEditsThenRename(
 // Workspace Edit Application
 // =============================================================================
 
-interface PendingTextEdit {
-	uri: string;
-	key: string;
-	/** Canonical target plus every supplied/resolved path traversed to reach it. */
-	paths: Set<string>;
-	edits: TextEdit[];
-}
-
-function normalizeTargetPath(filePath: string): string {
-	return process.platform === "win32" ? filePath.toLowerCase() : filePath;
-}
-
-async function canonicalFileKey(uri: string): Promise<string> {
-	if (!uri.startsWith("file://")) return uri;
-	const filePath = uriToFile(uri);
-	const resolved = (await resolveSyscallTarget(filePath, true)) ?? path.resolve(filePath);
-	return normalizeTargetPath(resolved);
-}
-
-/** Resolve symlinked ancestors without following the final component (matches unlink/rename). */
-async function resolveNoFollowPath(uri: string): Promise<string> {
-	if (!uri.startsWith("file://")) return uri;
-	const filePath = uriToFile(uri);
-	const resolved = (await resolveSyscallTarget(filePath, false)) ?? path.resolve(filePath);
-	return normalizeTargetPath(resolved);
-}
+type WorkspaceEditOp =
+	| { kind: "text"; uri: string; edits: TextEdit[] }
+	| { kind: "create"; uri: string; options?: CreateFileOptions }
+	| { kind: "rename"; oldUri: string; newUri: string; options?: RenameFileOptions }
+	| { kind: "delete"; uri: string; options?: DeleteFileOptions };
 
 /**
- * Resolve a text edit's live canonical target key and, when resource ops are present,
- * every path traversed to reach it (so moving or deleting a folder containing a link
- * flushes edits addressed through that link first).
+ * Flatten documentChanges into an ordered op list. Text edits are accumulated
+ * per-URI and flushed before any resource op that touches the same URI (or,
+ * for folder rename/delete, any descendant URI) so that renames, creates, and
+ * deletes always see the correct prior file state.
  */
-async function resolveEditTarget(uri: string, trackPaths: boolean): Promise<{ key: string; paths: Set<string> }> {
-	if (!uri.startsWith("file://")) return { key: uri, paths: new Set([uri]) };
-	const filePath = path.resolve(uriToFile(uri));
-	const followResolved = (await resolveSyscallTarget(filePath, true)) ?? filePath;
-	const key = normalizeTargetPath(followResolved);
-	if (!trackPaths) return { key, paths: new Set([key]) };
-	const paths = new Set<string>([key, normalizeTargetPath(filePath)]);
-	let cur = filePath;
-	for (;;) {
-		const noFollow = await resolveSyscallTarget(cur, false);
-		if (noFollow !== null) paths.add(normalizeTargetPath(noFollow));
-		const parent = path.dirname(cur);
-		if (parent === cur) break;
-		cur = parent;
+function planDocumentChanges(documentChanges: NonNullable<WorkspaceEdit["documentChanges"]>): WorkspaceEditOp[] {
+	const ops: WorkspaceEditOp[] = [];
+	const pending = new Map<string, TextEdit[]>();
+
+	const flushUri = (uri: string) => {
+		const edits = pending.get(uri);
+		if (!edits) return;
+		pending.delete(uri);
+		ops.push({ kind: "text", uri, edits });
+	};
+
+	// Flush the exact URI plus every pending descendant (for folder-level
+	// resource ops where the queued edits target child files of the target).
+	const flushSubtree = (uri: string) => {
+		const prefix = uri.endsWith("/") ? uri : `${uri}/`;
+		const matches: string[] = [];
+		for (const candidate of pending.keys()) {
+			if (candidate === uri || candidate.startsWith(prefix)) matches.push(candidate);
+		}
+		for (const target of matches) {
+			flushUri(target);
+		}
+	};
+
+	for (const change of documentChanges) {
+		if ("textDocument" in change && change.textDocument && "edits" in change && change.edits) {
+			const tdc = change as TextDocumentEdit;
+			const uri = tdc.textDocument.uri;
+			const textEdits = tdc.edits.filter((e): e is TextEdit => "range" in e && "newText" in e);
+			if (textEdits.length > 0) {
+				const prev = pending.get(uri);
+				if (prev) prev.push(...textEdits);
+				else pending.set(uri, [...textEdits]);
+			}
+		} else if ("kind" in change && change.kind) {
+			if (change.kind === "create") {
+				const createOp = change as CreateFile;
+				flushUri(createOp.uri);
+				ops.push({ kind: "create", uri: createOp.uri, options: createOp.options });
+			} else if (change.kind === "rename") {
+				const renameOp = change as RenameFile;
+				// Per LSP §3.16.2 documentChanges are applied in declared order.
+				// Flush both the source subtree (so prior edits land before the move)
+				// AND the destination subtree (so prior edits land on whatever exists
+				// at newUri before the rename overwrites/replaces it — relevant under
+				// `options.overwrite` and `options.ignoreIfExists`).
+				flushSubtree(renameOp.oldUri);
+				flushSubtree(renameOp.newUri);
+				ops.push({
+					kind: "rename",
+					oldUri: renameOp.oldUri,
+					newUri: renameOp.newUri,
+					options: renameOp.options,
+				});
+			} else if (change.kind === "delete") {
+				const deleteOp = change as DeleteFile;
+				flushSubtree(deleteOp.uri);
+				ops.push({ kind: "delete", uri: deleteOp.uri, options: deleteOp.options });
+			}
+		}
 	}
-	return { key, paths };
+
+	// Flush text edits not followed by a resource op.
+	for (const uri of Array.from(pending.keys())) {
+		flushUri(uri);
+	}
+
+	return ops;
 }
 
 /** One filesystem mutation actually performed by {@link applyWorkspaceEdit}. */
@@ -379,222 +414,135 @@ export async function applyWorkspaceEdit(
 	};
 
 	if (edit.documentChanges) {
-		const hasResourceOps = edit.documentChanges.some(change => "kind" in change && Boolean(change.kind));
-		// Reject snippets and per-entry overlaps before mutating anything on disk.
-		for (const change of edit.documentChanges) {
-			if ("textDocument" in change && change.textDocument && "edits" in change && change.edits) {
-				const textEdits = (change as TextDocumentEdit).edits.filter(
-					(e): e is TextEdit => "range" in e && "newText" in e,
-				);
-				sortAndValidateTextEdits(textEdits);
-			}
+		const ops = planDocumentChanges(edit.documentChanges);
+		for (const op of ops) {
+			if (op.kind === "text") sortAndValidateTextEdits(op.edits);
 		}
-
-		// Execute resource ops in declared order and resolve text edit targets against
-		// the live filesystem so earlier creates, deletes, and moves determine which
-		// edits share a physical file.
-		const pending = new Map<string, PendingTextEdit>();
-		const flushKeys = async (keys: Iterable<string>) => {
-			const batch: PendingTextEdit[] = [];
-			for (const key of keys) {
-				const entry = pending.get(key);
-				if (!entry) continue;
-				pending.delete(key);
-				batch.push(entry);
-			}
-			for (const entry of batch) {
-				sortAndValidateTextEdits(entry.edits);
-			}
-			for (const entry of batch) {
-				const filePath = uriToFile(entry.uri);
-				await applyJournaledTextEdits(filePath, entry.edits, recordFileChange);
-				applied.push(`Applied ${entry.edits.length} edit(s) to ${formatPathRelativeToCwd(filePath, cwd)}`);
-				record({ kind: "edit", uri: entry.uri });
-			}
-		};
-		const collectSubtreeKeys = async (uri: string, matches: Set<string>) => {
-			const isFile = uri.startsWith("file://");
-			const target = await resolveNoFollowPath(uri);
-			const prefix = target.endsWith("/") ? target : `${target}/`;
-			for (const [key, entry] of pending) {
-				if (isFile && entry.uri.startsWith("file://")) {
-					for (const candidate of entry.paths) {
-						if (pathIsWithinLexical(target, candidate)) {
-							matches.add(key);
-							break;
-						}
+		for (const op of ops) {
+			if (op.kind === "text") {
+				const filePath = uriToFile(op.uri);
+				await applyJournaledTextEdits(filePath, op.edits, recordFileChange);
+				applied.push(`Applied ${op.edits.length} edit(s) to ${formatPathRelativeToCwd(filePath, cwd)}`);
+				record({ kind: "edit", uri: op.uri });
+			} else if (op.kind === "create") {
+				const filePath = uriToFile(op.uri);
+				await fs.mkdir(path.dirname(filePath), { recursive: true });
+				// Without `overwrite` the create lands only where nothing existed.
+				const before = op.options?.overwrite ? recordFileChange && (await readSnapshot(filePath)) : { text: null };
+				try {
+					if (op.options?.overwrite) {
+						await Bun.write(filePath, "");
+					} else {
+						const handle = await fs.open(filePath, "wx");
+						await handle.close();
 					}
-				} else if (key === target || key.startsWith(prefix)) {
-					matches.add(key);
+				} catch (error) {
+					if (!(op.options?.ignoreIfExists && !op.options.overwrite && isEexist(error))) {
+						throw error;
+					}
+					continue;
 				}
-			}
-		};
-
-		for (const change of edit.documentChanges) {
-			if ("textDocument" in change && change.textDocument && "edits" in change && change.edits) {
-				const tdc = change as TextDocumentEdit;
-				const textEdits = tdc.edits.filter((e): e is TextEdit => "range" in e && "newText" in e);
-				if (textEdits.length === 0) continue;
-				const uri = tdc.textDocument.uri;
-				const target = await resolveEditTarget(uri, hasResourceOps);
-				const prev = pending.get(target.key);
-				if (prev) {
-					prev.edits.push(...textEdits);
-					for (const candidate of target.paths) prev.paths.add(candidate);
-				} else {
-					pending.set(target.key, { uri, key: target.key, paths: target.paths, edits: [...textEdits] });
-				}
-			} else if ("kind" in change && change.kind) {
-				if (change.kind === "create") {
-					const createOp = change as CreateFile;
-					await flushKeys([await canonicalFileKey(createOp.uri)]);
-					const filePath = uriToFile(createOp.uri);
-					await fs.mkdir(path.dirname(filePath), { recursive: true });
-					// Without `overwrite` the create lands only where nothing existed.
-					const before = createOp.options?.overwrite
-						? recordFileChange && (await readSnapshot(filePath))
-						: { text: null };
+				if (before) recordFileChange?.({ path: filePath, tool: "lsp", before: before.text, after: "" });
+				applied.push(`Created ${formatPathRelativeToCwd(filePath, cwd)}`);
+				record({ kind: "create", uri: op.uri });
+			} else if (op.kind === "rename") {
+				const oldPath = uriToFile(op.oldUri);
+				const newPath = uriToFile(op.newUri);
+				await fs.mkdir(path.dirname(newPath), { recursive: true });
+				if (oldPath !== newPath) {
+					// Displace an overwritten destination into a kernel-reserved sibling
+					// temp dir (same filesystem, so the moves stay atomic) instead of
+					// deleting it, so a failed rename (EXDEV, permissions) can restore
+					// it and leave the workspace exactly as it was.
+					let displaced: { dir: string; file: string } | undefined;
+					let overwritten: FileContents[] = [];
 					try {
-						if (createOp.options?.overwrite) {
-							await Bun.write(filePath, "");
-						} else {
-							const handle = await fs.open(filePath, "wx");
-							await handle.close();
+						const targetStat = await fs.lstat(newPath);
+						if (!op.options?.overwrite) {
+							if (op.options?.ignoreIfExists) continue;
+							throw new ToolError(`rename target already exists: ${formatPathRelativeToCwd(newPath, cwd)}`);
+						}
+						// Only displace the destination when it is a distinct file. On a
+						// case-insensitive filesystem a case-only rename resolves both
+						// paths to the same inode; moving newPath aside would move the
+						// source, so let fs.rename change the case in place instead.
+						const sourceStat = await fs.lstat(oldPath);
+						if (sourceStat.dev !== targetStat.dev || sourceStat.ino !== targetStat.ino) {
+							if (recordFileChange) overwritten = await snapshotFiles(newPath);
+							const holdDir = await fs.mkdtemp(path.join(path.dirname(newPath), ".omp-displaced-"));
+							const holdFile = path.join(holdDir, path.basename(newPath));
+							try {
+								await fs.rename(newPath, holdFile);
+							} catch (error) {
+								await fs.rm(holdDir, { recursive: true, force: true }).catch(() => {});
+								throw error;
+							}
+							displaced = { dir: holdDir, file: holdFile };
 						}
 					} catch (error) {
-						if (!(createOp.options?.ignoreIfExists && !createOp.options.overwrite && isEexist(error))) {
-							throw error;
-						}
-						continue;
+						if (!isEnoent(error)) throw error;
 					}
-					if (before) recordFileChange?.({ path: filePath, tool: "lsp", before: before.text, after: "" });
-					applied.push(`Created ${formatPathRelativeToCwd(filePath, cwd)}`);
-					record({ kind: "create", uri: createOp.uri });
-				} else if (change.kind === "rename") {
-					const renameOp = change as RenameFile;
-					// Per LSP §3.16.2 documentChanges are applied in declared order.
-					// Flush both the source subtree (so prior edits land before the move)
-					// AND the destination subtree (so prior edits land on whatever exists
-					// at newUri before the rename overwrites/replaces it — relevant under
-					// `options.overwrite` and `options.ignoreIfExists`).
-					const matched = new Set<string>();
-					await collectSubtreeKeys(renameOp.oldUri, matched);
-					await collectSubtreeKeys(renameOp.newUri, matched);
-					await flushKeys(matched);
-					const oldPath = uriToFile(renameOp.oldUri);
-					const newPath = uriToFile(renameOp.newUri);
-					await fs.mkdir(path.dirname(newPath), { recursive: true });
-					if (oldPath !== newPath) {
-						// Displace an overwritten destination into a kernel-reserved sibling
-						// temp dir (same filesystem, so the moves stay atomic) instead of
-						// deleting it, so a failed rename (EXDEV, permissions) can restore
-						// it and leave the workspace exactly as it was.
-						let displaced: { dir: string; file: string } | undefined;
-						let overwritten: FileContents[] = [];
-						try {
-							const targetStat = await fs.lstat(newPath);
-							if (!renameOp.options?.overwrite) {
-								if (renameOp.options?.ignoreIfExists) continue;
-								throw new ToolError(`rename target already exists: ${formatPathRelativeToCwd(newPath, cwd)}`);
-							}
-							// Only displace the destination when it is a distinct file. On a
-							// case-insensitive filesystem a case-only rename resolves both
-							// paths to the same inode; moving newPath aside would move the
-							// source, so let fs.rename change the case in place instead.
-							const sourceStat = await fs.lstat(oldPath);
-							if (sourceStat.dev !== targetStat.dev || sourceStat.ino !== targetStat.ino) {
-								if (recordFileChange) overwritten = await snapshotFiles(newPath);
-								const holdDir = await fs.mkdtemp(path.join(path.dirname(newPath), ".omp-displaced-"));
-								const holdFile = path.join(holdDir, path.basename(newPath));
-								try {
-									await fs.rename(newPath, holdFile);
-								} catch (error) {
-									await fs.rm(holdDir, { recursive: true, force: true }).catch(() => {});
-									throw error;
-								}
-								displaced = { dir: holdDir, file: holdFile };
-							}
-						} catch (error) {
-							if (!isEnoent(error)) throw error;
-						}
-						const moved = recordFileChange ? await snapshotFiles(oldPath) : [];
-						try {
-							await fs.rename(oldPath, newPath);
-						} catch (error) {
-							if (displaced) {
-								try {
-									await fs.rename(displaced.file, newPath);
-								} catch {
-									// Restoration failed: the destination really is gone, so
-									// report it to reconciliation as an executed delete.
-									if (recordFileChange) journalDelete(overwritten, recordFileChange);
-									record({ kind: "delete", uri: renameOp.newUri });
-								}
-								await fs.rm(displaced.dir, { recursive: true, force: true }).catch(() => {});
-							}
-							throw error;
-						}
-						if (recordFileChange) journalMove(moved, oldPath, newPath, overwritten, recordFileChange);
+					const moved = recordFileChange ? await snapshotFiles(oldPath) : [];
+					try {
+						await fs.rename(oldPath, newPath);
+					} catch (error) {
 						if (displaced) {
-							await fs.rm(displaced.dir, { recursive: true, force: true }).catch((error: unknown) => {
-								logger.debug("LSP rename: failed to remove displaced overwrite target", {
-									displaced: displaced?.dir,
-									error: error instanceof Error ? error.message : String(error),
-								});
+							try {
+								await fs.rename(displaced.file, newPath);
+							} catch {
+								// Restoration failed: the destination really is gone, so
+								// report it to reconciliation as an executed delete.
+								if (recordFileChange) journalDelete(overwritten, recordFileChange);
+								record({ kind: "delete", uri: op.newUri });
+							}
+							await fs.rm(displaced.dir, { recursive: true, force: true }).catch(() => {});
+						}
+						throw error;
+					}
+					if (recordFileChange) journalMove(moved, oldPath, newPath, overwritten, recordFileChange);
+					if (displaced) {
+						await fs.rm(displaced.dir, { recursive: true, force: true }).catch((error: unknown) => {
+							logger.debug("LSP rename: failed to remove displaced overwrite target", {
+								displaced: displaced?.dir,
+								error: error instanceof Error ? error.message : String(error),
 							});
-						}
+						});
 					}
-					applied.push(
-						`Renamed ${formatPathRelativeToCwd(oldPath, cwd)} → ${formatPathRelativeToCwd(newPath, cwd)}`,
-					);
-					record({ kind: "rename", oldUri: renameOp.oldUri, newUri: renameOp.newUri });
-				} else if (change.kind === "delete") {
-					const deleteOp = change as DeleteFile;
-					const matched = new Set<string>();
-					await collectSubtreeKeys(deleteOp.uri, matched);
-					await flushKeys(matched);
-					const filePath = uriToFile(deleteOp.uri);
-					const deleted = recordFileChange ? await snapshotFiles(filePath) : [];
-					try {
-						const stat = await fs.lstat(filePath);
-						if (stat.isDirectory() && !stat.isSymbolicLink() && !deleteOp.options?.recursive) {
-							await fs.rmdir(filePath);
-						} else {
-							await fs.rm(filePath, { recursive: deleteOp.options?.recursive ?? false });
-						}
-					} catch (error) {
-						if (!(deleteOp.options?.ignoreIfNotExists && isEnoent(error))) throw error;
-						continue;
-					}
-					if (recordFileChange) journalDelete(deleted, recordFileChange);
-					applied.push(`Deleted ${formatPathRelativeToCwd(filePath, cwd)}`);
-					record({ kind: "delete", uri: deleteOp.uri });
 				}
+				applied.push(`Renamed ${formatPathRelativeToCwd(oldPath, cwd)} → ${formatPathRelativeToCwd(newPath, cwd)}`);
+				record({ kind: "rename", oldUri: op.oldUri, newUri: op.newUri });
+			} else {
+				const filePath = uriToFile(op.uri);
+				const deleted = recordFileChange ? await snapshotFiles(filePath) : [];
+				try {
+					const stat = await fs.lstat(filePath);
+					if (stat.isDirectory() && !stat.isSymbolicLink() && !op.options?.recursive) {
+						await fs.rmdir(filePath);
+					} else {
+						await fs.rm(filePath, { recursive: op.options?.recursive ?? false });
+					}
+				} catch (error) {
+					if (!(op.options?.ignoreIfNotExists && isEnoent(error))) throw error;
+					continue;
+				}
+				if (recordFileChange) journalDelete(deleted, recordFileChange);
+				applied.push(`Deleted ${formatPathRelativeToCwd(filePath, cwd)}`);
+				record({ kind: "delete", uri: op.uri });
 			}
 		}
-
-		// Flush text edits not followed by a resource op.
-		await flushKeys(Array.from(pending.keys()));
 	} else if (edit.changes) {
-		// Legacy changes-map path: coalesce symlink/real spellings of one physical file
-		// and validate every file's edits before writing any.
+		// Legacy changes-map path: validate every file's edits before writing any.
 		const changes = edit.changes;
-		const grouped = new Map<string, { uri: string; filePath: string; edits: TextEdit[] }>();
+		for (const uri in changes) {
+			sortAndValidateTextEdits(changes[uri]);
+		}
 		for (const uri in changes) {
 			const textEdits = changes[uri];
 			if (textEdits.length === 0) continue;
-			const key = await canonicalFileKey(uri);
-			const existing = grouped.get(key);
-			if (existing) existing.edits.push(...textEdits);
-			else grouped.set(key, { uri, filePath: uriToFile(uri), edits: [...textEdits] });
-		}
-		for (const bucket of grouped.values()) {
-			sortAndValidateTextEdits(bucket.edits);
-		}
-		for (const bucket of grouped.values()) {
-			await applyJournaledTextEdits(bucket.filePath, bucket.edits, recordFileChange);
-			applied.push(`Applied ${bucket.edits.length} edit(s) to ${formatPathRelativeToCwd(bucket.filePath, cwd)}`);
-			record({ kind: "edit", uri: bucket.uri });
+			const filePath = uriToFile(uri);
+			await applyJournaledTextEdits(filePath, textEdits, recordFileChange);
+			applied.push(`Applied ${textEdits.length} edit(s) to ${formatPathRelativeToCwd(filePath, cwd)}`);
+			record({ kind: "edit", uri });
 		}
 	}
 

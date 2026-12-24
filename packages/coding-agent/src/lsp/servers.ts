@@ -1,7 +1,6 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import { throwIfAborted } from "../tools/tool-errors";
 import {
-	clientWorkspaceRoot,
 	getActiveClients,
 	getActiveOrPendingClient,
 	getOrCreateClient,
@@ -275,10 +274,7 @@ export async function reloadServer(client: LspClient, serverName: string, signal
 	// Gate on the binary: some servers (Roslyn) crash on an unknown method (#8571).
 	if (isRustAnalyzerClient(client) || serverName === "rust-analyzer") {
 		// reloadWorkspace refreshes only the projects found at initialize; a new crate needs a restart.
-		const [initial, current] = await Promise.all([
-			client.cargoManifests,
-			listCargoManifests(clientWorkspaceRoot(client), signal),
-		]);
+		const [initial, current] = await Promise.all([client.cargoManifests, listCargoManifests(client.cwd, signal)]);
 		if (initial === undefined || initial !== current) return restartServer(client, serverName);
 		try {
 			await sendRequest(client, "rust-analyzer/reloadWorkspace", undefined, signal);

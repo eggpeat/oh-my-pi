@@ -7,7 +7,7 @@
 import * as path from "node:path";
 import { grep, type GrepMatch } from "@oh-my-pi/pi-natives";
 import { formatPathRelativeToCwd } from "../tools/path-utils";
-import { clientWorkspaceRoot, foreignCheckout, realPathOf } from "./client";
+import { foreignCheckout, realPathOf } from "./client";
 import type { Location, LspClient } from "./types";
 import { uriToFile } from "./uri";
 import { readLocationContext } from "./utils";
@@ -23,7 +23,7 @@ function wordPattern(name: string): RegExp {
 /**
  * Whole-word occurrences of `name` with `filePath`'s extension that no location
  * in `locations` sits on. Scan the file's checkout when it differs from the
- * client's, otherwise scan the client's workspace root.
+ * client's, otherwise scan the client's cwd.
  */
 export async function missingOccurrencesNote(
 	name: string,
@@ -37,7 +37,7 @@ export async function missingOccurrencesNote(
 	const ext = path.extname(filePath);
 	if (!ext || !/^[\w$]+$/.test(name)) return undefined;
 	const checkout = await foreignCheckout(client, filePath);
-	const root = checkout ?? clientWorkspaceRoot(client);
+	const root = checkout ?? client.cwd;
 	let matches: GrepMatch[];
 	try {
 		const result = await grep({

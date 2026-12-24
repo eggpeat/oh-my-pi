@@ -5,14 +5,13 @@ import { isRecord, logger, untilAborted, toError } from "@oh-my-pi/pi-utils";
 import { formatPathRelativeToCwd } from "../tools/path-utils";
 import { throwIfAborted } from "../tools/tool-errors";
 import {
-	clientWorkspaceRoot,
 	getOrCreateClient,
 	LspRequestTimeoutError,
+	LSP_CONTENT_MODIFIED,
 	LspResponseError,
 	sendRequest,
 	supportsDocumentDiagnostics,
 	waitForProjectLoaded,
-	workspaceDocumentPath,
 } from "./client";
 import { getLinterClient } from "./clients";
 import { hasRootMarkerAncestor } from "./config";
@@ -274,8 +273,6 @@ function requestDocumentDiagnostics(
 		});
 }
 
-/** JSON-RPC `ContentModified`: the document changed while the server computed its answer. */
-const LSP_CONTENT_MODIFIED = -32801;
 /** JSON-RPC `ServerCancelled`; on a diagnostic pull, `data.retriggerRequest` says whether to ask again. */
 const LSP_SERVER_CANCELLED = -32802;
 
@@ -586,11 +583,11 @@ export async function captureOpenFileVersions(
 	servers: Array<[string, ServerConfig]>,
 	signal?: AbortSignal,
 ): Promise<ServerVersionMap> {
+	const uri = fileToUri(absolutePath);
 	const versions = new Map<string, number>();
 	await Promise.allSettled(
 		servers.map(async ([serverName, serverConfig]) => {
 			const client = await getOrCreateClient(serverConfig, cwd, undefined, signal);
-			const uri = fileToUri(await workspaceDocumentPath(clientWorkspaceRoot(client), absolutePath));
 			const version = client.openFiles.get(uri)?.version;
 			if (version !== undefined) {
 				versions.set(serverName, version);
@@ -622,6 +619,7 @@ export async function getDiagnosticsForFile(
 	const waitBudgetMs = timeoutMs ?? SINGLE_DIAGNOSTICS_WAIT_TIMEOUT_MS;
 	const pipelineBudgetMs = options.pipelineBudgetMs ?? waitBudgetMs + DIAGNOSTICS_PIPELINE_GRACE_MS;
 
+	const uri = fileToUri(absolutePath);
 	const relPath = formatPathRelativeToCwd(absolutePath, cwd);
 	const allDiagnostics: Diagnostic[] = [];
 	const serverNames: string[] = [];
@@ -650,7 +648,6 @@ export async function getDiagnosticsForFile(
 				// Default: use LSP
 				const client = await getOrCreateClient(serverConfig, cwd, undefined, boundSignal);
 				throwIfAborted(boundSignal);
-				const uri = fileToUri(await workspaceDocumentPath(clientWorkspaceRoot(client), absolutePath));
 				// Content already synced + didSave sent, wait for fresh diagnostics
 				const minVersion = minVersions?.get(serverName);
 				const expectedDocumentVersion = expectedDocumentVersions?.get(serverName);
@@ -748,6 +745,7 @@ export async function formatContent(
 		return { content, failed: false, unsupported: true };
 	}
 
+	const uri = fileToUri(absolutePath);
 	let hadFailure = false;
 
 	// Prefer dedicated formatter/linter servers (`isLinter`) over type-checkers
@@ -775,7 +773,6 @@ export async function formatContent(
 			// a successfully initialized server without formatting support is unsupported.
 			const client = await getOrCreateClient(serverConfig, cwd, undefined, signal);
 			throwIfAborted(signal);
-			const uri = fileToUri(await workspaceDocumentPath(clientWorkspaceRoot(client), absolutePath));
 
 			const caps = client.serverCapabilities;
 			if (!caps?.documentFormattingProvider) {

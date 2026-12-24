@@ -92,7 +92,6 @@ const ServerParams = type({
 	command: "string",
 	args: "string[]",
 	cwd: "string",
-	"spawnCwd?": "string",
 	"env?": "Record<string, string>",
 	"initializationOptions?": "unknown",
 });
@@ -103,7 +102,6 @@ const UnitParams = type({
 	"env?": "Record<string, string>",
 	"initializationOptions?": "unknown",
 	spawnEnv: "Record<string, string>",
-	"spawnCwd?": "string",
 });
 const UnreserveParams = type({ scope: { kind: "'project'", dir: "string" }, key: "string", token: "string" });
 /** Every validated params value keeps its undeclared keys: messages are forwarded and replayed as received. */
@@ -166,7 +164,6 @@ function identityInputs(params: LspServerParams): LspServerParams {
 		command: params.command,
 		args: params.args,
 		cwd: params.cwd,
-		spawnCwd: params.spawnCwd,
 		env: params.env,
 		initializationOptions: params.initializationOptions,
 	};
@@ -972,7 +969,7 @@ export const lspModule: DaemonModule = {
 			application: params.command,
 			args: params.args,
 			env: params.spawnEnv,
-			cwd: params.spawnCwd ?? params.cwd,
+			cwd: params.cwd,
 		});
 		const slot = slotKey(request.scope, request.key);
 		const inputs = identityInputs(params);

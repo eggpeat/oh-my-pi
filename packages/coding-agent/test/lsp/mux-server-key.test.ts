@@ -12,7 +12,6 @@ describe("muxServerKey", () => {
 		["equal-by-value args", {}, { args: [...base.args] }],
 		["env key order", { env: { A: "1", B: "2" } }, { env: { B: "2", A: "1" } }],
 		["an absent env and an empty one", {}, { env: {} }],
-		["an absent spawnCwd and the workspace cwd", {}, { spawnCwd: base.cwd }],
 		[
 			"initialization option key order at every depth",
 			{ initializationOptions: { a: 1, nested: { x: 1, y: 2 } } },
@@ -27,7 +26,6 @@ describe("muxServerKey", () => {
 	it.each<[string, Partial<LspServerParams>, Partial<LspServerParams>]>([
 		["command", {}, { command: "rust-analyzer" }],
 		["cwd", {}, { cwd: "/workspace/other" }],
-		["spawnCwd with the same workspace cwd", {}, { spawnCwd: "/workspace/other-launch" }],
 		["args only", {}, { args: ["--stdio", "--log-level", "4"] }],
 		["split and joined arguments", { args: ["--log-level", "4"] }, { args: ["--log-level 4"] }],
 		["env only", {}, { env: { NODE_OPTIONS: "--max-old-space-size=8192" } }],
