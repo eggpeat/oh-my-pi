@@ -1171,8 +1171,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				this.#enqueueDelivery(jobId, job.errorText ?? job.resultText ?? "");
 			}
 		}
-		// Wave rows stayed for this watch (see #waveRowOwed); arm the eviction of those nothing else takes now.
-		for (const jobId of uniqueJobIds) this.#armWaveEviction(jobId);
+		// Rows stayed for this watch (see #scheduleEviction / #waveRowOwed); arm the eviction of those nothing else takes now.
+		for (const jobId of uniqueJobIds) this.#armDeferredEviction(jobId);
 		return removed;
 	}
 
@@ -1759,7 +1759,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	#scheduleEviction(jobId: string, delayMs: number = this.#retentionMs): void {
 		if (this.#disposed) return;
 		const row = this.#jobs.get(jobId);
-		if (row && this.#waveRowOwed(row)) return;
+		if (row && (this.#waveRowOwed(row) || this.#watchedJobs.has(jobId))) {
+			clearTimeout(this.#evictionTimers.get(jobId));
+			this.#evictionTimers.delete(jobId);
+			return;
+		}
 		if (this.#retentionMs <= 0) {
 			this.#evictJob(jobId, "expired");
 			return;
@@ -1768,8 +1772,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		clearTimeout(this.#evictionTimers.get(jobId));
 		const timer = setTimeout(() => {
 			const current = this.#jobs.get(jobId);
-			if (current && this.#waveRowOwed(current)) {
-				// Owed again since this timer was armed: whoever takes the result arms it anew.
+			if (current && (this.#waveRowOwed(current) || this.#watchedJobs.has(jobId))) {
+				// Owed or watched since this timer was armed: whoever releases it arms eviction anew.
 				this.#evictionTimers.delete(jobId);
 				return;
 			}
@@ -2168,6 +2172,17 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	#armWaveEviction(jobId: string): void {
 		const row = this.#jobs.get(jobId);
 		if (row?.deliveryGroup === undefined || row.endTime === undefined || this.#evictionTimers.has(jobId)) return;
+		this.#scheduleEviction(
+			jobId,
+			this.#consumedJobResults.has(jobId) && this.#consumedResultMayShorten(row)
+				? this.#consumedResultEvictionMs
+				: undefined,
+		);
+	}
+
+	#armDeferredEviction(jobId: string): void {
+		const row = this.#jobs.get(jobId);
+		if (!row || row.endTime === undefined || this.#watchedJobs.has(jobId) || this.#evictionTimers.has(jobId)) return;
 		this.#scheduleEviction(
 			jobId,
 			this.#consumedJobResults.has(jobId) && this.#consumedResultMayShorten(row)
