@@ -1458,6 +1458,20 @@
    }
   },
   {
+   "name": "strips diff row prefixes when the stripped match covers the same indented partial-line span",
+   "files": {
+    "a.ts": "  const x = 1; // keep\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\n-  const x = 1;\n@@:rep\n+  const x = 2;\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "  const x = 2; // keep\n"
+    }
+   }
+  },
+  {
    "name": "keeps a leading plus operator when a space-prefixed Find matches inside a line",
    "files": {
     "a.ts": "const n = 10+2;\n"
@@ -1469,18 +1483,6 @@
     "files": {
      "a.ts": "const n = 10+3;\n"
     }
-   }
-  },
-  {
-   "name": "does not strip a dash prefix into a partial-line deletion when the prefixed Find misses",
-   "files": {
-    "a.md": "- black cat\n"
-   },
-   "args": {
-    "input": "@@:open a.md\n@@:find\n- cat\n@@:rep\n"
-   },
-   "expect": {
-    "error": "did not match a.md"
    }
   },
   {

@@ -1594,7 +1594,8 @@ fn plan_operations(
 		// A diff-shaped operation whose prefixed rows the file does not hold
 		// exactly may have its `-`/`+`/` ` prefixes stripped, provided the
 		// stripped retry spans whole lines (or, for a fuzzy `-`-marked Find
-		// that missed the `-`, covers the exact same spans).
+		// that missed the `-`, covers the same spans ignoring outer spaces and
+		// tabs).
 		let exact = matches!(&located, Ok((_, candidates)) if candidates.iter().all(|c| !c.fuzzy));
 		if !exact
 			&& let Some(unprefixed) = diff_unprefixed(&operation)
@@ -1605,7 +1606,7 @@ fn plan_operations(
 				.all(|c| covers_whole_lines(content, c.start, c.end))
 				|| (unprefixed.find_marked
 					&& matches!(&located, Ok((_, candidates)) if candidates.iter().any(|c| c.fuzzy)
-						&& same_spans(candidates, &found.1))))
+						&& same_spans(content, candidates, &found.1))))
 		{
 			operation = Cow::Owned(unprefixed.operation);
 			located = Ok(found);
@@ -1647,12 +1648,18 @@ fn locate_operation(
 	})
 }
 
-fn same_spans(left: &[Candidate], right: &[Candidate]) -> bool {
+fn trimmed_span(content: &str, start: usize, end: usize) -> (usize, usize) {
+	let trimmed_start = content[start..end].trim_start_matches([' ', '\t']);
+	let lead = end - start - trimmed_start.len();
+	let trimmed = trimmed_start.trim_end_matches([' ', '\t']);
+	(start + lead, start + lead + trimmed.len())
+}
+
+fn same_spans(content: &str, left: &[Candidate], right: &[Candidate]) -> bool {
 	left.len() == right.len()
-		&& left
-			.iter()
-			.zip(right)
-			.all(|(a, b)| a.start == b.start && a.end == b.end)
+		&& left.iter().zip(right).all(|(a, b)| {
+			trimmed_span(content, a.start, a.end) == trimmed_span(content, b.start, b.end)
+		})
 }
 
 struct UnprefixedDiff {
