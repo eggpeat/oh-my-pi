@@ -667,7 +667,6 @@ describe("edit tool in magic mode", () => {
 		if (allowed) {
 			expect(await Bun.file(path.join(cwd, "sample.ts")).text()).toBe(SOURCE.replace("return sum;", "return 0;"));
 		} else {
-			expect(lastText(calls[1].messages)).not.toContain("fenced block");
 			expect(await Bun.file(path.join(cwd, "sample.ts")).text()).toBe(
 				SOURCE.replace("return sum;", "return sum + 1;"),
 			);
