@@ -292,69 +292,6 @@ describe("antigravity-cli planTurn", () => {
 		expect(planTurn([...shortMessages, next], shortLedger).kind).toBe("fresh");
 	});
 
-	it("resumes after a paired tool exchange collapses and rejects arbitrary call edits", () => {
-		const call = {
-			type: "toolCall" as const,
-			id: "w1",
-			name: "write",
-			arguments: { path: "src/gen.ts", content: "x".repeat(1_000) },
-		};
-		const other = { type: "toolCall" as const, id: "r1", name: "read", arguments: { path: "src/a.ts" } };
-		const base: Message[] = [
-			user("generate file"),
-			assistantMessage([{ type: "thinking", thinking: "plan" }, call, other], { stopReason: "toolUse" }),
-			toolResultMessage("w1", "Wrote src/gen.ts", { toolName: "write" }),
-			toolResultMessage("r1", "file contents", { toolName: "read" }),
-			assistantMessage([{ type: "text", text: "done" }], { stopReason: "stop" }),
-		];
-		const ledger = { entries: ledgerEntries(base) };
-		const next = user("continue");
-
-		const collapsed = [...base];
-		collapsed[1] = assistantMessage([{ ...call, arguments: {} }, other], { stopReason: "toolUse" });
-		collapsed[2] = toolResultMessage("w1", "[collapsed 1 tool call (write) — recover: local://7.log]", {
-			toolName: "write",
-			collapsedStub: true,
-		});
-		expect(planTurn([...collapsed, next], ledger)).toEqual({
-			kind: "resume",
-			toolResult: undefined,
-			input: [next],
-		});
-
-		const editedArgs = [...collapsed];
-		editedArgs[1] = assistantMessage([{ ...call, arguments: { path: "src/other.ts" } }, other], {
-			stopReason: "toolUse",
-		});
-		expect(planTurn([...editedArgs, next], ledger).kind).toBe("fresh");
-
-		const renamedCall = [...collapsed];
-		renamedCall[1] = assistantMessage([{ ...call, name: "edit", arguments: {} }, other], { stopReason: "toolUse" });
-		expect(planTurn([...renamedCall, next], ledger).kind).toBe("fresh");
-
-		const uncollapsedOther = [...collapsed];
-		uncollapsedOther[1] = assistantMessage(
-			[
-				{ ...call, arguments: {} },
-				{ ...other, arguments: {} },
-			],
-			{ stopReason: "toolUse" },
-		);
-		expect(planTurn([...uncollapsedOther, next], ledger).kind).toBe("fresh");
-
-		const mismatchedStub = [...collapsed];
-		mismatchedStub[2] = toolResultMessage("w1", "[collapsed 1 tool call (write)]", {
-			toolName: "bash",
-			collapsedStub: true,
-		});
-		expect(planTurn([...mismatchedStub, next], ledger).kind).toBe("fresh");
-
-		const unannotatedStub = [...base];
-		unannotatedStub[1] = assistantMessage([{ ...call, arguments: {} }, other], { stopReason: "toolUse" });
-		unannotatedStub[2] = toolResultMessage("w1", "[collapsed 1 tool call (write)]", { toolName: "write" });
-		expect(planTurn([...unannotatedStub, next], ledger).kind).toBe("fresh");
-	});
-
 	it("reseeds when dropping thinking also changes a tool call", () => {
 		const call = { type: "toolCall" as const, id: "agy_1", name: "read", arguments: { path: "foo" } };
 		const messages = [user("check foo"), assistantMessage([{ type: "thinking", thinking: "old" }, call])];

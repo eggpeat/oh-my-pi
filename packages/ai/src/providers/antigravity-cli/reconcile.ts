@@ -61,7 +61,11 @@ export type TurnPlan =
 
 /** Reuse only a visible prefix the live conversation holds; otherwise fork a recorded turn end or reseed. */
 export function planTurn(messages: readonly Message[], ledger: Ledger | undefined): TurnPlan {
-	if (ledger && messages.length > ledger.entries.length && holdsPrefix(messages, ledger.entries)) {
+	if (
+		ledger &&
+		messages.length > ledger.entries.length &&
+		ledger.entries.every((entry, index) => holds(entry, messages[index]!))
+	) {
 		const tail = messages.slice(ledger.entries.length);
 		const first = tail[0];
 		const toolResult =
@@ -145,51 +149,26 @@ export function ledgerEntries(messages: readonly Message[]): LedgerEntry[] {
 	}));
 }
 
-function holdsPrefix(messages: readonly Message[], entries: readonly LedgerEntry[]): boolean {
-	let collapsedToolCallIds: Set<string> | undefined;
-	for (let index = 0; index < entries.length; index++) {
-		const entry = entries[index]!;
-		const message = messages[index]!;
-		if (
-			entry.role === "toolResult" &&
-			message.role === "toolResult" &&
-			entry.toolResult &&
-			message.collapsedStub === true &&
-			message.toolCallId === entry.toolResult.id &&
-			message.toolName === entry.toolResult.name &&
-			message.isError === entry.toolResult.isError
-		) {
-			collapsedToolCallIds ??= new Set();
-			collapsedToolCallIds.add(message.toolCallId);
-		}
-	}
-	return entries.every((entry, index) => holds(entry, messages[index]!, collapsedToolCallIds));
-}
-
 /** Local elisions keep the live conversation intact only when agy still holds the retained content. */
-function holds(entry: LedgerEntry, message: Message, collapsedToolCallIds?: ReadonlySet<string>): boolean {
+function holds(entry: LedgerEntry, message: Message): boolean {
 	if (entry.role !== message.role) return false;
 	if (message.role === "toolResult") {
 		const result = entry.toolResult;
 		if (!result || message.toolCallId !== result.id) return false;
 		if (message.prunedAt !== undefined) return true;
 		if (message.toolName !== result.name || message.isError !== result.isError) return false;
-		if (message.compactedAt !== undefined || message.collapsedStub === true) return true;
+		if (message.compactedAt !== undefined) return true;
 	}
 	if (entry.digest === transcriptDigest([message])) return true;
 	if (!entry.parts) return false;
 	const parts = ledgerParts(message);
 	const allowTextElision = message.role !== "toolResult";
-	if (matchesParts(parts, entry.parts, { allowTextElision, collapsedToolCallIds }) === 0) return true;
+	if (matchesParts(parts, entry.parts, { allowTextElision }) === 0) return true;
 	if (!entry.parts.some(part => part.type === "image")) return false;
 
 	const prior = imageOmissions(entry.parts);
 	const current = imageOmissions(parts);
-	const dropped = matchesParts(current.parts, prior.parts, {
-		allowTextElision,
-		allowImageOmission: true,
-		collapsedToolCallIds,
-	});
+	const dropped = matchesParts(current.parts, prior.parts, { allowTextElision, allowImageOmission: true });
 	if (dropped === undefined || dropped === 0) return false;
 	if (current.omitted === "all") return !current.parts.some(part => part.type === "image");
 	return typeof prior.omitted === "number" && current.omitted === prior.omitted + dropped;
@@ -425,38 +404,11 @@ function imageOmissions(parts: LedgerPart[]): { parts: LedgerPart[]; omitted: nu
 	return { parts: start === 0 && end === parts.length ? parts : parts.slice(start, end), omitted };
 }
 
-function isCollapsedToolCall(
-	prior: string,
-	current: string,
-	collapsedToolCallIds: ReadonlySet<string> | undefined,
-): boolean {
-	if (!collapsedToolCallIds) return false;
-	const currentCall = JSON.parse(current) as { id?: unknown; name?: unknown; arguments?: unknown };
-	if (
-		typeof currentCall.id !== "string" ||
-		typeof currentCall.name !== "string" ||
-		!collapsedToolCallIds.has(currentCall.id) ||
-		stableStringifyJson(currentCall.arguments) !== "{}"
-	) {
-		return false;
-	}
-	const priorCall = JSON.parse(prior) as { id?: unknown; name?: unknown };
-	return priorCall.id === currentCall.id && priorCall.name === currentCall.name;
-}
-
 /** Match retained parts in order; an image may disappear only when accompanied by a clamp marker. */
 function matchesParts(
 	candidate: readonly LedgerPart[],
 	original: readonly LedgerPart[],
-	{
-		allowTextElision,
-		allowImageOmission,
-		collapsedToolCallIds,
-	}: {
-		allowTextElision: boolean;
-		allowImageOmission?: boolean;
-		collapsedToolCallIds?: ReadonlySet<string>;
-	},
+	{ allowTextElision, allowImageOmission }: { allowTextElision: boolean; allowImageOmission?: boolean },
 ): number | undefined {
 	const dropThinking = !candidate.some(part => part.type === "thinking");
 	let cursor = 0;
@@ -470,14 +422,6 @@ function matchesParts(
 			}
 		} else if (current?.type !== prior.type || current.value !== prior.value) {
 			if (prior.type === "thinking" && dropThinking) continue;
-			if (
-				prior.type === "toolCall" &&
-				current?.type === "toolCall" &&
-				isCollapsedToolCall(prior.value, current.value, collapsedToolCallIds)
-			) {
-				cursor++;
-				continue;
-			}
 			if (prior.type !== "image" || !allowImageOmission) return undefined;
 			dropped++;
 			continue;
