@@ -1498,6 +1498,20 @@
    }
   },
   {
+   "name": "strips diff row prefixes for a pure insertion when the match ends before a trailing comment",
+   "files": {
+    "example.py": "FIRST = 1\nSECOND = 2  # keep\n"
+   },
+   "args": {
+    "input": "@@:open example.py\n@@:find\n FIRST = 1\n SECOND = 2\n@@:rep\n FIRST = 1\n+ADDED = 3\n SECOND = 2\n"
+   },
+   "expect": {
+    "files": {
+     "example.py": "FIRST = 1\nADDED = 3\nSECOND = 2  # keep\n"
+    }
+   }
+  },
+  {
    "name": "a withheld overlapping op never matches text the earlier op wrote",
    "files": {
     "a.ts": "foo();\nbar();\n"

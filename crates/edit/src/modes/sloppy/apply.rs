@@ -1597,7 +1597,9 @@ fn plan_operations(
 		// verbatim may have its `-`/`+`/` ` prefixes stripped, unless a
 		// `-`-marked Find already matched non-fuzzily (literal `-` rows). The
 		// stripped retry must span whole lines, except that a fuzzy `-`-marked
-		// match (missing the `-`) may retry on the exact same spans.
+		// match (missing the `-`) or a pure insertion (the replacement repeats
+		// every Find row as context and only adds `+` rows) may retry on the
+		// exact same spans.
 		let exact = matches!(&located, Ok((_, candidates)) if candidates.iter().all(|c| c.raw));
 		if !exact
 			&& let Some(unprefixed) = diff_unprefixed(&operation)
@@ -1610,7 +1612,9 @@ fn plan_operations(
 				.all(|c| covers_whole_lines(content, c.start, c.end))
 				|| (unprefixed.find_marked
 					&& matches!(&located, Ok((_, candidates)) if candidates.iter().any(|c| c.fuzzy)
-						&& same_spans(candidates, &found.1))))
+						&& same_spans(candidates, &found.1)))
+				|| (unprefixed.context_preserved
+					&& matches!(&located, Ok((_, candidates)) if same_spans(candidates, &found.1))))
 		{
 			operation = Cow::Owned(unprefixed.operation);
 			located = Ok(found);
@@ -1661,8 +1665,12 @@ fn same_spans(left: &[Candidate], right: &[Candidate]) -> bool {
 }
 
 struct UnprefixedDiff {
-	operation:   Operation,
-	find_marked: bool,
+	operation:         Operation,
+	find_marked:       bool,
+	/// The Find has no `-` rows and the replacement repeats every Find row as
+	/// a space-prefixed context row, adding only `+` rows: stripping prefixes
+	/// only inserts lines, never rewrites existing ones.
+	context_preserved: bool,
 }
 
 /// `operation` without unified-diff row prefixes, when it is shaped like a
@@ -1706,6 +1714,15 @@ fn diff_unprefixed(operation: &Operation) -> Option<UnprefixedDiff> {
 	if pattern_text.trim().is_empty() {
 		return None;
 	}
+	let context_preserved = !find_marked && !operation.delete && {
+		let find_rows: Vec<&str> = pattern_text.split('\n').collect();
+		let context_rows: Vec<&str> = text
+			.split('\n')
+			.filter(|row| row.is_empty() || row.starts_with(' '))
+			.map(|row| row.get(1..).unwrap_or_default())
+			.collect();
+		find_rows == context_rows
+	};
 	Some(UnprefixedDiff {
 		operation: Operation {
 			pattern_text,
@@ -1720,6 +1737,7 @@ fn diff_unprefixed(operation: &Operation) -> Option<UnprefixedDiff> {
 			delete: operation.delete,
 		},
 		find_marked,
+		context_preserved,
 	})
 }
 
