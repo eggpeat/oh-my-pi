@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { completeSimple } from "@oh-my-pi/pi-ai";
+import { formatProviderImageOmission } from "@oh-my-pi/pi-ai/images/shared";
 import { streamAntigravityCli } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
 import * as agyBinary from "@oh-my-pi/pi-ai/providers/antigravity-cli/binary";
 import { conversationStorePath } from "@oh-my-pi/pi-ai/providers/antigravity-cli/conversation-store";
@@ -1559,6 +1560,82 @@ describe("AgyHost on-disk conversations", () => {
 			expect(steps[8]).toContain("back on the original branch");
 			expect(steps[8]).not.toContain("branch prompt");
 			expect(steps[8]!.length).toBeLessThan(1_000);
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("restores the same conversation's checkpoint from its on-disk ledger when the live ledger lost more images", async () => {
+		const harness = new Harness();
+		const prompts: ContentBlock[][] = [];
+		const filler = "z".repeat(24_000);
+		const img = (seed: string) => ({ type: "image" as const, data: btoa(`img-${seed}`), mimeType: "image/png" });
+		const host = new AgyHost({
+			schedule: harness.schedule,
+			startTransport: checkpointedLoop(harness, prompts, turn => `${filler}-${turn}`),
+		});
+		try {
+			const originalImages = [img("1"), img("2"), img("3"), img("4"), img("5")];
+			const messages: Message[] = [
+				{ role: "user", content: [{ type: "text", text: "five images" }, ...originalImages], timestamp: 0 },
+			];
+			for (let turn = 0; turn < 8; turn++) {
+				const step = await run(host, harness, messages, harness.geminiDir, "v1");
+				expect(step.output.stopReason).toBe("stop");
+				messages.push(step.output);
+				if (turn < 7) messages.push(user(`continue ${turn}`));
+			}
+			const originalConversation = harness.sessions[0]!;
+
+			// Turn 9 adds two images, clamping two older images out of the live ledger while disk keeps all five.
+			const turn9Messages: Message[] = [
+				{
+					role: "user",
+					content: [
+						{ type: "text", text: "five images" },
+						...originalImages.slice(2),
+						{ type: "text", text: formatProviderImageOmission(2) },
+					],
+					timestamp: 0,
+				},
+				...messages.slice(1),
+				{ role: "user", content: [{ type: "text", text: "two more" }, img("6"), img("7")], timestamp: 0 },
+			];
+			const turn9 = await run(host, harness, turn9Messages, harness.geminiDir, "v1");
+			expect(turn9.output.stopReason).toBe("stop");
+			expect(host.conversationId).toBe(originalConversation);
+			expect(harness.loadSessions).toHaveLength(0);
+
+			// Rewind to turn 8 and add one image so only one older image is omitted; the live ledger now has only three.
+			const rewound: Message[] = [
+				{
+					role: "user",
+					content: [
+						{ type: "text", text: "five images" },
+						...originalImages.slice(1),
+						{ type: "text", text: formatProviderImageOmission(1) },
+					],
+					timestamp: 0,
+				},
+				...messages.slice(1),
+				{ role: "user", content: [{ type: "text", text: "one more" }, img("8")], timestamp: 0 },
+			];
+			const answer = await run(host, harness, rewound, harness.geminiDir, "v1");
+
+			expect(answer.output.stopReason).toBe("stop");
+			expect(harness.sessions).toHaveLength(1);
+			expect(harness.loadSessions).toHaveLength(1);
+			const forkId = harness.loadSessions[0]!;
+			expect(forkId).not.toBe(originalConversation);
+			const steps = storedSteps(harness.geminiDir, forkId);
+			expect(steps).toHaveLength(9);
+			expect(steps[0]).toContain("five images");
+			expect(steps[8]).toContain("one more");
+			expect(steps[8]).not.toContain("two more");
+			expect(steps[8]!.length).toBeLessThan(1_000);
+			const sentImages = prompts.at(-1)!.filter(block => block.type === "image");
+			expect(sentImages).toHaveLength(1);
 		} finally {
 			host.close();
 			fs.rmSync(harness.geminiDir, { recursive: true, force: true });

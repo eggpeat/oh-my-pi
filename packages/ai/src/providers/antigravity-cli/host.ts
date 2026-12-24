@@ -330,15 +330,11 @@ export class AgyHost implements ProviderSessionState {
 			const ledgerForConversation = (conversationId: string): Ledger | undefined => {
 				if (ledgers.has(conversationId)) return ledgers.get(conversationId);
 				let resolved: Ledger | undefined;
-				if (this.#ledger && this.#recorded?.conversationId === conversationId) {
-					resolved = this.#ledger;
-				} else {
-					try {
-						const from = locateConversation(this.#geminiDir, conversationId);
-						resolved = from ? readLedger(from, conversationId) : undefined;
-					} catch (error) {
-						logger.debug("Antigravity CLI checkpoint ledger was unreadable", { error: String(error) });
-					}
+				try {
+					const from = locateConversation(this.#geminiDir, conversationId);
+					resolved = from ? readLedger(from, conversationId) : undefined;
+				} catch (error) {
+					logger.debug("Antigravity CLI checkpoint ledger was unreadable", { error: String(error) });
 				}
 				ledgers.set(conversationId, resolved);
 				return resolved;
