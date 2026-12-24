@@ -1239,6 +1239,168 @@ describe("nested project roots", () => {
 		expect(await Bun.file(realIndex).text()).toBe("./renamed\n");
 	});
 
+	test("treats a file replacing a symlink as independent from the original in documentChanges", async () => {
+		tempDir = TempDir.createSync("omp-lsp-replace-link-edits-");
+		const root = tempDir.path();
+		const original = path.join(root, "original.renameprobe");
+		const link = path.join(root, "link.renameprobe");
+		await Bun.write(original, "ORIG\n");
+		await fs.symlink(original, link);
+		const fresh = path.join(root, "fresh.renameprobe");
+		await Bun.write(fresh, "FRESH\n");
+
+		await applyWorkspaceEdit(
+			{
+				documentChanges: [
+					{ kind: "delete", uri: fileToUri(link) },
+					{ kind: "create", uri: fileToUri(link) },
+					{
+						textDocument: { uri: fileToUri(link), version: null },
+						edits: [
+							{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } }, newText: "NEW\n" },
+						],
+					},
+					{
+						textDocument: { uri: fileToUri(original), version: null },
+						edits: [
+							{
+								range: { start: { line: 0, character: 0 }, end: { line: 0, character: 4 } },
+								newText: "CHANGED",
+							},
+						],
+					},
+				],
+			},
+			root,
+		);
+		expect(await Bun.file(link).text()).toBe("NEW\n");
+		expect(await Bun.file(original).text()).toBe("CHANGED\n");
+
+		await fs.rm(link);
+		await Bun.write(original, "ORIG\n");
+		await fs.symlink(original, link);
+		await applyWorkspaceEdit(
+			{
+				documentChanges: [
+					{ kind: "rename", oldUri: fileToUri(fresh), newUri: fileToUri(link), options: { overwrite: true } },
+					{
+						textDocument: { uri: fileToUri(link), version: null },
+						edits: [
+							{
+								range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } },
+								newText: "REPLACED",
+							},
+						],
+					},
+					{
+						textDocument: { uri: fileToUri(original), version: null },
+						edits: [
+							{
+								range: { start: { line: 0, character: 0 }, end: { line: 0, character: 4 } },
+								newText: "CHANGED",
+							},
+						],
+					},
+				],
+			},
+			root,
+		);
+		expect(await Bun.file(link).text()).toBe("REPLACED\n");
+		expect(await Bun.file(original).text()).toBe("CHANGED\n");
+	});
+
+	test("flushes edits through a symlink inside a directory before moving that directory", async () => {
+		tempDir = TempDir.createSync("omp-lsp-move-dir-with-link-");
+		const root = tempDir.path();
+		const target = path.join(root, "real", "target.renameprobe");
+		const liveLink = path.join(root, "live", "item.renameprobe");
+		const otherItem = path.join(root, "other", "item.renameprobe");
+		const backupDir = path.join(root, "backup");
+		await Bun.write(target, "KEEP\n");
+		await fs.mkdir(path.join(root, "live"), { recursive: true });
+		await fs.symlink(target, liveLink);
+		await Bun.write(otherItem, "KEEP\n");
+
+		await applyWorkspaceEdit(
+			{
+				documentChanges: [
+					{
+						textDocument: { uri: fileToUri(liveLink), version: null },
+						edits: [
+							{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 4 } }, newText: "NEWP" },
+						],
+					},
+					{ kind: "rename", oldUri: fileToUri(path.join(root, "live")), newUri: fileToUri(backupDir) },
+					{
+						kind: "rename",
+						oldUri: fileToUri(path.join(root, "other")),
+						newUri: fileToUri(path.join(root, "live")),
+					},
+				],
+			},
+			root,
+		);
+		expect(await Bun.file(target).text()).toBe("NEWP\n");
+		expect(await Bun.file(liveLink).text()).toBe("KEEP\n");
+	});
+
+	test("preserves repeated insertions from a second server during rename_file", async () => {
+		tempDir = TempDir.createSync("omp-lsp-rename-repeated-inserts-");
+		const root = tempDir.path();
+		await Bun.write(path.join(root, ".git", "HEAD"), "ref: refs/heads/main\n");
+		await Bun.write(path.join(root, "pyproject.toml"), "");
+		const index = path.join(root, "index.renameprobe");
+		const source = path.join(root, "json.renameprobe");
+		const dest = path.join(root, "renamed.renameprobe");
+		await Bun.write(index, "../json\n");
+		await Bun.write(source, "");
+		const insertParent = {
+			range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } },
+			newText: "../",
+		};
+		const renameTarget = {
+			range: { start: { line: 0, character: 3 }, end: { line: 0, character: 7 } },
+			newText: "renamed",
+		};
+		await Bun.write(
+			path.join(root, ".omp", "lsp.json"),
+			JSON.stringify({
+				servers: {
+					"server-a": {
+						command: process.execPath,
+						args: ["run", FIXTURE],
+						fileTypes: [".renameprobe"],
+						rootMarkers: ["pyproject.toml"],
+						isLinter: true,
+						initOptions: {
+							responses: {
+								"workspace/willRenameFiles": { changes: { [fileToUri(index)]: [renameTarget] } },
+							},
+						},
+					},
+					"server-b": {
+						command: process.execPath,
+						args: ["run", FIXTURE],
+						fileTypes: [".renameprobe"],
+						rootMarkers: ["pyproject.toml"],
+						isLinter: true,
+						initOptions: {
+							responses: {
+								"workspace/willRenameFiles": {
+									changes: { [fileToUri(index)]: [insertParent, insertParent] },
+								},
+							},
+						},
+					},
+				},
+			}),
+		);
+
+		const output = await runLspTool(root, { action: "rename_file", file: source, new_name: dest });
+		expect(output).toContain("Renamed");
+		expect(await Bun.file(index).text()).toBe("../../../renamed\n");
+	});
+
 	test("does not share a Python server launched in another folder for the same workspace", async () => {
 		tempDir = TempDir.createSync("omp-lsp-shared-launch-folder-");
 		const harness = await IsolatedDaemon.create();

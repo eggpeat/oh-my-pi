@@ -1155,15 +1155,19 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						existing.edits = [...edits, ...keptOld];
 					} else {
 						// Existing wins; skip identical duplicates and discard overlapping incoming edits.
+						// Compare only against previously accepted edits so repeated inserts in one
+						// answer are all preserved.
+						const keptNew: TextEdit[] = [];
 						let discardedNew = 0;
 						for (const ne of edits) {
 							if (existing.edits.some(ae => isSameTextEdit(ae, ne))) continue;
 							if (existing.edits.some(ae => rangesOverlap(ae.range, ne.range))) {
 								discardedNew++;
 							} else {
-								existing.edits.push(ne);
+								keptNew.push(ne);
 							}
 						}
+						existing.edits.push(...keptNew);
 						if (discardedNew > 0) {
 							existing.conflictServers.add(serverKey);
 							existing.discarded += discardedNew;
