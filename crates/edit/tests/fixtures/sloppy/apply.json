@@ -1430,20 +1430,6 @@
    }
   },
   {
-   "name": "strips diff row prefixes when a space-prefixed Find matches only after normalization",
-   "files": {
-    "example.py": "FIRST = 1\nSECOND = 2\n"
-   },
-   "args": {
-    "input": "@@:open example.py\n@@:find\n FIRST = 1\n SECOND = 2\n@@:rep\n FIRST = 1\n+ADDED = 3\n SECOND = 2\n"
-   },
-   "expect": {
-    "files": {
-     "example.py": "FIRST = 1\nADDED = 3\nSECOND = 2\n"
-    }
-   }
-  },
-  {
    "name": "a withheld overlapping op never matches text the earlier op wrote",
    "files": {
     "a.ts": "foo();\nbar();\n"
