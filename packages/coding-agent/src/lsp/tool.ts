@@ -890,11 +890,17 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			// language servers and hit the wall-clock timeout. A server only has
 			// something useful to say about a rename if it understands one of the
 			// affected file extensions.
-			const relevant = new Map<string, [string, ServerConfig]>();
+			const allLspServers = getLspServers(config);
+			const relevantNames = new Set<string>();
+			const externalTargets = new Map<string, [string, ServerConfig]>();
 			const collectRelevant = (filePath: string) => {
 				for (const [name, serverConfig] of getLspServersForFile(config, filePath)) {
-					const key = `${name}\0${serverConfig.rootDir ?? ""}`;
-					if (!relevant.has(key)) relevant.set(key, [name, serverConfig]);
+					if (config.servers[name] === serverConfig) {
+						relevantNames.add(name);
+					} else {
+						const key = `${name}\0${serverConfig.rootDir ?? ""}`;
+						if (!externalTargets.has(key)) externalTargets.set(key, [name, serverConfig]);
+					}
 				}
 			};
 			collectRelevant(source);
@@ -903,7 +909,18 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				collectRelevant(uriToFile(pair.oldUri));
 				collectRelevant(uriToFile(pair.newUri));
 			}
-			const servers = [...relevant.values()];
+			const servers: Array<[string, ServerConfig]> = [];
+			const seen = new Set<string>();
+			for (const entry of allLspServers) {
+				if (!relevantNames.has(entry[0])) continue;
+				const key = `${entry[0]}\0${entry[1].rootDir ?? ""}`;
+				if (seen.has(key)) continue;
+				seen.add(key);
+				servers.push(entry);
+			}
+			for (const [key, entry] of externalTargets) {
+				if (!seen.has(key)) servers.push(entry);
+			}
 			const respondingServers = new Set<string>();
 			const perServerEdits: Array<{ serverName: string; edit: WorkspaceEdit }> = [];
 			const serverNotes: string[] = [];

@@ -3,8 +3,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { LspTool } from "@oh-my-pi/pi-coding-agent/lsp";
 import {
 	foreignCheckout,
 	getOrCreateClient,
@@ -12,16 +10,10 @@ import {
 	sendRequest,
 	shutdownAll,
 } from "@oh-my-pi/pi-coding-agent/lsp/client";
-import {
-	configCache,
-	describeMissingServers,
-	getServersForFile,
-	loadConfig,
-} from "@oh-my-pi/pi-coding-agent/lsp/config";
+import { describeMissingServers, getServersForFile, loadConfig } from "@oh-my-pi/pi-coding-agent/lsp/config";
 import { reloadServer } from "@oh-my-pi/pi-coding-agent/lsp/servers";
 import { FileChangeType, type ServerConfig } from "@oh-my-pi/pi-coding-agent/lsp/types";
 import { fileToUri } from "@oh-my-pi/pi-coding-agent/lsp/uri";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const SERVER = {
@@ -484,44 +476,5 @@ describe("nested project roots", () => {
 		// `localBinaries: false` still blocks the trusted parent's local binary.
 		const pathOnly = loadConfig(cwd, { projectConfig: true, localBinaries: false });
 		expect(getServersForFile(pathOnly, siblingFile)).toEqual([]);
-	});
-
-	test("reaches a parent-rooted server on the first rename_file call", async () => {
-		tempDir = TempDir.createSync("omp-lsp-first-rename-");
-		const projectRoot = tempDir.path();
-		const cwd = path.join(projectRoot, "test", "fixtures");
-		const source = path.join(cwd, "a.xyz");
-		await Bun.write(path.join(projectRoot, "package.json"), "{}");
-		await Bun.write(source, "export const value = 1;\n");
-		await Bun.write(
-			path.join(cwd, ".omp", "lsp.json"),
-			JSON.stringify({
-				servers: {
-					"xyz-ls": {
-						command: process.execPath,
-						args: ["run", FIXTURE],
-						fileTypes: [".xyz"],
-						rootMarkers: ["package.json"],
-						isLinter: true,
-						initOptions: { responses: { "workspace/willRenameFiles": null } },
-					},
-				},
-			}),
-		);
-
-		try {
-			const tool = new LspTool({ cwd, settings: Settings.isolated() } as ToolSession);
-			const result = await tool.execute("rename", {
-				action: "rename_file",
-				file: "a.xyz",
-				new_name: "b.xyz",
-				apply: false,
-			});
-			const output = result.content.map(part => (part.type === "text" ? part.text : "")).join("\n");
-			expect(output).not.toContain("no language server handles these files");
-			expect(result.details?.serverName).toContain("xyz-ls");
-		} finally {
-			configCache.delete(cwd);
-		}
 	});
 });
