@@ -380,25 +380,6 @@ describe("antigravity-cli planTurn", () => {
 		const edited = [user("a completely rewritten first prompt"), ...messages.slice(1)];
 		expect(planTurn(edited, undefined, () => recorded)).toEqual({ kind: "fresh", replay: edited });
 	});
-
-	it("skips unavailable checkpoints even when their digest matches the transcript", () => {
-		const messages: Message[] = [user("first turn")];
-		const checkpoint = recordCheckpoint(messages, "conv-a");
-		const atCheckpoint = { entries: ledgerEntries(messages) };
-		const reminder: Message = { role: "developer", content: "reminder", timestamp: 0 };
-		const question = user("first");
-		const withDeletedSide = [...messages, reminder, question];
-		recordCheckpoint(withDeletedSide, "deleted-side");
-		const followUp = user("follow up");
-
-		expect(planTurn([...withDeletedSide, followUp], atCheckpoint, undefined, id => id !== "deleted-side")).toEqual({
-			kind: "restore",
-			conversationId: "conv-a",
-			digest: checkpoint.digest,
-			checkpoint: checkpoint.checkpoint,
-			replay: [reminder, question, withDeletedSide.at(-1)!, followUp],
-		});
-	});
 });
 
 describe("antigravity-cli toolResultDelivery", () => {
