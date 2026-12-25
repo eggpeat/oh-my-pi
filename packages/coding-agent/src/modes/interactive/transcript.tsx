@@ -43,6 +43,7 @@ import type {
 import { buildWireReferenceResolver, type WireReferenceResolver } from "../../atoms";
 import { type AgentViewSession, isLocalAgentSession, localObfuscator } from "../../session/agent-session-handle";
 import type { RequestTrace } from "../../session/request-trace";
+import { EMPTY_LINK_TARGETS } from "../../session/transcript/link-targets";
 import type { BashExecutionMessage, PythonExecutionMessage } from "../../session/transcript/messages";
 import type { ToolActivityMode } from "../settings";
 import { messageBlock, readTranscriptPresentation } from "../../session/transcript/transcript-presentation";
@@ -404,7 +405,7 @@ export class TranscriptPresenter {
 		// Spoken replies never take the coding agent's pending prompt reaction.
 		const reactionTarget = options?.spoken ? undefined : this.#reactionTarget;
 		const transcript = this.#host.shell.transcript;
-		const linkTargets = options?.linkTargets ?? this.#host.linkTargets();
+		const linkTargets = options?.linkTargets ?? (message ? this.#host.linkTargets() : EMPTY_LINK_TARGETS);
 		const offset = options?.contentOffset;
 		if (transcript.repairing && !options?.before && message) {
 			const block = transcript.reuse(assistantKey(message, offset), candidate => {

@@ -14,7 +14,7 @@ export interface LinkTargetHost {
 	resolveAssistantMessageLinkHrefs(hrefs: readonly string[]): Promise<ReadonlyMap<string, string>>;
 }
 
-const EMPTY_LINK_TARGETS: ReadonlyMap<string, string> = new Map();
+export const EMPTY_LINK_TARGETS: ReadonlyMap<string, string> = new Map();
 /** The viewed session's resolved targets. */
 const kLinkTargets = Symbol("linkTargets");
 /** A text block's link destinations, revalidated against its text (streaming blocks grow in place). */

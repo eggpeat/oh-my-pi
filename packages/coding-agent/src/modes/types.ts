@@ -308,7 +308,7 @@ export interface ExecRunPresentation {
 
 /** Options of {@link InteractiveModeContext.presentAssistant}. */
 export interface PresentAssistantOptions {
-	/** Destinations of relative links (default: the viewed session's resolved targets). */
+	/** Destinations of relative links (default: the viewed session's resolved targets when `message` is given, else empty). */
 	readonly linkTargets?: ReadonlyMap<string, string>;
 	/** Index in the full reply of the segment's first block (a segment drawn after a tool call). */
 	readonly contentOffset?: number;
