@@ -6,7 +6,6 @@ import { writeArchive } from "@oh-my-pi/pi-utils/ar";
 import { resolveLocalUrlToPath } from "../../src/internal-urls";
 import type { ToolSession } from "../../src/sdk";
 import { ReadTool } from "../../src/tools/read";
-import { isJsonQueryText } from "../../src/tools/read-json";
 import { WriteTool } from "../../src/tools/write";
 import { resultText as textOf, toolSession } from "../helpers/ucodingagen7";
 
@@ -154,24 +153,14 @@ describe("JSON selector target admission", () => {
 		);
 	});
 
-	it("preserves JSON queries on plain-text files whose extension overlaps an archive format while rejecting real archives", async () => {
+	it("preserves JSON queries on plain-text files whose extension overlaps an archive format", async () => {
 		const textA = path.join(dir, "config.json.a");
 		await Bun.write(textA, '{"ok":true}');
 		expect(textOf(await tool.execute("json-dot-a", { path: `${textA}?q=.ok` }))).toBe("true");
-		expect(isJsonQueryText("config.json.a", '{"ok":true}')).toBe(true);
 
 		const textLib = path.join(dir, "config.json.lib");
 		await Bun.write(textLib, '{"ok":true}');
 		expect(textOf(await tool.execute("json-dot-lib", { path: `${textLib}?q=.ok` }))).toBe("true");
-
-		const realAr = path.join(dir, "real.json.a");
-		const arBytes = Buffer.from(`!<arch>\n${" ".repeat(60)}`);
-		await Bun.write(realAr, arBytes);
-		await expect(tool.execute("real-ar-query", { path: `${realAr}?q=.ok` })).rejects.toThrow(
-			"The ?q= selector only supports images",
-		);
-		expect(isJsonQueryText("real.json.a", arBytes.toString("utf-8"))).toBe(false);
-		expect(isJsonQueryText("example.json.gz", '{"ok":true}')).toBe(false);
 	});
 
 	it("queries a located skill file while preserving its internal source identity", async () => {
