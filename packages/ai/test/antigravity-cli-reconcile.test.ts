@@ -414,6 +414,16 @@ describe("antigravity-cli planTurn", () => {
 			pendingToolCall: undefined,
 			replay: [partial, reminder, question],
 		});
+
+		const withDeletedSide = [...inFlight, reminder, question];
+		recordCheckpoint(withDeletedSide, "deleted-side");
+		const followUp = user("follow up");
+		expect(planTurn([...withDeletedSide, followUp], liveLedger, undefined, id => id !== "deleted-side")).toEqual({
+			kind: "continue",
+			toolResult: undefined,
+			pendingToolCall: { id: call.id, name: "bash" },
+			replay: [reminder, question, withDeletedSide.at(-1)!, followUp],
+		});
 	});
 });
 

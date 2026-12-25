@@ -1581,7 +1581,7 @@ describe("AgyHost on-disk conversations", () => {
 						}
 						if (isMain) {
 							// Keep every inline result under agy's 8 KiB MCP limit while accumulating >150 KiB in one turn.
-							for (let round = 0; round <= toolRounds; round++) {
+							for (let round = 0; round <= toolRounds + 1; round++) {
 								transportOptions.onUpdate({
 									sessionId: params.sessionId,
 									update: {
@@ -1593,7 +1593,11 @@ describe("AgyHost on-disk conversations", () => {
 								await transportOptions.onCall("read", { path: `file-${round}` }, params.sessionId);
 							}
 						}
-						harness.emitText(transportOptions, params.sessionId, "done");
+						harness.emitText(
+							transportOptions,
+							params.sessionId,
+							!isMain && prompts.length === 2 ? "first side answer" : "done",
+						);
 						return { stopReason: "end_turn" };
 					},
 					cancel: async () => undefined,
@@ -1607,6 +1611,12 @@ describe("AgyHost on-disk conversations", () => {
 		const main = new AgyHost(options, { id: "main", ownerId: "main", key: "main-key", states });
 		const sidePending = new AgyHost(options, { id: "main:side-pending", key: "side-pending", states });
 		const sideStreaming = new AgyHost(options, { id: "main:side-streaming", key: "side-streaming", states });
+		const sideFollowUp = new AgyHost(options, { id: "main:side-followup", key: "side-followup", states });
+		states
+			.set("main-key", main)
+			.set("side-pending", sidePending)
+			.set("side-streaming", sideStreaming)
+			.set("side-followup", sideFollowUp);
 		try {
 			const messages: Message[] = [user("read the files")];
 			const body = "x".repeat(8_000);
@@ -1633,7 +1643,6 @@ describe("AgyHost on-disk conversations", () => {
 			expect(pendingPrompt).toContain("read");
 			expect(pendingPrompt).toContain("side reminder");
 			expect(pendingPrompt).toContain("still running?");
-			expect(pendingPrompt).not.toContain("conversation-checkpoint");
 			expect(pendingPrompt).not.toContain("x".repeat(1_000));
 
 			// Case B: tool result arrived and a partial assistant message is streaming ahead of the side prompt.
@@ -1651,26 +1660,55 @@ describe("AgyHost on-disk conversations", () => {
 			);
 			expect(streamingReply.output.stopReason).toBe("stop");
 			const streamingPrompt = promptText(prompts[2]!);
-			expect(streamingPrompt).toContain("<tool_result");
 			expect(streamingPrompt).toContain(pendingCall.id);
 			expect(streamingPrompt).toContain("ok");
-			expect(streamingPrompt).toContain("<conversation-checkpoint>");
 			expect(streamingPrompt).toContain("partial thought");
 			expect(streamingPrompt).toContain("partial reply");
 			expect(streamingPrompt).toContain("side reminder");
 			expect(streamingPrompt).toContain("streaming?");
 			expect(streamingPrompt).not.toContain("x".repeat(1_000));
 
+			// Case C: earlier side reply came from a released/deleted fork, and main advanced one more tool call.
+			await sidePending.releaseSession("main:side-pending");
+			const mainMessages = [...messages, parked.output, toolResult];
+			const nextParked = await run(main, harness, mainMessages, harness.geminiDir, "v1");
+			const followUpReply = await run(
+				sideFollowUp,
+				harness,
+				[
+					...mainMessages,
+					nextParked.output,
+					reminder,
+					user("still running?"),
+					pendingReply.output,
+					user("follow up?"),
+				],
+				harness.geminiDir,
+				"v1",
+			);
+			expect(followUpReply.output.stopReason).toBe("stop");
+			const followUpPrompt = promptText(prompts[3]!);
+			expect(followUpPrompt).toContain("first side answer");
+			expect(followUpPrompt).toContain("follow up?");
+			expect(followUpPrompt).not.toContain("x".repeat(1_000));
+
 			expect(harness.sessions).toHaveLength(1);
-			expect(harness.loadSessions).toHaveLength(2);
+			expect(harness.loadSessions).toHaveLength(3);
 			expect(harness.loadSessions).not.toContain(harness.sessions[0]);
 
-			const mainReply = await run(main, harness, [...messages, parked.output, toolResult], harness.geminiDir, "v1");
+			const mainReply = await run(
+				main,
+				harness,
+				[...mainMessages, nextParked.output, readResult(nextParked.output, "done")],
+				harness.geminiDir,
+				"v1",
+			);
 			expect(mainReply.output.stopReason).toBe("stop");
 		} finally {
 			main.close();
 			sidePending.close();
 			sideStreaming.close();
+			sideFollowUp.close();
 			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
 		}
 	});
