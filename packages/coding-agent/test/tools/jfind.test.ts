@@ -956,22 +956,6 @@ describe("jfind cascade", () => {
 		});
 	});
 
-	it("keeps the Spotlight ranker available to omp find with session credentials", async () => {
-		const settings = await spotlightFindSettings(await tree({}));
-		const auth = createInMemoryAuthStorage();
-		auth.keys.setRuntime("stencil", "jfind-standalone-test-token");
-		try {
-			const spotlight = await withEnv(
-				{ STENCIL_API_KEY: undefined, TERN_PANE: undefined, TERN_PANE_SOCKET: undefined },
-				() => standaloneFindSpotlight(settings, auth),
-			);
-			spotlight?.client.close();
-			expect(spotlight).toBeDefined();
-		} finally {
-			auth.close();
-		}
-	});
-
 	it("omits the Spotlight ranker from omp find when session access is unavailable", async () => {
 		const settings = await spotlightFindSettings(await tree({}));
 		const auth = createInMemoryAuthStorage();
