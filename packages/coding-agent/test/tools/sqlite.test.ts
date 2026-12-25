@@ -495,6 +495,78 @@ describe("SQLite tool support", () => {
 		);
 	});
 
+	it("peels and honors trailing :raw and line selectors on SQLite query paths", async () => {
+		const fullPayload = "x".repeat(320);
+		const rawInline = await readTool.execute("sqlite-raw-inline", {
+			path: `${sqlitePath}?q=SELECT id, payload FROM wide_rows WHERE id=1:raw`,
+		});
+		const rawInlineText = rawInline.content
+			.filter(block => block.type === "text")
+			.map(block => block.text ?? "")
+			.join("\n");
+		expect(rawInline.details?.raw).toBe(true);
+		expect(rawInlineText).toContain(fullPayload);
+
+		const rawArg = await readTool.execute("sqlite-raw-arg", {
+			path: `${sqlitePath}?q=SELECT id, payload FROM wide_rows WHERE id=1`,
+			raw: true,
+		} as never);
+		const rawArgText = rawArg.content
+			.filter(block => block.type === "text")
+			.map(block => block.text ?? "")
+			.join("\n");
+		expect(rawArg.details?.raw).toBe(true);
+		expect(rawArgText).toContain(fullPayload);
+
+		const rawRange = await read(`${sqlitePath}?q=SELECT id, payload FROM wide_rows WHERE id=1:raw:3`);
+		expect(rawRange).toContain(fullPayload);
+		expect(rawRange).not.toContain("| id");
+		expect(rawRange.split("\n")).toHaveLength(1);
+
+		const ranged = await read(`${sqlitePath}?q=SELECT name FROM users ORDER BY id:1-2`);
+		expect(ranged).toContain("| name");
+		expect(ranged).toContain("Alice");
+		expect(ranged).toContain("Carol");
+		expect(ranged).not.toContain("Dave");
+		expect(ranged).toContain("[3 more lines in SQLite query output. Use :6- to continue]");
+
+		const tailed = await read(`${sqlitePath}?q=SELECT name FROM users ORDER BY id:-2`);
+		expect(tailed).toContain("Eve");
+		expect(tailed).toContain("Frank");
+		expect(tailed).not.toContain("Alice");
+
+		const tableRaw = await read(`${sqlitePath}:wide_rows?limit=1:raw`);
+		expect(tableRaw).toContain(fullPayload);
+
+		const quotedColon = await read(`${sqlitePath}?q=SELECT 'value:raw' AS v`);
+		expect(quotedColon).toContain("value:raw");
+
+		// Row lookups without a query string keep trailing numeric/keyword keys intact.
+		const rowLookup = await read(`${sqlitePath}:users:2`);
+		expect(rowLookup).toContain("name: Bob");
+
+		const vscdb = await stampFreshDb("state-raw.vscdb");
+		expect(await read(`${vscdb}?q=SELECT payload FROM wide_rows WHERE id=1:raw`)).toContain(fullPayload);
+
+		// Vertical fallback (too many columns for horizontal layout) also skips width truncation in raw mode.
+		const manyCols = Array.from({ length: 32 }, (_, i) => `col_${i + 1} TEXT`).join(", ");
+		const wideVerticalPath = path.join(tmpDir, "wide-vertical.sqlite");
+		const wideDb = memDb(`CREATE TABLE wide (${manyCols});`);
+		try {
+			const values = Array.from({ length: 32 }, (_, i) => (i === 0 ? `'${fullPayload}'` : `'v_${i + 1}'`)).join(
+				", ",
+			);
+			wideDb.run(`INSERT INTO wide VALUES (${values})`);
+			await Bun.write(wideVerticalPath, wideDb.serialize());
+		} finally {
+			wideDb.close();
+		}
+		const nonVerticalTruncated = await read(`${wideVerticalPath}?q=SELECT * FROM wide`);
+		expect(nonVerticalTruncated).not.toContain(fullPayload);
+		const verticalRaw = await read(`${wideVerticalPath}?q=SELECT * FROM wide:raw`);
+		expect(verticalRaw).toContain(fullPayload);
+	});
+
 	it("keeps rendered tables within the width budget, falling back to vertical row blocks for many columns (#3107)", () => {
 		const wide = renderTable(["id", "payload"], [{ id: 1, payload: "x".repeat(320) }], pageOpts("wide_rows", 1));
 		for (const line of wide.split("\n")) expect(Bun.stringWidth(line)).toBeLessThanOrEqual(120);

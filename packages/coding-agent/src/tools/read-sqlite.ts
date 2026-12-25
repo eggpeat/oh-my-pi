@@ -1,18 +1,24 @@
 import type { Database } from "bun:sqlite";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import { errorMessage, openSqliteReader } from "@oh-my-pi/pi-utils";
+import { errorMessage, openSqliteReader, splitPathAndSel } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "../sdk";
 import type { ReadToolDetails } from "./details/read";
 import { applyListLimit } from "./list-limit";
 import type { LimitsInput } from "./output-meta";
 import { resolveReadPath } from "./path-utils";
-import { prependSuffixResolutionNotice, toReadTruncationStats } from "./read-format";
+import {
+	buildInMemorySelectorResult,
+	markRawSuffixResolution,
+	prependSuffixResolutionNotice,
+	toReadTruncationStats,
+} from "./read-format";
 import {
 	findSuffixMatchCached,
 	isNotFoundError,
 	isRemoteMountPath,
 	type SuffixMatchCache,
 } from "./read-path-resolution";
+import { isRawSelector, type ParsedSelector, parseSel } from "./read-selector";
 import * as sqlite from "./sqlite-reader";
 import { DEFAULT_MAX_LINES, truncateHead } from "./streaming-output";
 import { ToolError, throwIfAborted } from "./tool-errors";
@@ -70,18 +76,35 @@ export async function resolveSqliteReadPath(
 	return null;
 }
 
+/** Peels a trailing read selector (`:raw`, line range, or tail) off a SQLite query string. */
+function splitSqliteQuerySelector(queryString: string): {
+	queryString: string;
+	parsedSel: ParsedSelector;
+} {
+	if (!queryString) return { queryString, parsedSel: { kind: "none" } };
+	// Prefix `?` so `splitPathAndSel` sees `colon > 0` even for a bare `?:raw` query string.
+	const split = splitPathAndSel(`?${queryString}`);
+	if (split.sel === undefined) return { queryString, parsedSel: { kind: "none" } };
+	const parsedSel = parseSel(split.sel);
+	if (parsedSel.kind !== "raw" && parsedSel.kind !== "lines" && parsedSel.kind !== "tail") {
+		return { queryString, parsedSel: { kind: "none" } };
+	}
+	return { queryString: split.path.slice(1), parsedSel };
+}
+
 /** Renders every selector but the table listing, which is truncated and limit-flagged separately. */
 function renderSelection(
 	db: Database,
 	selector: Exclude<sqlite.SqliteSelector, { kind: "list" }>,
 	dbPath: string,
+	raw: boolean,
 ): string {
 	switch (selector.kind) {
 		case "schema": {
 			const { table, sampleLimit } = selector;
 			const sample = sqlite.queryRows(db, table, { limit: sampleLimit, offset: 0 });
 			const schema = sqlite.getTableSchema(db, table);
-			const output = sqlite.renderSchema(schema, { columns: sample.columns, rows: sample.rows });
+			const output = sqlite.renderSchema(schema, { columns: sample.columns, rows: sample.rows }, { raw });
 			const remaining = sqlite.formatRemainingRows(sample.totalCount, sample.rows.length);
 			if (remaining === null) return output;
 			return `${output}\n[${remaining}; append :${table}?limit=20&offset=${sample.rows.length} to the database path to continue]`;
@@ -91,12 +114,12 @@ function renderSelection(
 			const lookup = sqlite.resolveTableRowLookup(db, table);
 			const row =
 				lookup.kind === "pk" ? sqlite.getRowByKey(db, table, lookup, key) : sqlite.getRowByRowId(db, table, key);
-			return row ? sqlite.renderRow(row) : `No row found in table '${table}' for key '${key}'.`;
+			return row ? sqlite.renderRow(row, { raw }) : `No row found in table '${table}' for key '${key}'.`;
 		}
 		case "query": {
 			const { table, offset, limit, where, order } = selector;
 			const { columns, rows, totalCount } = sqlite.queryRows(db, table, selector);
-			return sqlite.renderTable(columns, rows, { totalCount, offset, limit, table, dbPath, where, order });
+			return sqlite.renderTable(columns, rows, { totalCount, offset, limit, table, dbPath, where, order, raw });
 		}
 		case "raw": {
 			const { sql, page } = selector;
@@ -107,6 +130,7 @@ function renderSelection(
 				limit: result.rows.length || DEFAULT_MAX_LINES,
 				table: "query",
 				dbPath,
+				raw,
 			});
 			if (!result.truncated) return output;
 			if (!page) {
@@ -137,12 +161,22 @@ export function headTruncatedResult(
 }
 
 export async function readSqlite(
+	session: ToolSession,
 	resolvedSqlitePath: ResolvedSqliteReadPath,
+	lineSelector?: string,
 	signal?: AbortSignal,
+	programmatic?: boolean,
 ): Promise<AgentToolResult<ReadToolDetails>> {
 	throwIfAborted(signal);
-	const { absolutePath, suffixResolution } = resolvedSqlitePath;
-	const selector = sqlite.parseSqliteSelector(resolvedSqlitePath.sqliteSubPath, resolvedSqlitePath.queryString);
+	const { absolutePath } = resolvedSqlitePath;
+	const querySplit = splitSqliteQuerySelector(resolvedSqlitePath.queryString);
+	const parsedSel = querySplit.parsedSel.kind !== "none" ? querySplit.parsedSel : parseSel(lineSelector);
+	const raw = isRawSelector(parsedSel);
+	const selector = sqlite.parseSqliteSelector(resolvedSqlitePath.sqliteSubPath, querySplit.queryString);
+	const suffixResolution = resolvedSqlitePath.suffixResolution
+		? { ...resolvedSqlitePath.suffixResolution }
+		: undefined;
+	markRawSuffixResolution(suffixResolution, raw);
 	const details: ReadToolDetails = { resolvedPath: absolutePath, suffixResolution };
 
 	let db: Database | null = null;
@@ -150,14 +184,32 @@ export async function readSqlite(
 		db = openSqliteReader(absolutePath);
 		throwIfAborted(signal);
 		if (selector.kind !== "list") {
-			const output = renderSelection(db, selector, absolutePath);
-			return toolResult<ReadToolDetails>(details)
-				.text(prependSuffixResolutionNotice(output, suffixResolution))
-				.sourcePath(absolutePath)
-				.done();
+			const output = prependSuffixResolutionNotice(
+				renderSelection(db, selector, absolutePath, raw),
+				suffixResolution,
+			);
+			if (parsedSel.kind !== "none") {
+				return buildInMemorySelectorResult(session, output, parsedSel, {
+					details,
+					sourcePath: absolutePath,
+					entityLabel: "SQLite query output",
+					programmatic,
+					immutable: true,
+				});
+			}
+			return toolResult<ReadToolDetails>(details).text(output).sourcePath(absolutePath).done();
 		}
 		const listLimit = applyListLimit(sqlite.listTables(db), { limit: 500 });
-		const output = prependSuffixResolutionNotice(sqlite.renderTableList(listLimit.items), suffixResolution);
+		const output = prependSuffixResolutionNotice(sqlite.renderTableList(listLimit.items, { raw }), suffixResolution);
+		if (parsedSel.kind !== "none") {
+			return buildInMemorySelectorResult(session, output, parsedSel, {
+				details,
+				sourcePath: absolutePath,
+				entityLabel: "SQLite table list",
+				programmatic,
+				immutable: true,
+			});
+		}
 		return headTruncatedResult(details, output, absolutePath, { resultLimit: listLimit.meta.resultLimit?.reached });
 	} catch (error) {
 		if (error instanceof ToolError) throw error;
