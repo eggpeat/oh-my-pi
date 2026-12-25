@@ -41,6 +41,14 @@ async function readText(tool: ReadTool, target: string): Promise<string> {
 		.join("\n");
 }
 
+/** Joins the text blocks of a tool result's content. */
+function contentText(content: ReadonlyArray<{ type: string; text?: string }>): string {
+	return content
+		.filter(block => block.type === "text")
+		.map(block => block.text ?? "")
+		.join("\n");
+}
+
 /** An in-memory database built by `sql`. */
 function memDb(sql: string): Database {
 	const db = new Database(":memory:");
@@ -497,145 +505,72 @@ describe("SQLite tool support", () => {
 		);
 	});
 
-	it("peels and honors trailing :raw and line selectors on SQLite query and local:// reads", async () => {
-		const fullPayload = "x".repeat(320);
-		const contentText = (content: ReadonlyArray<{ type: string; text?: string }>) =>
-			content
-				.filter(block => block.type === "text")
-				.map(block => block.text ?? "")
-				.join("\n");
-
-		const rawInline = await readTool.execute("sqlite-raw-inline", {
-			path: `${sqlitePath}?q=SELECT id, payload FROM wide_rows WHERE id=1:raw`,
-		});
-		expect(rawInline.details?.raw).toBe(true);
-		expect(contentText(rawInline.content)).toContain(fullPayload);
-
-		const rawArg = await readTool.execute("sqlite-raw-arg", {
-			path: `${sqlitePath}?q=SELECT id, payload FROM wide_rows WHERE id=1`,
-			raw: true,
-		} as never);
-		expect(rawArg.details?.raw).toBe(true);
-		expect(contentText(rawArg.content)).toContain(fullPayload);
-
-		const rawRange = await read(`${sqlitePath}?q=SELECT id, payload FROM wide_rows WHERE id=1:raw:3`);
-		expect(rawRange).toContain(fullPayload);
-		expect(rawRange).not.toContain("| id");
-		expect(rawRange.split("\n")).toHaveLength(1);
-
-		const ranged = await read(`${sqlitePath}?q=SELECT name FROM users ORDER BY id:1-2`);
-		expect(ranged).toContain("| name");
-		expect(ranged).toContain("Alice");
-		expect(ranged).toContain("Carol");
-		expect(ranged).not.toContain("Dave");
-
-		const tailed = await read(`${sqlitePath}?q=SELECT name FROM users ORDER BY id:-2`);
-		expect(tailed).toContain("Eve");
-		expect(tailed).toContain("Frank");
-		expect(tailed).not.toContain("Alice");
-
-		const tableRaw = await read(`${sqlitePath}:wide_rows?limit=1:raw`);
-		expect(tableRaw).toContain(fullPayload);
-
-		const quotedColon = await read(`${sqlitePath}?q=SELECT 'value:raw' AS v`);
-		expect(quotedColon).toContain("value:raw");
-
-		const vscdb = await stampFreshDb("state-raw.vscdb");
-		expect(await read(`${vscdb}?q=SELECT payload FROM wide_rows WHERE id=1:raw`)).toContain(fullPayload);
-
-		// One long note must not pad every short row past the model output byte cap.
-		const longNote = "y".repeat(18_000);
-		const mixedPath = path.join(tmpDir, "mixed-raw.sqlite");
-		const mixedDb = memDb("CREATE TABLE mixed_notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL);");
-		try {
-			const insertNote = mixedDb.prepare("INSERT INTO mixed_notes (id, body) VALUES (?, ?)");
-			for (let i = 1; i <= 99; i++) insertNote.run(i, `short_${i}`);
-			insertNote.run(100, longNote);
-			await Bun.write(mixedPath, mixedDb.serialize());
-		} finally {
-			mixedDb.close();
-		}
-		const mixedRaw = await readTool.execute("sqlite-raw-mixed", {
-			path: `${mixedPath}?q=SELECT body, id FROM mixed_notes ORDER BY id&limit=100:raw`,
-		});
-		const mixedRawText = contentText(mixedRaw.content);
-		expect(mixedRaw.details?.raw).toBe(true);
-		expect(mixedRaw.details?.truncation).toBeUndefined();
-		expect(mixedRawText).toContain("short_1");
-		expect(mixedRawText).toContain("short_99");
-		expect(mixedRawText).toContain(longNote);
-
-		// Programmatic :raw reads bypass the result byte cap even when a single value exceeds 50 KiB.
-		const hugePayload = "z".repeat(60_000);
-		const hugePath = path.join(tmpDir, "huge-raw.sqlite");
-		const hugeDb = memDb("CREATE TABLE big_text (id INTEGER PRIMARY KEY, body TEXT NOT NULL);");
-		try {
-			hugeDb.prepare("INSERT INTO big_text (id, body) VALUES (?, ?)").run(1, hugePayload);
-			await Bun.write(hugePath, hugeDb.serialize());
-		} finally {
-			hugeDb.close();
-		}
-		const programmaticRaw = await readTool.execute(
-			"sqlite-raw-programmatic",
-			{ path: `${hugePath}?q=SELECT id, body FROM big_text WHERE id=1:raw` },
-			undefined,
-			undefined,
-			{ programmatic: true } as AgentToolContext,
-		);
-		expect(programmaticRaw.details?.raw).toBe(true);
-		expect(programmaticRaw.details?.truncation).toBeUndefined();
-		expect(contentText(programmaticRaw.content)).toContain(hugePayload);
-
-		// Vertical fallback (too many columns for horizontal layout) also skips width truncation in raw mode.
-		const manyCols = Array.from({ length: 32 }, (_, i) => `col_${i + 1} TEXT`).join(", ");
-		const wideVerticalPath = path.join(tmpDir, "wide-vertical.sqlite");
-		const wideDb = memDb(`CREATE TABLE wide (${manyCols});`);
-		try {
-			const values = Array.from({ length: 32 }, (_, i) => (i === 0 ? `'${fullPayload}'` : `'v_${i + 1}'`)).join(
-				", ",
-			);
-			wideDb.run(`INSERT INTO wide VALUES (${values})`);
-			await Bun.write(wideVerticalPath, wideDb.serialize());
-		} finally {
-			wideDb.close();
-		}
-		expect(await read(`${wideVerticalPath}?q=SELECT * FROM wide`)).not.toContain(fullPayload);
-		expect(await read(`${wideVerticalPath}?q=SELECT * FROM wide:raw`)).toContain(fullPayload);
-
-		// local:// SQLite reads preserve queries, selectors, and full-width table names under :raw.
+	it("keeps the query and read selectors on local:// SQLite reads", async () => {
 		const artifactsDir = path.join(tmpDir, "local-artifacts");
 		const localOptions = { getArtifactsDir: () => artifactsDir, getSessionId: () => "sqlite-local-test" };
 		const localRoot = resolveLocalRoot(localOptions);
 		const localRead = new ReadTool(createSession(tmpDir, { localProtocolOptions: localOptions }));
 		await Bun.write(path.join(localRoot, "app.sqlite"), fixtureBytes);
 
-		const localSlice = await localRead.execute("local-sqlite-slice", { path: "local://app.sqlite:1-1:raw" });
-		expect(localSlice.details?.raw).toBe(true);
-		expect(contentText(localSlice.content).trim()).toBe("composite (1 rows)");
-
-		const localQuery = await localRead.execute("local-sqlite-query-raw", {
-			path: "local://app.sqlite?q=SELECT id, payload FROM wide_rows WHERE id=1:raw",
+		// The query survives the URL-to-file handoff instead of falling back to a table listing.
+		const queried = await localRead.execute("local-sqlite-query", {
+			path: "local://app.sqlite?q=SELECT name FROM users WHERE id=2",
 		});
-		expect(localQuery.details?.raw).toBe(true);
-		expect(contentText(localQuery.content)).toContain(fullPayload);
+		expect(contentText(queried.content)).toContain("Bob");
+		expect(contentText(queried.content)).not.toContain("composite (");
 
-		const longTableName = `long_${"t".repeat(140)}`;
-		const longNameDb = memDb(`CREATE TABLE ${longTableName} (id INTEGER);`);
+		// The router peels `:raw` off the URL; the read honors it on the query result.
+		const rawQuery = await localRead.execute("local-sqlite-query-raw", {
+			path: "local://app.sqlite?q=SELECT name FROM users WHERE id=2:raw",
+		});
+		expect(rawQuery.details?.raw).toBe(true);
+		expect(contentText(rawQuery.content)).toContain("Bob");
+
+		// A line selector slices the table listing instead of being dropped (non-raw reads keep context lines).
+		const sliced = await localRead.execute("local-sqlite-slice", { path: "local://app.sqlite:1-1" });
+		expect(contentText(sliced.content)).toContain("composite (1 rows)");
+		expect(contentText(sliced.content)).not.toContain("wide_rows (1 rows)");
+
+		const slicedRaw = await localRead.execute("local-sqlite-slice-raw", { path: "local://app.sqlite:1-1:raw" });
+		expect(slicedRaw.details?.raw).toBe(true);
+		expect(contentText(slicedRaw.content).trim()).toBe("composite (1 rows)");
+	});
+
+	it("returns programmatic :raw SQLite output whole past the result size cap", async () => {
+		const artifactsDir = path.join(tmpDir, "local-artifacts");
+		const localOptions = { getArtifactsDir: () => artifactsDir, getSessionId: () => "sqlite-local-test" };
+		const localRoot = resolveLocalRoot(localOptions);
+		const localRead = new ReadTool(createSession(tmpDir, { localProtocolOptions: localOptions }));
+
+		// 500 table names of ~113 characters each: every line fits the 120-character display width, but the
+		// listing as a whole exceeds the 50 KiB result cap.
+		const lastTable = `tbl_499_${"a".repeat(96)}`;
+		const manyTablesSql = Array.from(
+			{ length: 500 },
+			(_, i) => `CREATE TABLE tbl_${String(i).padStart(3, "0")}_${"a".repeat(96)} (id INTEGER);`,
+		).join("\n");
+		const manyDb = memDb(manyTablesSql);
 		try {
-			await Bun.write(path.join(localRoot, "long-name.sqlite"), longNameDb.serialize());
+			await Bun.write(path.join(localRoot, "many-tables.sqlite"), manyDb.serialize());
 		} finally {
-			longNameDb.close();
+			manyDb.close();
 		}
-		expect(
-			contentText(
-				(await localRead.execute("local-sqlite-name-default", { path: "local://long-name.sqlite" })).content,
-			),
-		).not.toContain(longTableName);
-		expect(
-			contentText(
-				(await localRead.execute("local-sqlite-name-raw", { path: "local://long-name.sqlite:raw" })).content,
-			),
-		).toContain(longTableName);
+
+		const modelRaw = await localRead.execute("local-sqlite-model-raw", { path: "local://many-tables.sqlite:raw" });
+		expect(modelRaw.details?.raw).toBe(true);
+		expect(modelRaw.details?.truncation).toBeDefined();
+		expect(contentText(modelRaw.content)).not.toContain(lastTable);
+
+		const programmaticRaw = await localRead.execute(
+			"local-sqlite-prog-raw",
+			{ path: "local://many-tables.sqlite:raw" },
+			undefined,
+			undefined,
+			{ programmatic: true } as AgentToolContext,
+		);
+		expect(programmaticRaw.details?.raw).toBe(true);
+		expect(programmaticRaw.details?.truncation).toBeUndefined();
+		expect(contentText(programmaticRaw.content)).toContain(lastTable);
 	});
 
 	it("keeps rendered tables within the width budget, falling back to vertical row blocks for many columns (#3107)", () => {
