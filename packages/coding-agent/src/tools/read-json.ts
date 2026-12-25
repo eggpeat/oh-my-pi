@@ -21,6 +21,7 @@ import {
 	sanitizeText,
 	TempDir,
 } from "@oh-my-pi/pi-utils";
+import { archiveFormatFromPath } from "@oh-my-pi/pi-utils/ar";
 import { peekFile } from "@oh-my-pi/pi-utils/peek-file";
 import type { ToolSession } from "../sdk";
 import { quotePosixArgument } from "../utils/shell-quote";
@@ -403,6 +404,9 @@ export type ResolvedJsonReadResource = {
 } & (ResolvedJsonReadPath | { url: string; selector: JsonSelector });
 
 async function isJsonQueryFile(filePath: string): Promise<boolean> {
+	// A compressed container (e.g. `example.json.gz`) is not raw JSON: it names
+	// its decompressed stem member, which the archive route queries.
+	if (archiveFormatFromPath(filePath) !== undefined) return false;
 	const stat = await Bun.file(filePath).stat();
 	if (!stat.isFile()) return false;
 	// JSON names always admit; other names must open like JSON, so media keeps its vision-question route.
@@ -415,6 +419,8 @@ async function isJsonQueryFile(filePath: string): Promise<boolean> {
 
 /** Whether text read from `name` (a path or URL) takes a JSON selector: a JSON name, or content opening like JSON. */
 export function isJsonQueryText(name: string, content: string): boolean {
+	// A compressed container's content is raw bytes, not decompressed JSON.
+	if (archiveFormatFromPath(name) !== undefined) return false;
 	return (
 		JSON_FILE_PATTERN.test(name) || opensLikeJson(Buffer.from(content.slice(0, IMAGE_METADATA_HEADER_BYTES), "utf-8"))
 	);

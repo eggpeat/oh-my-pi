@@ -69,6 +69,17 @@ const EXTENSION_TABLE: readonly (readonly [string, ArchiveFormat])[] = Object.en
  */
 export const ARCHIVE_EXTENSION_ALTERNATION = EXTENSION_TABLE.map(([ext]) => ext.replace(/\./g, "\\.")).join("|");
 
+/**
+ * Single-stream compressor extensions (bare `.gz`, `.bz2`, `.xz`, `.zst`, `.z`, `.lzma`),
+ * as opposed to `tar.<codec>` compound containers. A bare query on one names
+ * its sole decompressed member rather than a member path: `example.json.gz?q=.ok`
+ * queries the decompressed `example.json` (`parseArchivePathCandidates` keeps
+ * such a `?` selector on the archive, unlike `:inner` member paths).
+ */
+export const SINGLE_STREAM_EXTENSION_ALTERNATION = (["gz", "bz2", "xz", "zst", "z", "lzma"] as const)
+	.map(ext => `\\.${ext}`)
+	.join("|");
+
 /** Infer an archive format from a filesystem path's extension. */
 export function archiveFormatFromPath(filePath: string): ArchiveFormat | undefined {
 	const normalized = filePath.toLowerCase();

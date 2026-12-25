@@ -7,7 +7,12 @@ import { ArchiveError } from "./error";
 import { type ArchiveLimits, assertInMemorySize, DEFAULT_ARCHIVE_LIMITS } from "./limits";
 import { normalizeArchiveLookupPath } from "./paths";
 import { ArchiveReader } from "./reader";
-import { ARCHIVE_EXTENSION_ALTERNATION, archiveFormatFromPath, formatReaderFor } from "./registry";
+import {
+	ARCHIVE_EXTENSION_ALTERNATION,
+	archiveFormatFromPath,
+	formatReaderFor,
+	SINGLE_STREAM_EXTENSION_ALTERNATION,
+} from "./registry";
 import { type ByteSource, fileByteSource, memoryByteSource } from "./source";
 import type {
 	ArchiveDirectoryEntry,
@@ -73,6 +78,7 @@ export async function openArchive(input: ArchiveSource, options: OpenArchiveOpti
 export function parseArchivePathCandidates(filePath: string): ArchivePathCandidate[] {
 	const normalized = filePath.replace(/\\/g, "/");
 	const pattern = new RegExp(`\\.(?:${ARCHIVE_EXTENSION_ALTERNATION})(?=(?::|$))`, "gi");
+	const queryPattern = new RegExp(`(?:${SINGLE_STREAM_EXTENSION_ALTERNATION})(?=\\?)`, "gi");
 	const seen = new Set<string>();
 	const candidates: ArchivePathCandidate[] = [];
 
@@ -89,6 +95,27 @@ export function parseArchivePathCandidates(filePath: string): ArchivePathCandida
 		if (seen.has(key)) continue;
 		seen.add(key);
 		candidates.push({ archivePath, subPath });
+	}
+	// A bare `?` selector on a single-stream compressed file queries its sole
+	// decompressed member (`example.json.gz?q=.ok`), not a member path; keep the
+	// query on the candidate so the archive route resolves the stem member.
+	while (true) {
+		match = queryPattern.exec(normalized);
+		if (match === null) {
+			break;
+		}
+		// `.tar.gz` is a compound container, not a single stream: its `?` is a
+		// query on the tar, not on a decompressed stem member.
+		if (normalized.slice(0, match.index).toLowerCase().endsWith(".tar")) {
+			continue;
+		}
+		const end = match.index + match[0].length;
+		const archivePath = filePath.slice(0, end);
+		const key = `${archivePath}\0`;
+		if (!seen.has(key)) {
+			seen.add(key);
+			candidates.push({ archivePath, subPath: "" });
+		}
 	}
 
 	return candidates.sort((left, right) => right.archivePath.length - left.archivePath.length);

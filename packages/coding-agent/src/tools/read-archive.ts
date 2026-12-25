@@ -74,6 +74,13 @@ async function openArchiveCached(absolutePath: string, format?: ArchiveFormat): 
 	return reader;
 }
 
+/** Whether `format` is a single-stream compressor whose sole member is its decompressed stem. */
+function isSingleStreamFormat(format: ArchiveFormat): boolean {
+	return (
+		format === "gz" || format === "bz2" || format === "xz" || format === "zst" || format === "Z" || format === "lzma"
+	);
+}
+
 export async function readArchive(
 	session: ToolSession,
 	readPath: string,
@@ -102,10 +109,27 @@ export async function readArchive(
 	let node = archive.getNode(archiveSubPath);
 	// A literal member containing `?` wins; only a miss admits a JSON query.
 	const jsonTarget = node ? null : splitJsonQueryTarget(archiveSubPath);
-	const jsonSelector = jsonTarget ? parseJsonSelector(jsonTarget.queryString) : null;
+	let jsonSelector = jsonTarget ? parseJsonSelector(jsonTarget.queryString) : null;
 	if (jsonTarget && jsonSelector) {
 		archiveSubPath = jsonTarget.jsonPath;
 		node = archive.getNode(archiveSubPath);
+	}
+	// A bare `?` selector on a single-stream compressed file (`example.json.gz?q=.ok`)
+	// targets the sole decompressed stem member, not a member path. `archiveSubPath`
+	// is empty for a bare read, while the query rides on `readPath`.
+	if (archiveSubPath === "" && isSingleStreamFormat(archive.format)) {
+		const bareQuery = splitJsonQueryTarget(readPath);
+		const bareSelector = bareQuery ? parseJsonSelector(bareQuery.queryString) : null;
+		if (bareSelector) {
+			const members = [...archive.indexEntries()].filter(entry => !entry.isDirectory);
+			if (members.length === 1) {
+				archiveSubPath = members[0].path;
+				node = archive.getNode(archiveSubPath);
+				jsonSelector ??= bareSelector;
+			}
+			// A stream holding a tar has no single member to query; leave the root
+			// node so the directory branch reports the selector on a non-text member.
+		}
 	}
 	if (!node && archiveSubPath) {
 		// `archive.zip:500` / `archive.zip:raw`: a subPath naming no member is a selector on the archive root.
