@@ -115,20 +115,19 @@ export async function readArchive(
 		node = archive.getNode(archiveSubPath);
 	}
 	// A bare `?` selector on a single-stream compressed file (`example.json.gz?q=.ok`)
-	// targets the sole decompressed stem member, not a member path. `archiveSubPath`
-	// is empty for a bare read, while the query rides on `readPath`.
+	// targets the sole decompressed stem member, not a member path. `readPath`
+	// already has any trailing line selector removed while `archiveSubPath` is
+	// empty; a stream holding a tar keeps the root node so the directory branch
+	// rejects the selector even when the tar has one entry.
 	if (archiveSubPath === "" && isSingleStreamFormat(archive.format)) {
 		const bareQuery = splitJsonQueryTarget(readPath);
 		const bareSelector = bareQuery ? parseJsonSelector(bareQuery.queryString) : null;
 		if (bareSelector) {
-			const members = [...archive.indexEntries()].filter(entry => !entry.isDirectory);
-			if (members.length === 1) {
-				archiveSubPath = members[0].path;
+			jsonSelector ??= bareSelector;
+			if (archive.singleStreamMemberPath !== undefined) {
+				archiveSubPath = archive.singleStreamMemberPath;
 				node = archive.getNode(archiveSubPath);
-				jsonSelector ??= bareSelector;
 			}
-			// A stream holding a tar has no single member to query; leave the root
-			// node so the directory branch reports the selector on a non-text member.
 		}
 	}
 	if (!node && archiveSubPath) {

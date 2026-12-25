@@ -113,6 +113,11 @@ class BufferMember implements MemberSource {
 	}
 }
 
+/** Whether `entry` is the sole stem-named member emitted when a compressed stream is not a tar archive. */
+export function isSingleStreamMember(entry: ArchiveIndexEntry): boolean {
+	return entry.storage?.type === "member" && entry.storage.source instanceof BufferMember;
+}
+
 /** Index decompressed bytes as tar when they are one, else as a single stem-named member. */
 async function readDecompressed(inner: Uint8Array, options: FormatReadOptions): Promise<ArchiveIndexEntry[]> {
 	assertInMemorySize(inner.byteLength, options.limits);

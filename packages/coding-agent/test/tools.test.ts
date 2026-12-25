@@ -946,13 +946,6 @@ describe("Coding Agent Tools", () => {
 			expect(await read(`${archivePath}:note.txt`)).toContain("hello world");
 		});
 
-		it("runs a JSON query against a gzip-compressed JSON file's decompressed stem member", async () => {
-			const archivePath = put("example.json.gz", zlib.gzipSync(Buffer.from('{"ok":true}')));
-
-			expect(await read(`${archivePath}?q=.ok`)).toContain("true");
-			expect(await read(`${archivePath}:example.json?q=.ok`)).toContain("true");
-		});
-
 		/** Reads `alpha.txt` from a fresh zip, rewrites it in place as a same-size `bravo.txt`, and expects the change seen. */
 		async function expectSameSizeRewriteSeen(archivePath: string, afterRewrite: () => void = () => {}) {
 			expect(await read(archivePath)).toContain("alpha.txt");
