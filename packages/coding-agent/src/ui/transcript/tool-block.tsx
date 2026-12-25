@@ -42,7 +42,6 @@ import {
 	type TspToolProps,
 	toolIntentLabel,
 } from "@oh-my-pi/pi-wire";
-import { cacheBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { truncate } from "@oh-my-pi/pi-tui/text/width";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { SecretObfuscator } from "../../secrets/obfuscator";
@@ -61,7 +60,7 @@ import { toolPresenter } from "../tools/registry";
 import { attachedShellVisualization } from "../../tools/shell-viz";
 import { holdSettle, settledRevision } from "../shell/transcript";
 import { type ShellFrame, presentShellScript, presentShellTrace } from "../tools/shell-viz";
-import { imageBlob, inlineImageTerm } from "./messages/image";
+import { holdImageBytes, imageBlob, inlineImageTerm } from "./messages/image";
 import { presenterRows } from "./figures/presented-block";
 import { RESULT_IMAGE_ROLE } from "./image-links";
 import { providerDisplayData, providerDisplayText } from "./provider-text";
@@ -1049,7 +1048,7 @@ function imageNodes(result: ToolCallResult | undefined): JSXNode {
 			<image
 				key={`img${index}`}
 				term={inlineImageTerm({ role: RESULT_IMAGE_ROLE })}
-				blob={cacheBlob(bytes, image.mimeType ?? "image/png")}
+				blob={holdImageBytes(bytes, image.mimeType ?? "image/png")}
 				alt={image.mimeType}
 				w={size?.w}
 				h={size?.h}

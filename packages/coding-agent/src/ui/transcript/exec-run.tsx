@@ -11,14 +11,13 @@
  */
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { type Accessor, computed, type JSXNode, type KeyEvent, type Signal, signal, untrack } from "@oh-my-pi/pi-tui";
-import { cacheBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspCardStatus, TspTone } from "@oh-my-pi/pi-wire";
 import type { MinimizedMeta, TruncationMeta } from "../../tools/output-meta-format";
 import { formatArtifactErrorNotice, formatTruncationMetaNotice } from "../../tools/output-meta-format";
 import { formatMinimized, RunBox, RunFoot, RunInput, RunOutput, type RunState } from "../tools/run";
-import { imageBlob, inlineImageTerm } from "./messages/image";
+import { holdImageBytes, imageBlob, inlineImageTerm } from "./messages/image";
 import { imagePlaceholder, imageSize } from "./tool-block";
 import { ptyKeyBytes } from "../overlays/panels/pty-console";
 import { PtyReplay, styleReplayedRow } from "./pty-replay";
@@ -335,7 +334,7 @@ export function ExecRunBlock(props: { readonly run: ExecRun }): JSXNode {
 							<image
 								key={`img${index}`}
 								term={inlineImageTerm()}
-								blob={cacheBlob(bytes, image.mimeType)}
+								blob={holdImageBytes(bytes, image.mimeType)}
 								alt={image.mimeType}
 								w={size?.w}
 								h={size?.h}

@@ -75,6 +75,20 @@ export function registerBlob(bytes: Uint8Array, mime: string): string {
 }
 
 /**
+ * Hold one more reference to an already registered blob `id`, returning `false` when it is absent.
+ * One {@link releaseBlob} call drops it. Held blobs are never evicted.
+ */
+export function retainBlob(id: string): boolean {
+	const entry = registry.get(id);
+	if (!entry) return false;
+	entry.refs++;
+	// Re-inserted: the most recently used blob goes last.
+	registry.delete(id);
+	registry.set(id, entry);
+	return true;
+}
+
+/**
  * Cache `bytes` as an evictable blob and return their content address. Unlike {@link registerBlob},
  * this holds no reference: it may be evicted once the registry exceeds {@link MAX_BLOB_BYTES}, and
  * callers must not call {@link releaseBlob} for it.
