@@ -193,6 +193,7 @@ export async function readSqlite(
 					details,
 					sourcePath: absolutePath,
 					entityLabel: "SQLite query output",
+					ignoreResultLimits: programmatic && raw,
 					programmatic,
 					immutable: true,
 				});
@@ -206,6 +207,7 @@ export async function readSqlite(
 				details,
 				sourcePath: absolutePath,
 				entityLabel: "SQLite table list",
+				ignoreResultLimits: programmatic && raw,
 				programmatic,
 				immutable: true,
 			});

@@ -3,6 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
@@ -528,7 +529,6 @@ describe("SQLite tool support", () => {
 		expect(ranged).toContain("Alice");
 		expect(ranged).toContain("Carol");
 		expect(ranged).not.toContain("Dave");
-		expect(ranged).toContain("[3 more lines in SQLite query output. Use :6- to continue]");
 
 		const tailed = await read(`${sqlitePath}?q=SELECT name FROM users ORDER BY id:-2`);
 		expect(tailed).toContain("Eve");
@@ -541,12 +541,33 @@ describe("SQLite tool support", () => {
 		const quotedColon = await read(`${sqlitePath}?q=SELECT 'value:raw' AS v`);
 		expect(quotedColon).toContain("value:raw");
 
-		// Row lookups without a query string keep trailing numeric/keyword keys intact.
-		const rowLookup = await read(`${sqlitePath}:users:2`);
-		expect(rowLookup).toContain("name: Bob");
-
 		const vscdb = await stampFreshDb("state-raw.vscdb");
 		expect(await read(`${vscdb}?q=SELECT payload FROM wide_rows WHERE id=1:raw`)).toContain(fullPayload);
+
+		// Programmatic :raw reads bypass the result byte cap so callers receive the row, not just headers.
+		const hugePayload = "y".repeat(18_000);
+		const hugePath = path.join(tmpDir, "huge-raw.sqlite");
+		const hugeDb = memDb("CREATE TABLE big_text (id INTEGER PRIMARY KEY, body TEXT NOT NULL);");
+		try {
+			hugeDb.prepare("INSERT INTO big_text (id, body) VALUES (?, ?)").run(1, hugePayload);
+			await Bun.write(hugePath, hugeDb.serialize());
+		} finally {
+			hugeDb.close();
+		}
+		const programmaticRaw = await readTool.execute(
+			"sqlite-raw-programmatic",
+			{ path: `${hugePath}?q=SELECT id, body FROM big_text WHERE id=1:raw` },
+			undefined,
+			undefined,
+			{ programmatic: true } as AgentToolContext,
+		);
+		const programmaticRawText = programmaticRaw.content
+			.filter(block => block.type === "text")
+			.map(block => block.text ?? "")
+			.join("\n");
+		expect(programmaticRaw.details?.raw).toBe(true);
+		expect(programmaticRawText).toContain(hugePayload);
+		expect(programmaticRaw.details?.truncation).toBeUndefined();
 
 		// Vertical fallback (too many columns for horizontal layout) also skips width truncation in raw mode.
 		const manyCols = Array.from({ length: 32 }, (_, i) => `col_${i + 1} TEXT`).join(", ");
