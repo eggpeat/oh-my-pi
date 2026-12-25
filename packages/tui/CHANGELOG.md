@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Long sessions no longer grow without bound in memory: image bytes nothing draws any more are given up, and the image registry keeps at most 256 MiB ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Fixed

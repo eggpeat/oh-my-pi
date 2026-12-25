@@ -5,7 +5,16 @@
  * the bytes, as Tern names blobs) in an `image` node's `blob` prop or an
  * editor decoration. The native backend uploads each blob a terminal does not
  * hold before or alongside the frame that first references it; the terminal
- * backend reads the bytes back by id. Bytes stay until {@link releaseBlob}.
+ * backend reads the bytes back by id.
+ *
+ * Every {@link registerBlob} call holds one reference to its bytes and every
+ * {@link releaseBlob} call drops one: the bytes stay until the last holder
+ * releases them, so one holder cannot pull the bytes from under another that
+ * registered the same content. The registry is bounded all the same: once it
+ * holds more than {@link MAX_BLOB_BYTES} it forgets the least recently
+ * registered or read blobs, references or not, so a holder that never
+ * releases cannot grow the process without end. A view whose blob is gone
+ * draws its label, or registers the bytes again.
  *
  * A host that keeps blobs on disk installs {@link BlobFiles} ({@link setBlobFiles}):
  * a terminal that reads images from files (kitty `t=f`) is then sent paths
@@ -18,6 +27,14 @@ export interface BlobEntry {
 	readonly mime: string;
 }
 
+/** A registered blob and the registrations that still hold it. */
+interface BlobRecord extends BlobEntry {
+	refs: number;
+}
+
+/** Most bytes the registry holds before it forgets the least recently used blobs. */
+const MAX_BLOB_BYTES = 256 * 1024 * 1024;
+
 /** Files holding blob bytes, for terminals that read images from disk. */
 export interface BlobFiles {
 	/**
@@ -27,7 +44,9 @@ export interface BlobFiles {
 	file(id: string, bytes: Uint8Array, mime: string): Promise<string | null>;
 }
 
-const registry = new Map<string, BlobEntry>();
+/** Registered blobs in use order: the least recently registered or read first. */
+const registry = new Map<string, BlobRecord>();
+let registryBytes = 0;
 let files: BlobFiles | null = null;
 
 /** The content address of `bytes`: their sha256, hex. */
@@ -35,11 +54,35 @@ export function blobId(bytes: Uint8Array): string {
 	return new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
 }
 
-/** Register `bytes` and return their content address. Registering the same bytes again is a no-op. */
+/**
+ * Register `bytes` and return their content address. Registering the same bytes again holds one more
+ * reference to them, which one {@link releaseBlob} call drops.
+ */
 export function registerBlob(bytes: Uint8Array, mime: string): string {
 	const id = blobId(bytes);
-	if (!registry.has(id)) registry.set(id, { bytes, mime });
+	const held = registry.get(id);
+	if (held) {
+		held.refs++;
+		// Re-inserted: the most recently used blob goes last.
+		registry.delete(id);
+		registry.set(id, held);
+	} else {
+		registry.set(id, { bytes, mime, refs: 1 });
+		registryBytes += bytes.byteLength;
+		trim(id);
+	}
 	return id;
+}
+
+/** Forget the least recently used blobs, `keep` excepted, until the registry fits {@link MAX_BLOB_BYTES}. */
+function trim(keep: string): void {
+	if (registryBytes <= MAX_BLOB_BYTES) return;
+	for (const [id, entry] of registry) {
+		if (registryBytes <= MAX_BLOB_BYTES) break;
+		if (id === keep) continue;
+		registry.delete(id);
+		registryBytes -= entry.bytes.byteLength;
+	}
 }
 
 /** Install (or with null remove) where blob bytes live as files. */
@@ -54,10 +97,22 @@ export function blobFiles(): BlobFiles | null {
 
 /** The bytes registered under `id`, if any. */
 export function getBlob(id: string): BlobEntry | undefined {
-	return registry.get(id);
+	const entry = registry.get(id);
+	if (!entry) return undefined;
+	// Re-inserted: a blob someone reads is the last one `trim` forgets.
+	registry.delete(id);
+	registry.set(id, entry);
+	return entry;
 }
 
-/** Forget the bytes of `id` (a terminal that loses the blob can no longer get it back). */
+/**
+ * Drop one reference to `id`; its bytes are forgotten once none is left (a terminal that loses the
+ * blob can no longer get it back). Nothing to drop for a blob that is not registered.
+ */
 export function releaseBlob(id: string): void {
+	const entry = registry.get(id);
+	if (!entry) return;
+	if (--entry.refs > 0) return;
 	registry.delete(id);
+	registryBytes -= entry.bytes.byteLength;
 }

@@ -143,7 +143,8 @@ class DraftRaster {
 					);
 					const old = this.#raster.peek();
 					this.#raster.set(raster);
-					if (old && old.blob !== raster.blob) releaseBlob(old.blob);
+					// The raster it replaces is drawn no more (the same bytes drawn again keep the newer registration).
+					if (old) releaseBlob(old.blob);
 				} catch {
 					// A prefix that does not draw yet keeps the last raster.
 				}

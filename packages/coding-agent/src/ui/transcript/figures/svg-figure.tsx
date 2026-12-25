@@ -15,12 +15,14 @@ import {
 	type Accessor,
 	effect,
 	type JSXNode,
+	onCleanup,
 	type Reactive,
 	read,
 	type Signal,
 	signal,
 	untrack,
 } from "@oh-my-pi/pi-tui";
+import { releaseBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { holdSettle } from "../../shell/transcript";
@@ -75,6 +77,8 @@ export class SvgRaster {
 				if (!this.#stands(maxRows)) this.#draw();
 			});
 		});
+		// The raster shown when the scope that made this ends is drawn no more.
+		onCleanup(() => this.#release());
 	}
 
 	/**
@@ -130,11 +134,18 @@ export class SvgRaster {
 				try {
 					if (maxRows !== undefined && maxRows < 1) throw new Error("no room for the figure");
 					const raster = await rasterizeFigure(prepareSvg(svg, figurePalette(theme)), cell, maxRows);
-					if (generation !== this.#generation) return;
+					if (generation !== this.#generation) {
+						// A newer draw took over while this one ran: nothing shows this raster.
+						releaseBlob(raster.blob);
+						return;
+					}
 					const rows = Math.ceil(raster.h / cell.h);
 					this.#drawn = { source, cell, theme, rows, cut: maxRows !== undefined && rows >= maxRows };
+					const before = this.#state.peek();
 					this.#state.set({ status: "ready", raster });
 					this.#awaiting.set(false);
+					// The raster it replaces is drawn no more (the same bytes drawn again keep the newer reference).
+					if (before.status === "ready") releaseBlob(before.raster.blob);
 				} catch {
 					// A streaming prefix that does not draw yet keeps the previous raster.
 					if (generation === this.#generation && final) this.#fail();
@@ -144,8 +155,15 @@ export class SvgRaster {
 	}
 
 	#fail(): void {
+		this.#release();
 		this.#state.set({ status: "failed" });
 		this.#awaiting.set(false);
+	}
+
+	/** Drop the reference to the blob of the raster shown now, if any. */
+	#release(): void {
+		const state = this.#state.peek();
+		if (state.status === "ready") releaseBlob(state.raster.blob);
 	}
 }
 
