@@ -1,7 +1,13 @@
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { TextContent } from "@oh-my-pi/pi-ai";
 import { formatBytes, type ImageMetadata, parseImageMetadata, TempDir } from "@oh-my-pi/pi-utils";
-import { type ArchiveFormat, type ArchiveReader, formatArchiveEntryLines, openArchive } from "@oh-my-pi/pi-utils/ar";
+import {
+	type ArchiveFormat,
+	type ArchiveReader,
+	formatArchiveEntryLines,
+	isSingleStreamFormat,
+	openArchive,
+} from "@oh-my-pi/pi-utils/ar";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import type { ToolSession } from "../sdk";
 import { convertBufferWithMarkit } from "../utils/markit";
@@ -74,13 +80,6 @@ async function openArchiveCached(absolutePath: string, format?: ArchiveFormat): 
 	return reader;
 }
 
-/** Whether `format` is a single-stream compressor whose sole member is its decompressed stem. */
-function isSingleStreamFormat(format: ArchiveFormat): boolean {
-	return (
-		format === "gz" || format === "bz2" || format === "xz" || format === "zst" || format === "Z" || format === "lzma"
-	);
-}
-
 export async function readArchive(
 	session: ToolSession,
 	readPath: string,
@@ -115,19 +114,14 @@ export async function readArchive(
 		node = archive.getNode(archiveSubPath);
 	}
 	// A bare `?` selector on a single-stream compressed file (`example.json.gz?q=.ok`)
-	// targets the sole decompressed stem member, not a member path. `readPath`
-	// already has any trailing line selector removed while `archiveSubPath` is
-	// empty; a stream holding a tar keeps the root node so the directory branch
-	// rejects the selector even when the tar has one entry.
-	if (archiveSubPath === "" && isSingleStreamFormat(archive.format)) {
-		const bareQuery = splitJsonQueryTarget(readPath);
-		const bareSelector = bareQuery ? parseJsonSelector(bareQuery.queryString) : null;
-		if (bareSelector) {
-			jsonSelector ??= bareSelector;
-			if (archive.singleStreamMemberPath !== undefined) {
-				archiveSubPath = archive.singleStreamMemberPath;
-				node = archive.getNode(archiveSubPath);
-			}
+	// targets the sole decompressed stem member, not a member path. A stream
+	// holding a tar keeps the root node so the directory branch rejects the
+	// selector even when the tar has one entry.
+	if (archiveSubPath === "" && isSingleStreamFormat(archive.format) && resolvedArchivePath.jsonSelector) {
+		jsonSelector ??= resolvedArchivePath.jsonSelector;
+		if (archive.singleStreamMemberPath !== undefined) {
+			archiveSubPath = archive.singleStreamMemberPath;
+			node = archive.getNode(archiveSubPath);
 		}
 	}
 	if (!node && archiveSubPath) {

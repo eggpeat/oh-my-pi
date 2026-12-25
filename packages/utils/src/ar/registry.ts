@@ -69,14 +69,25 @@ const EXTENSION_TABLE: readonly (readonly [string, ArchiveFormat])[] = Object.en
  */
 export const ARCHIVE_EXTENSION_ALTERNATION = EXTENSION_TABLE.map(([ext]) => ext.replace(/\./g, "\\.")).join("|");
 
+const SINGLE_STREAM_FORMATS: ReadonlySet<ArchiveFormat> = new Set(["gz", "bz2", "xz", "zst", "Z", "lzma"]);
+
+/** Whether `format` is a single-stream compressor whose sole member is its decompressed stem. */
+export function isSingleStreamFormat(format: ArchiveFormat): boolean {
+	return SINGLE_STREAM_FORMATS.has(format);
+}
+
+/** Whether `format` is a compressed container (single-stream codec or `tar.<codec>`). */
+export function isCompressedArchiveFormat(format: ArchiveFormat): boolean {
+	return SINGLE_STREAM_FORMATS.has(format) || format.startsWith("tar.");
+}
+
 /**
  * Single-stream compressor extensions (bare `.gz`, `.bz2`, `.xz`, `.zst`, `.z`, `.lzma`),
- * as opposed to `tar.<codec>` compound containers. A bare query on one names
- * its sole decompressed member rather than a member path: `example.json.gz?q=.ok`
- * queries the decompressed `example.json` (`parseArchivePathCandidates` keeps
- * such a `?` selector on the archive, unlike `:inner` member paths).
+ * as opposed to `tar.<codec>` compound containers. Used by `read` to admit bare
+ * JSON-selector queries (`example.json.gz?q=.ok`) against the sole decompressed member.
  */
-export const SINGLE_STREAM_EXTENSION_ALTERNATION = (["gz", "bz2", "xz", "zst", "z", "lzma"] as const)
+export const SINGLE_STREAM_EXTENSION_ALTERNATION = [...SINGLE_STREAM_FORMATS]
+	.flatMap(format => FORMAT_EXTENSIONS[format])
 	.map(ext => `\\.${ext}`)
 	.join("|");
 

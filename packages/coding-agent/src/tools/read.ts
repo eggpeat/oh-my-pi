@@ -2881,7 +2881,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					this.session,
 					located?.url ?? (archivePath.archiveSubPath ? readPath : literalSplit.path),
 					archiveSubPath.sel,
-					{ ...archivePath, archiveSubPath: archiveSubPath.path },
+					{
+						...archivePath,
+						archiveSubPath: archiveSubPath.path,
+						jsonSelector: archivePath.jsonSelector ?? located?.jsonSelector,
+					},
 					options => this.#readPdfPageScreenshot(options),
 					async options => {
 						const { content, details, sourcePath } = await this.#loadImageContent(options);
