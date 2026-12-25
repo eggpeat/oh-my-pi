@@ -550,7 +550,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 							native: stream && !nativeView?.marks.length ? speculativeStreamingSource(shown) : shown,
 							stream,
 							deferFigures,
-							links: stream ? undefined : links,
+							links,
 							marks: nativeView?.marks,
 							termChips: terminalView?.termChips,
 						});
@@ -574,7 +574,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 								native: native && tail ? speculativeStreamingSource(prose) : linked(prose),
 								stream: tail,
 								deferFigures: deferFigures && at === 0,
-								links: tail ? undefined : links,
+								links,
 							});
 						}
 					}
