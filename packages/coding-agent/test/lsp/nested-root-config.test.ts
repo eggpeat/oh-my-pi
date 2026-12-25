@@ -175,9 +175,9 @@ describe("nested project roots", () => {
 		const rpc = path.join(root, "rpc");
 		const cwd = path.join(rpc, "src", "o");
 		const agent = path.join(root, "agent");
-		const inside = path.join(cwd, "client.py");
-		const rpcFile = path.join(rpc, "tests", "test_client.py");
-		const agentFile = path.join(agent, "agent.py");
+		const inside = path.join(cwd, "client.xyz");
+		const rpcFile = path.join(rpc, "tests", "test_client.xyz");
+		const agentFile = path.join(agent, "agent.xyz");
 		await Bun.write(path.join(rpc, "pyproject.toml"), "");
 		await Bun.write(path.join(agent, "pyproject.toml"), "");
 		await Bun.write(
@@ -187,7 +187,7 @@ describe("nested project roots", () => {
 					"xyz-ls": {
 						command: process.execPath,
 						args: ["run", FIXTURE],
-						fileTypes: [".py"],
+						fileTypes: [".xyz"],
 						rootMarkers: ["pyproject.toml"],
 					},
 				},
@@ -476,5 +476,99 @@ describe("nested project roots", () => {
 		// `localBinaries: false` still blocks the trusted parent's local binary.
 		const pathOnly = loadConfig(cwd, { projectConfig: true, localBinaries: false });
 		expect(getServersForFile(pathOnly, siblingFile)).toEqual([]);
+	});
+
+	test.skipIf(process.platform === "win32")(
+		"runs TypeScript version checks in cwd for untrusted outside projects and in trusted parents",
+		async () => {
+			tempDir = TempDir.createSync("omp-lsp-tsc-version-cwd-");
+			const root = tempDir.path();
+			const repo = path.join(root, "repo");
+			const cwd = path.join(repo, "packages", "coding-agent");
+			const outside = path.join(repo, "packages", "utils");
+			const binDir = path.join(root, "bin");
+			const tsc = path.join(binDir, "tsc");
+			const logFile = path.join(root, "tsc-cwd.log");
+			await Bun.write(path.join(repo, "tsconfig.json"), "{}");
+			await Bun.write(path.join(outside, "tsconfig.json"), "{}");
+			await Bun.write(path.join(repo, "root.ts"), "");
+			await Bun.write(path.join(outside, "index.ts"), "");
+			await fs.mkdir(cwd, { recursive: true });
+			await Bun.write(tsc, `#!/bin/sh\npwd >> ${JSON.stringify(logFile)}\nprintf 'Version 7.0.2\\n'\n`);
+			await fs.chmod(tsc, 0o755);
+
+			const originalPath = process.env.PATH;
+			process.env.PATH = `${binDir}${path.delimiter}${originalPath ?? ""}`;
+			try {
+				const config = loadConfig(cwd, { projectConfig: false, localBinaries: false });
+				expect(getServersForFile(config, path.join(outside, "index.ts")).map(([name]) => name)).toContain(
+					"typescript-native",
+				);
+				expect(getServersForFile(config, path.join(repo, "root.ts")).map(([name]) => name)).toContain(
+					"typescript-native",
+				);
+			} finally {
+				if (originalPath === undefined) delete process.env.PATH;
+				else process.env.PATH = originalPath;
+			}
+
+			const recorded = (await Bun.file(logFile).text()).trim().split("\n");
+			expect(recorded).toEqual([cwd, repo]);
+		},
+	);
+
+	test("only falls back to session servers for missing markers in a related checkout", async () => {
+		tempDir = TempDir.createSync("omp-lsp-missing-marker-scope-");
+		const root = tempDir.path();
+		const main = path.join(root, "main");
+		const rpc = path.join(main, "sdk", "python", "omp-rpc");
+		const cwd = path.join(rpc, "src", "omp_rpc");
+		const inside = path.join(cwd, "client.xyz");
+		const sameRepoLoose = path.join(main, "scripts", "tool_io.xyz");
+		const otherRepo = path.join(root, "other");
+		const otherLoose = path.join(otherRepo, "tool_io.xyz");
+		const worktree = path.join(root, "worktree");
+		const wtMirrored = path.join(worktree, "sdk", "python", "omp-rpc", "src", "omp_rpc", "client.xyz");
+		const wtLoose = path.join(worktree, "scripts", "tool_io.xyz");
+
+		for (const repoDir of [main, otherRepo]) {
+			await fs.mkdir(path.join(repoDir, ".git", "objects"), { recursive: true });
+			await fs.mkdir(path.join(repoDir, ".git", "refs", "heads"), { recursive: true });
+			await Bun.write(path.join(repoDir, ".git", "HEAD"), "ref: refs/heads/main\n");
+		}
+		await Bun.write(path.join(main, ".git", "worktrees", "wt", "HEAD"), "ref: refs/heads/wt\n");
+		await Bun.write(path.join(main, ".git", "worktrees", "wt", "commondir"), "../..\n");
+		await Bun.write(path.join(worktree, ".git"), "gitdir: ../main/.git/worktrees/wt\n");
+		await Bun.write(path.join(rpc, "pyproject.toml"), "");
+		await Bun.write(inside, "");
+		await Bun.write(sameRepoLoose, "");
+		await Bun.write(otherLoose, "");
+		await Bun.write(wtMirrored, "");
+		await Bun.write(wtLoose, "");
+		await Bun.write(
+			path.join(cwd, ".omp", "lsp.json"),
+			JSON.stringify({
+				servers: {
+					"xyz-ls": {
+						command: process.execPath,
+						args: ["run", FIXTURE],
+						fileTypes: [".xyz"],
+						rootMarkers: ["pyproject.toml"],
+					},
+				},
+			}),
+		);
+
+		const config = loadConfig(cwd);
+		expect(getServersForFile(config, sameRepoLoose)).toEqual([]);
+
+		const insideServers = getServersForFile(config, inside);
+		expect(insideServers.map(([name]) => name)).toEqual(["xyz-ls"]);
+		expect(insideServers[0]?.[1].rootDir).toBe(rpc);
+
+		expect(getServersForFile(config, sameRepoLoose)).toEqual([]);
+		expect(getServersForFile(config, otherLoose)).toEqual([]);
+		expect(getServersForFile(config, wtLoose)).toEqual([]);
+		expect(getServersForFile(config, wtMirrored).map(([name]) => name)).toEqual(["xyz-ls"]);
 	});
 });

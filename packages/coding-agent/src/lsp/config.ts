@@ -1,8 +1,10 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import {
 	$which,
+	isEnoent,
 	isRecord,
 	logger,
 	normalizePathForComparison,
@@ -53,6 +55,8 @@ interface NestedServers {
 	candidates: Readonly<Record<string, ServerConfig>>;
 	/** Files that triggered nested activation inside `cwd`, replayed on config refresh. */
 	activationFiles: Set<string>;
+	/** Servers added to {@link LspConfig.servers} by nested activation (not matched at startup). */
+	activated: Set<string>;
 	/** Servers of each marker directory outside `cwd`, built on its first lookup. */
 	external: Map<string, ProjectServers>;
 }
@@ -563,7 +567,14 @@ export function loadConfig(cwd: string, policy: LspSourcePolicy = DEFAULT_LSP_SO
 	return {
 		servers,
 		idleTimeoutMs,
-		nested: { cwd, servers: nested, candidates: allCandidates, activationFiles: new Set(), external: new Map() },
+		nested: {
+			cwd,
+			servers: nested,
+			candidates: allCandidates,
+			activationFiles: new Set(),
+			activated: new Set(),
+			external: new Map(),
+		},
 		unresolved,
 		policy,
 	};
@@ -723,6 +734,7 @@ function activateNestedServers(config: LspConfig, filePath: string): void {
 	}
 	if (projectDir === undefined) return;
 	selectTypescriptServer(activated, projectDir);
+	for (const name in activated) nested.activated.add(name);
 	Object.assign(config.servers, activated);
 }
 
@@ -752,6 +764,7 @@ function resolveProjectServers(nested: NestedServers, markerDir: string, policy:
 	const servers: Record<string, ServerConfig> = {};
 	const unresolved: Record<string, ServerConfig> = {};
 	const considered = new Set<string>();
+	let trustedTypescriptRoot = false;
 	for (const candidate in nested.candidates) {
 		const serverConfig = nested.candidates[candidate];
 		if (!hasRootMarkers(markerDir, serverConfig.rootMarkers)) continue;
@@ -766,6 +779,7 @@ function resolveProjectServers(nested: NestedServers, markerDir: string, policy:
 				: { localRoots: [], cache: WhichCachePolicy.Fresh },
 		);
 		if (resolved) {
+			if (candidate === "typescript-native") trustedTypescriptRoot = trustedParent;
 			servers[candidate] = {
 				...serverConfig,
 				resolvedCommand: resolved,
@@ -774,7 +788,9 @@ function resolveProjectServers(nested: NestedServers, markerDir: string, policy:
 			};
 		} else unresolved[candidate] = serverConfig;
 	}
-	selectTypescriptServer(servers, markerDir);
+	// Run `tsc --version` in the session cwd unless `markerDir` is a trusted parent, so an outside
+	// folder cannot steer version-manager shims during startup.
+	selectTypescriptServer(servers, trustedTypescriptRoot ? markerDir : nested.cwd);
 	return { servers, unresolved, considered };
 }
 
@@ -887,6 +903,64 @@ export function getIdleTimeoutMs(cwd: string): number | undefined {
 // Server Selection
 // =============================================================================
 
+interface RelatedCheckout {
+	ownRoot: string;
+	fileRoot: string;
+	realFile: string;
+}
+
+function realPathSync(filePath: string): string {
+	let current = path.resolve(filePath);
+	const missing: string[] = [];
+	while (true) {
+		try {
+			const resolved = fs.realpathSync(current);
+			return missing.length === 0 ? resolved : path.join(resolved, ...missing.reverse());
+		} catch (error) {
+			if (!isEnoent(error)) return path.resolve(filePath);
+			const parent = path.dirname(current);
+			if (parent === current) return path.resolve(filePath);
+			missing.push(path.basename(current));
+			current = parent;
+		}
+	}
+}
+
+function gitObjectStoreSync(commonDir: string): string {
+	const objects = path.join(commonDir, "objects");
+	let alternates = "";
+	try {
+		alternates = fs.readFileSync(path.join(objects, "info", "alternates"), "utf8");
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+	}
+	const borrowed = alternates
+		.split("\n")
+		.map(line => line.trim())
+		.find(line => line.length > 0 && !line.startsWith("#"));
+	return realPathSync(borrowed ? path.resolve(objects, borrowed) : objects);
+}
+
+function relatedCheckout(sessionCwd: string, filePath: string): RelatedCheckout | null {
+	const realCwd = realPathSync(sessionCwd);
+	const realFile = realPathSync(filePath);
+	const ownInfo = vcs.gitInfo(realCwd);
+	const fileInfo = vcs.gitInfo(path.dirname(realFile));
+	if (!ownInfo || !fileInfo) return null;
+	const ownRoot = realPathSync(ownInfo.repoRoot);
+	const fileRoot = realPathSync(fileInfo.repoRoot);
+	if (ownRoot === fileRoot) return null;
+	if (gitObjectStoreSync(ownInfo.commonDir) !== gitObjectStoreSync(fileInfo.commonDir)) return null;
+	return { ownRoot, fileRoot, realFile };
+}
+
+function isInRelatedCheckout(checkout: RelatedCheckout, serverRoot: string): boolean {
+	const realServerRoot = realPathSync(serverRoot);
+	if (!pathIsWithinLexical(checkout.ownRoot, realServerRoot)) return false;
+	const mirrored = path.join(checkout.fileRoot, path.relative(checkout.ownRoot, realServerRoot));
+	return pathIsWithinLexical(mirrored, checkout.realFile);
+}
+
 /**
  * Find all servers that can handle a file (absolute, or relative to the session cwd) based on
  * extension. Returns servers sorted with primary (non-linter) servers first.
@@ -897,13 +971,28 @@ export function getServersForFile(config: LspConfig, file: string): Array<[strin
 	const matches = new Map<string, ServerConfig>();
 	const external = externalProjects(config, filePath);
 	if (config.nested && !isInside(filePath, config.nested.cwd)) {
+		const sessionCwd = config.nested.cwd;
 		// When an outside file belongs to a project with its own marker, use only that project's
-		// servers (plus markerless servers); keep session fallback when no marker exists (e.g. a
-		// linked worktree that omits an untracked marker).
+		// servers (plus markerless servers). Without a marker, a server activated from a nested
+		// marker only falls back for another checkout of the same repository (e.g. a linked
+		// worktree that omits an untracked marker), never for sibling or unrelated files.
 		const hasOwnProject = external.some(([, , project]) => project !== null);
+		let checkout: RelatedCheckout | null | undefined;
 		for (const [name, serverConfig] of Object.entries(config.servers)) {
 			if (!serverHandlesFile(serverConfig, filePath)) continue;
-			if (!hasOwnProject || serverConfig.rootMarkers.length === 0) matches.set(name, serverConfig);
+			if (serverConfig.rootMarkers.length === 0) {
+				matches.set(name, serverConfig);
+				continue;
+			}
+			if (hasOwnProject) continue;
+			if (!config.nested.activated.has(name)) {
+				matches.set(name, serverConfig);
+				continue;
+			}
+			if (checkout === undefined) checkout = relatedCheckout(sessionCwd, filePath);
+			if (checkout && isInRelatedCheckout(checkout, serverConfig.rootDir ?? sessionCwd)) {
+				matches.set(name, serverConfig);
+			}
 		}
 		for (const [name, , project] of external) {
 			const server = project?.servers[name];
