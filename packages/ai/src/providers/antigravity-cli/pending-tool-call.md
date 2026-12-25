@@ -1,1 +1,0 @@
-The previous turn stopped while the host was still running {% if toolName %}`{{ toolName }}`{% else %}a tool call{% endif %} (id `{{ toolCallId }}`). That execution has not finished yet, so no result is available here; do not repeat the pending call. Respond to what follows.

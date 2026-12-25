@@ -53,7 +53,6 @@ import {
 	type Ledger,
 	lateToolResultPrompt,
 	ledgerEntries,
-	pendingToolCallPrompt,
 	planTurn,
 	replayPrompt,
 	toolResultDelivery,
@@ -383,18 +382,13 @@ export class AgyHost implements ProviderSessionState {
 					this.#conversation.model !== model.id ||
 					this.#conversation.requestedEffort !== options.reasoning);
 			// A loaded conversation owes a tool result only to its parked call; a reloaded one takes it late.
-			// Tail-only continuation also runs only on an unloaded host with no live parked call.
 			if (
-				(plan.kind === "resume" &&
-					(!this.#conversation ||
-						parkedTurnMoves ||
-						(plan.toolResult && !this.#pending && this.#conversation.loaded))) ||
-				(plan.kind === "continue" &&
-					(!this.#conversation || this.#pending !== undefined || this.#conversation.loaded))
+				plan.kind === "resume" &&
+				(!this.#conversation || parkedTurnMoves || (plan.toolResult && !this.#pending && this.#conversation.loaded))
 			) {
 				plan = planTurn(context.messages, undefined, lookupLedger, hasConversation);
 			}
-			if (plan.kind !== "resume" && plan.kind !== "continue") await this.#setup(this.#abandonTurn());
+			if (plan.kind !== "resume") await this.#setup(this.#abandonTurn());
 			if (!this.#process || processMoves || credentialChanged) {
 				// A credential-only restart can load the same native conversation once its prompt settles.
 				const pending = this.#pending;
@@ -405,7 +399,7 @@ export class AgyHost implements ProviderSessionState {
 				await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
 			}
 			let loadId: string | undefined;
-			if (plan.kind === "resume" || plan.kind === "continue") {
+			if (plan.kind === "resume") {
 				const conversation = this.#conversation;
 				if (!conversation) throw new Error("Antigravity CLI conversation was lost");
 				if (!conversation.loaded || conversation.systemKey !== systemKey) loadId = conversation.id;
@@ -478,17 +472,8 @@ export class AgyHost implements ProviderSessionState {
 					}
 				}
 			} else {
-				let blocks = replay;
-				if (plan.kind === "continue") {
-					const prefix = plan.toolResult
-						? lateToolResultPrompt(plan.toolResult)
-						: plan.pendingToolCall
-							? pendingToolCallPrompt(plan.pendingToolCall)
-							: undefined;
-					if (prefix) blocks = [...prefix, ...(replay ?? [])];
-				}
-				if (!blocks?.length) throw new Error("Antigravity CLI has nothing new to send for this request");
-				this.#prompt(model.id, blocks);
+				if (!replay?.length) throw new Error("Antigravity CLI has nothing new to send for this request");
+				this.#prompt(model.id, replay);
 			}
 			await step.done.promise;
 		} catch (error) {

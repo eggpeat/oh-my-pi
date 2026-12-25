@@ -381,47 +381,21 @@ describe("antigravity-cli planTurn", () => {
 		expect(planTurn(edited, undefined, () => recorded)).toEqual({ kind: "fresh", replay: edited });
 	});
 
-	it("returns continue over an earlier checkpoint, and restore when a checkpoint reaches the ledger end", () => {
+	it("skips unavailable checkpoints even when their digest matches the transcript", () => {
 		const messages: Message[] = [user("first turn")];
 		const checkpoint = recordCheckpoint(messages, "conv-a");
 		const atCheckpoint = { entries: ledgerEntries(messages) };
 		const reminder: Message = { role: "developer", content: "reminder", timestamp: 0 };
-		const partial = assistantMessage([{ type: "text", text: "partial" }]);
-		const question = user("side");
+		const question = user("first");
+		const withDeletedSide = [...messages, reminder, question];
+		recordCheckpoint(withDeletedSide, "deleted-side");
+		const followUp = user("follow up");
 
-		expect(planTurn([...messages, partial, reminder, question], atCheckpoint)).toEqual({
+		expect(planTurn([...withDeletedSide, followUp], atCheckpoint, undefined, id => id !== "deleted-side")).toEqual({
 			kind: "restore",
 			conversationId: "conv-a",
 			digest: checkpoint.digest,
 			checkpoint: checkpoint.checkpoint,
-			replay: [partial, reminder, question],
-		});
-
-		const call = { type: "toolCall" as const, id: "agy_live", name: "bash", arguments: { command: "ls" } };
-		const inFlight = [...messages, user("second turn"), assistantMessage([call])];
-		const liveLedger = { entries: ledgerEntries(inFlight), pendingToolCallId: call.id };
-		const result = toolResultMessage(call.id, "ok", { toolName: "bash" });
-
-		expect(planTurn([...inFlight, reminder, question], liveLedger)).toEqual({
-			kind: "continue",
-			toolResult: undefined,
-			pendingToolCall: { id: call.id, name: "bash" },
-			replay: [reminder, question],
-		});
-		expect(planTurn([...inFlight, result, partial, reminder, question], liveLedger)).toEqual({
-			kind: "continue",
-			toolResult: result,
-			pendingToolCall: undefined,
-			replay: [partial, reminder, question],
-		});
-
-		const withDeletedSide = [...inFlight, reminder, question];
-		recordCheckpoint(withDeletedSide, "deleted-side");
-		const followUp = user("follow up");
-		expect(planTurn([...withDeletedSide, followUp], liveLedger, undefined, id => id !== "deleted-side")).toEqual({
-			kind: "continue",
-			toolResult: undefined,
-			pendingToolCall: { id: call.id, name: "bash" },
 			replay: [reminder, question, withDeletedSide.at(-1)!, followUp],
 		});
 	});
