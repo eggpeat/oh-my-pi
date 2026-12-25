@@ -1,5 +1,5 @@
 import type { AudioContent } from "@oh-my-pi/pi-ai";
-import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { cacheBlob, getBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import type { RichTextPixelSize } from "@oh-my-pi/pi-wire";
 
 /** An image the draft carries (base64 bytes). */
@@ -22,8 +22,12 @@ interface DraftImageWithBlob extends DraftImage {
  */
 export function draftImageBlob(image: DraftImage): string {
 	const tagged = image as DraftImageWithBlob;
-	tagged[kBlob] ??= registerBlob(Buffer.from(image.data, "base64"), image.mimeType);
-	return tagged[kBlob];
+	let id = tagged[kBlob];
+	if (id === undefined || !getBlob(id)) {
+		id = cacheBlob(Buffer.from(image.data, "base64"), image.mimeType);
+		tagged[kBlob] = id;
+	}
+	return id;
 }
 
 export type PixelSize = RichTextPixelSize;

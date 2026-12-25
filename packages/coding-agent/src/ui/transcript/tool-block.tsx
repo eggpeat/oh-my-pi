@@ -42,7 +42,7 @@ import {
 	type TspToolProps,
 	toolIntentLabel,
 } from "@oh-my-pi/pi-wire";
-import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { cacheBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { truncate } from "@oh-my-pi/pi-tui/text/width";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { SecretObfuscator } from "../../secrets/obfuscator";
@@ -1049,7 +1049,7 @@ function imageNodes(result: ToolCallResult | undefined): JSXNode {
 			<image
 				key={`img${index}`}
 				term={inlineImageTerm({ role: RESULT_IMAGE_ROLE })}
-				blob={registerBlob(bytes, image.mimeType ?? "image/png")}
+				blob={cacheBlob(bytes, image.mimeType ?? "image/png")}
 				alt={image.mimeType}
 				w={size?.w}
 				h={size?.h}

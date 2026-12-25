@@ -14,7 +14,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { type JSXNode, nativeSupports, untrack } from "@oh-my-pi/pi-tui";
-import { getBlob, registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { cacheBlob, getBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { TspPropNode } from "@oh-my-pi/pi-wire";
 import { readMediaPath } from "../../../session/transcript/tool-execution";
@@ -107,7 +107,7 @@ function fileLook(file: string): Look | undefined {
 		if (fs.statSync(file).size > (svg ? FILE_SVG_LIMIT : FILE_IMAGE_LIMIT)) return undefined;
 		const bytes = fs.readFileSync(file);
 		return {
-			blob: registerBlob(bytes, mimeType),
+			blob: cacheBlob(bytes, mimeType),
 			size: svg ? undefined : readImageHeaderDimensions(bytes),
 			name: path.basename(file),
 		};

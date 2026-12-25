@@ -8,13 +8,12 @@
  * backend reads the bytes back by id.
  *
  * Every {@link registerBlob} call holds one reference to its bytes and every
- * {@link releaseBlob} call drops one: the bytes stay until the last holder
- * releases them, so one holder cannot pull the bytes from under another that
- * registered the same content. The registry is bounded all the same: once it
- * holds more than {@link MAX_BLOB_BYTES} it forgets the least recently
- * registered or read blobs, references or not, so a holder that never
- * releases cannot grow the process without end. A view whose blob is gone
- * draws its label, or registers the bytes again.
+ * {@link releaseBlob} call drops one: held bytes stay until the last holder
+ * releases them, so neither another holder nor cache trimming can pull them
+ * from under an open view. {@link cacheBlob} stores evictable spare copies
+ * that hold no reference: once the registry holds more than
+ * {@link MAX_BLOB_BYTES}, it forgets the least recently used unheld copies.
+ * A view whose cached blob is gone draws its label, or caches the bytes again.
  *
  * A host that keeps blobs on disk installs {@link BlobFiles} ({@link setBlobFiles}):
  * a terminal that reads images from files (kitty `t=f`) is then sent paths
@@ -27,12 +26,13 @@ export interface BlobEntry {
 	readonly mime: string;
 }
 
-/** A registered blob and the registrations that still hold it. */
+/** A registered blob, the holders that pin it, and whether an unheld cache entry keeps it. */
 interface BlobRecord extends BlobEntry {
 	refs: number;
+	cached: boolean;
 }
 
-/** Most bytes the registry holds before it forgets the least recently used blobs. */
+/** Most bytes the registry holds before it forgets the least recently used unheld blobs. */
 const MAX_BLOB_BYTES = 256 * 1024 * 1024;
 
 /** Files holding blob bytes, for terminals that read images from disk. */
@@ -56,7 +56,7 @@ export function blobId(bytes: Uint8Array): string {
 
 /**
  * Register `bytes` and return their content address. Registering the same bytes again holds one more
- * reference to them, which one {@link releaseBlob} call drops.
+ * reference to them, which one {@link releaseBlob} call drops. Held blobs are never evicted.
  */
 export function registerBlob(bytes: Uint8Array, mime: string): string {
 	const id = blobId(bytes);
@@ -67,19 +67,40 @@ export function registerBlob(bytes: Uint8Array, mime: string): string {
 		registry.delete(id);
 		registry.set(id, held);
 	} else {
-		registry.set(id, { bytes, mime, refs: 1 });
+		registry.set(id, { bytes, mime, refs: 1, cached: false });
 		registryBytes += bytes.byteLength;
 		trim(id);
 	}
 	return id;
 }
 
-/** Forget the least recently used blobs, `keep` excepted, until the registry fits {@link MAX_BLOB_BYTES}. */
-function trim(keep: string): void {
+/**
+ * Cache `bytes` as an evictable blob and return their content address. Unlike {@link registerBlob},
+ * this holds no reference: it may be evicted once the registry exceeds {@link MAX_BLOB_BYTES}, and
+ * callers must not call {@link releaseBlob} for it.
+ */
+export function cacheBlob(bytes: Uint8Array, mime: string): string {
+	const id = blobId(bytes);
+	const held = registry.get(id);
+	if (held) {
+		held.cached = true;
+		// Re-inserted: the most recently used blob goes last.
+		registry.delete(id);
+		registry.set(id, held);
+	} else {
+		registry.set(id, { bytes, mime, refs: 0, cached: true });
+		registryBytes += bytes.byteLength;
+		trim(id);
+	}
+	return id;
+}
+
+/** Forget the least recently used unheld blobs, `keep` excepted, until the registry fits {@link MAX_BLOB_BYTES}. */
+function trim(keep?: string): void {
 	if (registryBytes <= MAX_BLOB_BYTES) return;
 	for (const [id, entry] of registry) {
 		if (registryBytes <= MAX_BLOB_BYTES) break;
-		if (id === keep) continue;
+		if (id === keep || entry.refs > 0) continue;
 		registry.delete(id);
 		registryBytes -= entry.bytes.byteLength;
 	}
@@ -106,13 +127,19 @@ export function getBlob(id: string): BlobEntry | undefined {
 }
 
 /**
- * Drop one reference to `id`; its bytes are forgotten once none is left (a terminal that loses the
- * blob can no longer get it back). Nothing to drop for a blob that is not registered.
+ * Drop one reference to `id`; its bytes are forgotten once none is left and no unheld cache entry
+ * keeps them (a terminal that loses the blob can no longer get it back). Nothing to drop for a blob
+ * that is not registered or holds no reference.
  */
 export function releaseBlob(id: string): void {
 	const entry = registry.get(id);
-	if (!entry) return;
-	if (--entry.refs > 0) return;
+	if (!entry || entry.refs <= 0) return;
+	entry.refs--;
+	if (entry.refs > 0) return;
+	if (entry.cached) {
+		trim();
+		return;
+	}
 	registry.delete(id);
 	registryBytes -= entry.bytes.byteLength;
 }

@@ -63,6 +63,9 @@ export class SvgRaster {
 	readonly #awaiting: Signal<boolean> = signal(false);
 	#final = false;
 	#generation = 0;
+	#disposed = false;
+	/** The blob reference this figure currently holds, released at most once. */
+	#held: string | undefined;
 	/** What the last landed raster was drawn from, and whether its room cut its height. */
 	#drawn: { source: string; cell: FigureCell; theme: Theme; rows: number; cut: boolean } | undefined;
 
@@ -77,8 +80,14 @@ export class SvgRaster {
 				if (!this.#stands(maxRows)) this.#draw();
 			});
 		});
-		// The raster shown when the scope that made this ends is drawn no more.
-		onCleanup(() => this.#release());
+		// Mark draws in flight outdated before letting go of the raster shown now.
+		onCleanup(() => {
+			this.#disposed = true;
+			this.#generation++;
+			this.#drawn = undefined;
+			this.#release();
+			this.#awaiting.set(false);
+		});
 	}
 
 	/**
@@ -110,6 +119,7 @@ export class SvgRaster {
 
 	/** Draw `source` (`final`: the source is complete; a failure then is final). */
 	update(source: string, final: boolean): void {
+		if (this.#disposed) return;
 		if (source === this.#source.peek() && final === this.#final) return;
 		this.#source.set(source);
 		this.#final = final;
@@ -118,6 +128,7 @@ export class SvgRaster {
 	}
 
 	#draw(): void {
+		if (this.#disposed) return;
 		const generation = ++this.#generation;
 		const final = this.#final;
 		const source = this.#source.peek();
@@ -134,21 +145,22 @@ export class SvgRaster {
 				try {
 					if (maxRows !== undefined && maxRows < 1) throw new Error("no room for the figure");
 					const raster = await rasterizeFigure(prepareSvg(svg, figurePalette(theme)), cell, maxRows);
-					if (generation !== this.#generation) {
-						// A newer draw took over while this one ran: nothing shows this raster.
+					if (this.#disposed || generation !== this.#generation) {
+						// Superseded or closed while this draw ran: nothing shows this raster.
 						releaseBlob(raster.blob);
 						return;
 					}
 					const rows = Math.ceil(raster.h / cell.h);
+					const previous = this.#held;
+					this.#held = raster.blob;
 					this.#drawn = { source, cell, theme, rows, cut: maxRows !== undefined && rows >= maxRows };
-					const before = this.#state.peek();
 					this.#state.set({ status: "ready", raster });
 					this.#awaiting.set(false);
 					// The raster it replaces is drawn no more (the same bytes drawn again keep the newer reference).
-					if (before.status === "ready") releaseBlob(before.raster.blob);
+					if (previous !== undefined) releaseBlob(previous);
 				} catch {
 					// A streaming prefix that does not draw yet keeps the previous raster.
-					if (generation === this.#generation && final) this.#fail();
+					if (!this.#disposed && generation === this.#generation && final) this.#fail();
 				}
 			})(),
 		);
@@ -160,10 +172,12 @@ export class SvgRaster {
 		this.#awaiting.set(false);
 	}
 
-	/** Drop the reference to the blob of the raster shown now, if any. */
+	/** Drop the held reference to the raster shown now, if any. */
 	#release(): void {
-		const state = this.#state.peek();
-		if (state.status === "ready") releaseBlob(state.raster.blob);
+		const blob = this.#held;
+		if (blob === undefined) return;
+		this.#held = undefined;
+		releaseBlob(blob);
 	}
 }
 

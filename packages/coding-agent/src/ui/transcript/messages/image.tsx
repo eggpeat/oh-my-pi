@@ -8,7 +8,7 @@
  */
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { computed, createRoot, effect, type Reactive, read, signal } from "@oh-my-pi/pi-tui/reactive";
-import { getBlob, registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { cacheBlob, getBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import type { TspImageProps } from "@oh-my-pi/pi-wire";
 import { type ImageHeaderDimensions, readImageHeaderDimensions } from "../../../utils/image-resize";
 
@@ -26,7 +26,7 @@ export function imageBlob(image: ImagePart): string {
 	const cacheKey = `${image.mimeType}:${image.data.length}:${Bun.hash(image.data)}`;
 	let id = blobIds.get(cacheKey);
 	if (id === undefined || !getBlob(id)) {
-		id = registerBlob(Buffer.from(image.data, "base64"), image.mimeType);
+		id = cacheBlob(Buffer.from(image.data, "base64"), image.mimeType);
 		blobIds.set(cacheKey, id);
 	}
 	return id;

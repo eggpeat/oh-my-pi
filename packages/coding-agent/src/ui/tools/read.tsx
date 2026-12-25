@@ -13,7 +13,7 @@
  */
 import { formatBytes, sanitizeText, splitPathAndSel, splitUrlScheme } from "@oh-my-pi/pi-utils";
 import { type JSXNode, nativeSupports } from "@oh-my-pi/pi-tui";
-import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { cacheBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { languageFromPath } from "@oh-my-pi/pi-tui/text/lang";
 import { type ReadToolDetails, readSelectorRangeStart } from "../../tools/details/read";
 import {
@@ -357,7 +357,7 @@ function readPicture(image: { readonly data: string; readonly mimeType: string }
 	const size = imageSize(bytes);
 	return (
 		<image
-			blob={registerBlob(bytes, image.mimeType)}
+			blob={cacheBlob(bytes, image.mimeType)}
 			alt={alt}
 			w={size?.w}
 			h={size?.h}
