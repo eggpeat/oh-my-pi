@@ -13,11 +13,10 @@ import {
 } from "@oh-my-pi/pi-utils/package-resolution";
 
 let installed = false;
-let bunResolutionOnly = false;
 let resolvingPackageFile = false;
 
-/** `compiled` reads installed manifests first, `source` only after Bun misses, `bun` never. */
-export type PackageResolutionMode = "compiled" | "source" | "bun";
+/** `compiled` reads installed manifests first; `source` leaves every lookup to Bun. */
+export type PackageResolutionMode = "compiled" | "source";
 
 type PreparedKind = "plain" | "esm" | "cjs";
 
@@ -796,13 +795,7 @@ export function requireCompiledPackageTarget(req: NodeJS.Require, resolved: stri
 
 /** How this process resolves bare packages. */
 export function packageResolutionMode(): PackageResolutionMode {
-	if (bunResolutionOnly) return "bun";
 	return isCompiledBinary() ? "compiled" : "source";
-}
-
-/** Leave bare package resolution in this process to Bun alone. */
-export function useBunPackageResolution(): void {
-	bunResolutionOnly = true;
 }
 
 /**
