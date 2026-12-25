@@ -158,7 +158,6 @@ export async function waitForPageText(
 	opts: { timeout: number; selector?: string; exact?: boolean; signal: AbortSignal },
 ): Promise<void> {
 	const deadline = Date.now() + opts.timeout;
-	const needle = opts.exact ? text : text.toLowerCase();
 	const readBody = () =>
 		page.evaluate(
 			() =>
@@ -177,7 +176,7 @@ export async function waitForPageText(
 		}
 		if (content !== null) {
 			const candidate = content.trim();
-			if (opts.exact ? candidate === text : candidate.toLowerCase().includes(needle)) return;
+			if (opts.exact ? candidate === text : candidate.includes(text)) return;
 		}
 		await untilAborted(opts.signal, () => Bun.sleep(Math.min(100, Math.max(1, deadline - Date.now()))));
 	}

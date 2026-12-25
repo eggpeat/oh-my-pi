@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { TERN_KIT_SOURCE } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/page-kit";
+import { parseTernSelector } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/selectors";
 import { browserHarness, browserValue, htmlUrl } from "../helpers/Ucodingagen5";
 import { chromiumAvailable } from "./chromium-probe";
 
@@ -339,4 +340,42 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser semantic selectors and queries", (
 			return true`),
 		).toBe(true);
 	}, 60_000);
+
+	it("matches Tern page kit hasText case-insensitively unless exact is set", async () => {
+		const selector = parseTernSelector("#tern-heading-upper");
+		const result = browserValue<{
+			bodyNonExact: boolean;
+			selectorNonExact: boolean;
+			bodyExactMismatch: boolean;
+			selectorExactMismatch: boolean;
+			selectorExactMatch: boolean;
+		}>(
+			await main.run(`await tab.evaluate(${JSON.stringify(`(function () {\n${TERN_KIT_SOURCE}\n})()`)});
+			return await tab.evaluate(selector => {
+				const kit = globalThis.__ompTernKit;
+				const heading = document.createElement("div");
+				heading.id = "tern-heading-upper";
+				heading.textContent = "EXAMPLE HEADING";
+				document.body.append(heading);
+				try {
+					return {
+						bodyNonExact: kit.hasText("Example Heading", null, false),
+						selectorNonExact: kit.hasText("Example Heading", selector, false),
+						bodyExactMismatch: kit.hasText("Example Heading", null, true),
+						selectorExactMismatch: kit.hasText("Example Heading", selector, true),
+						selectorExactMatch: kit.hasText("EXAMPLE HEADING", selector, true),
+					};
+				} finally {
+					heading.remove();
+				}
+			}, ${JSON.stringify(selector)});`),
+		);
+		expect(result).toEqual({
+			bodyNonExact: true,
+			selectorNonExact: true,
+			bodyExactMismatch: false,
+			selectorExactMismatch: false,
+			selectorExactMatch: true,
+		});
+	});
 });
