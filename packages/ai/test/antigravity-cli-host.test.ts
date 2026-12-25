@@ -1546,4 +1546,132 @@ describe("AgyHost on-disk conversations", () => {
 			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
 		}
 	});
+
+	it("forks and sends only the tail for mid-turn side requests over the replay limit", async () => {
+		const harness = new Harness();
+		const prompts: ContentBlock[][] = [];
+		const toolRounds = 20;
+		const options = {
+			schedule: harness.schedule,
+			startTransport: (transportOptions: AgyTransportOptions): Promise<AgyTransport> => {
+				let isMain = false;
+				const connection = {
+					signal: new AbortController().signal,
+					initialize: async () => ({ protocolVersion: 1 }),
+					newSession: async () => {
+						isMain = true;
+						const sessionId = crypto.randomUUID();
+						createStore(transportOptions.geminiDir, sessionId);
+						harness.sessions.push(sessionId);
+						return { sessionId, configOptions: [] };
+					},
+					loadSession: async (params: { sessionId: string }) => {
+						harness.loadSessions.push(params.sessionId);
+						return { configOptions: [] };
+					},
+					closeSession: async () => ({}),
+					setSessionConfigOption: async () => ({ configOptions: [] }),
+					prompt: async (params: { sessionId: string; prompt: ContentBlock[] }): Promise<PromptResponse> => {
+						prompts.push(params.prompt);
+						const db = new Database(conversationStorePath(transportOptions.geminiDir, params.sessionId));
+						try {
+							db.run("INSERT INTO steps (data) VALUES (?)", [promptText(params.prompt)]);
+						} finally {
+							db.close();
+						}
+						if (isMain) {
+							// Keep every inline result under agy's 8 KiB MCP limit while accumulating >150 KiB in one turn.
+							for (let round = 0; round <= toolRounds; round++) {
+								transportOptions.onUpdate({
+									sessionId: params.sessionId,
+									update: {
+										sessionUpdate: "tool_call",
+										toolCallId: `t${round}`,
+										title: "mcp_ide-tools_read",
+									},
+								});
+								await transportOptions.onCall("read", { path: `file-${round}` }, params.sessionId);
+							}
+						}
+						harness.emitText(transportOptions, params.sessionId, "done");
+						return { stopReason: "end_turn" };
+					},
+					cancel: async () => undefined,
+				} as unknown as AgyConnection;
+				const transport = new FakeTransport(connection);
+				harness.transports.push(transport);
+				return Promise.resolve(transport);
+			},
+		};
+		const states = new Map<string, ProviderSessionState>();
+		const main = new AgyHost(options, { id: "main", ownerId: "main", key: "main-key", states });
+		const sidePending = new AgyHost(options, { id: "main:side-pending", key: "side-pending", states });
+		const sideStreaming = new AgyHost(options, { id: "main:side-streaming", key: "side-streaming", states });
+		try {
+			const messages: Message[] = [user("read the files")];
+			const body = "x".repeat(8_000);
+			let parked = await run(main, harness, messages, harness.geminiDir, "v1");
+			for (let round = 0; round < toolRounds; round++) {
+				messages.push(parked.output, readResult(parked.output, body));
+				parked = await run(main, harness, messages, harness.geminiDir, "v1");
+			}
+			const pendingCall = parked.output.content.find(block => block.type === "toolCall");
+			if (pendingCall?.type !== "toolCall") throw new Error("expected parked tool call");
+			const reminder: Message = { role: "developer", content: "side reminder", timestamp: 0 };
+
+			// Case A: tool call is still running, so no toolResult follows the parked step yet.
+			const pendingReply = await run(
+				sidePending,
+				harness,
+				[...messages, parked.output, reminder, user("still running?")],
+				harness.geminiDir,
+				"v1",
+			);
+			expect(pendingReply.output.stopReason).toBe("stop");
+			const pendingPrompt = promptText(prompts[1]!);
+			expect(pendingPrompt).toContain(pendingCall.id);
+			expect(pendingPrompt).toContain("read");
+			expect(pendingPrompt).toContain("side reminder");
+			expect(pendingPrompt).toContain("still running?");
+			expect(pendingPrompt).not.toContain("conversation-checkpoint");
+			expect(pendingPrompt).not.toContain("x".repeat(1_000));
+
+			// Case B: tool result arrived and a partial assistant message is streaming ahead of the side prompt.
+			const toolResult = readResult(parked.output, "ok");
+			const streaming = assistantMessage([
+				{ type: "thinking", thinking: "partial thought" },
+				{ type: "text", text: "partial reply" },
+			]);
+			const streamingReply = await run(
+				sideStreaming,
+				harness,
+				[...messages, parked.output, toolResult, streaming, reminder, user("streaming?")],
+				harness.geminiDir,
+				"v1",
+			);
+			expect(streamingReply.output.stopReason).toBe("stop");
+			const streamingPrompt = promptText(prompts[2]!);
+			expect(streamingPrompt).toContain("<tool_result");
+			expect(streamingPrompt).toContain(pendingCall.id);
+			expect(streamingPrompt).toContain("ok");
+			expect(streamingPrompt).toContain("<conversation-checkpoint>");
+			expect(streamingPrompt).toContain("partial thought");
+			expect(streamingPrompt).toContain("partial reply");
+			expect(streamingPrompt).toContain("side reminder");
+			expect(streamingPrompt).toContain("streaming?");
+			expect(streamingPrompt).not.toContain("x".repeat(1_000));
+
+			expect(harness.sessions).toHaveLength(1);
+			expect(harness.loadSessions).toHaveLength(2);
+			expect(harness.loadSessions).not.toContain(harness.sessions[0]);
+
+			const mainReply = await run(main, harness, [...messages, parked.output, toolResult], harness.geminiDir, "v1");
+			expect(mainReply.output.stopReason).toBe("stop");
+		} finally {
+			main.close();
+			sidePending.close();
+			sideStreaming.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
 });

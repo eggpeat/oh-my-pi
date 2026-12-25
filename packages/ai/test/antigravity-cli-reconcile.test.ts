@@ -380,6 +380,41 @@ describe("antigravity-cli planTurn", () => {
 		const edited = [user("a completely rewritten first prompt"), ...messages.slice(1)];
 		expect(planTurn(edited, undefined, () => recorded)).toEqual({ kind: "fresh", replay: edited });
 	});
+
+	it("returns continue over an earlier checkpoint, and restore when a checkpoint reaches the ledger end", () => {
+		const messages: Message[] = [user("first turn")];
+		const checkpoint = recordCheckpoint(messages, "conv-a");
+		const atCheckpoint = { entries: ledgerEntries(messages) };
+		const reminder: Message = { role: "developer", content: "reminder", timestamp: 0 };
+		const partial = assistantMessage([{ type: "text", text: "partial" }]);
+		const question = user("side");
+
+		expect(planTurn([...messages, partial, reminder, question], atCheckpoint)).toEqual({
+			kind: "restore",
+			conversationId: "conv-a",
+			digest: checkpoint.digest,
+			checkpoint: checkpoint.checkpoint,
+			replay: [partial, reminder, question],
+		});
+
+		const call = { type: "toolCall" as const, id: "agy_live", name: "bash", arguments: { command: "ls" } };
+		const inFlight = [...messages, user("second turn"), assistantMessage([call])];
+		const liveLedger = { entries: ledgerEntries(inFlight), pendingToolCallId: call.id };
+		const result = toolResultMessage(call.id, "ok", { toolName: "bash" });
+
+		expect(planTurn([...inFlight, reminder, question], liveLedger)).toEqual({
+			kind: "continue",
+			toolResult: undefined,
+			pendingToolCall: { id: call.id, name: "bash" },
+			replay: [reminder, question],
+		});
+		expect(planTurn([...inFlight, result, partial, reminder, question], liveLedger)).toEqual({
+			kind: "continue",
+			toolResult: result,
+			pendingToolCall: undefined,
+			replay: [partial, reminder, question],
+		});
+	});
 });
 
 describe("antigravity-cli toolResultDelivery", () => {

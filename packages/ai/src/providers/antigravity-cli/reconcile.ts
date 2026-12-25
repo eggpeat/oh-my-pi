@@ -17,6 +17,7 @@ import type {
 import { flattenFallbackMediaBlocks } from "../vision-guard";
 import type { McpContent, McpToolOutput } from "./mcp-bridge";
 import lateToolResultTemplate from "./late-tool-result.md" with { type: "text" };
+import pendingToolCallTemplate from "./pending-tool-call.md" with { type: "text" };
 import resumeTurnTemplate from "./resume-turn.md" with { type: "text" };
 import toolResultBlockTemplate from "./tool-result-block.md" with { type: "text" };
 import toolResultReferenceTemplate from "./tool-result-reference.md" with { type: "text" };
@@ -48,8 +49,20 @@ export interface Ledger {
 /** New user-side input for agy. */
 export type InputMessage = UserMessage | DeveloperMessage;
 
+/** Unanswered tool call recorded at the end of a ledger prefix. */
+export interface PendingToolCall {
+	id: string;
+	name?: string;
+}
+
 export type TurnPlan =
 	| { kind: "resume"; toolResult?: ToolResultMessage; input: InputMessage[] }
+	| {
+			kind: "continue";
+			toolResult?: ToolResultMessage;
+			pendingToolCall?: PendingToolCall;
+			replay: Message[];
+	  }
 	| {
 			kind: "restore";
 			conversationId: string;
@@ -61,6 +74,9 @@ export type TurnPlan =
 
 /**
  * Reuse only a visible prefix the live conversation holds; otherwise fork a recorded turn end or reseed.
+ * When a ledger prefix matches but the tail cannot resume in place (missing tool result or non-input messages),
+ * return `continue` so an unloaded host can fork the stored conversation and send only the tail unless a
+ * checkpoint reaches at least the ledger's end.
  * `recordedLedger` looks up a conversation's ledger, which still vouches for a checkpoint after local elisions
  * changed the visible messages its digest covers.
  */
@@ -69,6 +85,7 @@ export function planTurn(
 	ledger: Ledger | undefined,
 	recordedLedger?: (conversationId: string) => Ledger | undefined,
 ): TurnPlan {
+	let continuation: Extract<TurnPlan, { kind: "continue" }> | undefined;
 	if (
 		ledger &&
 		messages.length > ledger.entries.length &&
@@ -86,6 +103,11 @@ export function planTurn(
 		if ((ledger.pendingToolCallId === undefined || toolResult) && input.every(isInputMessage)) {
 			return { kind: "resume", toolResult, input };
 		}
+		const pendingToolCall =
+			!toolResult && ledger.pendingToolCallId !== undefined
+				? pendingToolCallFor(messages[ledger.entries.length - 1], ledger.pendingToolCallId)
+				: undefined;
+		continuation = { kind: "continue", toolResult, pendingToolCall, replay: input };
 	}
 
 	// Hash only through the last checkpoint. Finalize copies so later prefixes retain the earlier bytes.
@@ -95,6 +117,7 @@ export function planTurn(
 	let replayStart = 0;
 	const prefixes = new Map<string, LedgerPrefix>();
 	for (let index = 0; index < messages.length; index++) {
+		if (continuation && index < ledger!.entries.length - 1) continue;
 		const message = messages[index];
 		if (message?.role !== "assistant") continue;
 		const payload = message.providerPayload;
@@ -112,6 +135,9 @@ export function planTurn(
 		latest = payload;
 		replayStart = hashed;
 	}
+	if (continuation && (!latest?.checkpoint || replayStart < ledger!.entries.length)) {
+		return continuation;
+	}
 	if (!latest?.checkpoint) return { kind: "fresh", replay: [...messages] };
 	return {
 		kind: "restore",
@@ -120,6 +146,14 @@ export function planTurn(
 		checkpoint: latest.checkpoint,
 		replay: messages.slice(replayStart),
 	};
+}
+
+function pendingToolCallFor(message: Message | undefined, id: string): PendingToolCall {
+	if (message?.role === "assistant" && Array.isArray(message.content)) {
+		const call = message.content.find(part => part.type === "toolCall" && part.id === id);
+		if (call?.type === "toolCall") return { id, name: call.name };
+	}
+	return { id };
 }
 
 function updateTranscriptHash(hash: Bun.SHA256 | Bun.CryptoHasher, message: Message): void {
@@ -277,6 +311,19 @@ export function lateToolResultPrompt(result: ToolResultMessage): ContentBlock[] 
 		},
 		...contentBlocks(result.content),
 		{ type: "text", text: "</tool_result>" },
+	];
+}
+
+/** Note an unanswered tool call when a forked conversation continues without its result. */
+export function pendingToolCallPrompt(call: PendingToolCall): ContentBlock[] {
+	return [
+		{
+			type: "text",
+			text: prompt.render(pendingToolCallTemplate, {
+				toolCallId: call.id,
+				toolName: call.name ?? "",
+			}),
+		},
 	];
 }
 
