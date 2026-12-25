@@ -55,8 +55,6 @@ interface NestedServers {
 	candidates: Readonly<Record<string, ServerConfig>>;
 	/** Files that triggered nested activation inside `cwd`, replayed on config refresh. */
 	activationFiles: Set<string>;
-	/** Servers added to {@link LspConfig.servers} by nested activation (not matched at startup). */
-	activated: Set<string>;
 	/** Servers of each marker directory outside `cwd`, built on its first lookup. */
 	external: Map<string, ProjectServers>;
 }
@@ -567,14 +565,7 @@ export function loadConfig(cwd: string, policy: LspSourcePolicy = DEFAULT_LSP_SO
 	return {
 		servers,
 		idleTimeoutMs,
-		nested: {
-			cwd,
-			servers: nested,
-			candidates: allCandidates,
-			activationFiles: new Set(),
-			activated: new Set(),
-			external: new Map(),
-		},
+		nested: { cwd, servers: nested, candidates: allCandidates, activationFiles: new Set(), external: new Map() },
 		unresolved,
 		policy,
 	};
@@ -734,7 +725,6 @@ function activateNestedServers(config: LspConfig, filePath: string): void {
 	}
 	if (projectDir === undefined) return;
 	selectTypescriptServer(activated, projectDir);
-	for (const name in activated) nested.activated.add(name);
 	Object.assign(config.servers, activated);
 }
 
@@ -973,9 +963,10 @@ export function getServersForFile(config: LspConfig, file: string): Array<[strin
 	if (config.nested && !isInside(filePath, config.nested.cwd)) {
 		const sessionCwd = config.nested.cwd;
 		// When an outside file belongs to a project with its own marker, use only that project's
-		// servers (plus markerless servers). Without a marker, a server activated from a nested
-		// marker only falls back for another checkout of the same repository (e.g. a linked
-		// worktree that omits an untracked marker), never for sibling or unrelated files.
+		// servers (plus markerless servers). Without a marker, a marker-scoped session server
+		// (startup or nested-activated) only falls back for another checkout of the same
+		// repository (e.g. a linked worktree that omits an untracked marker), never for sibling
+		// or unrelated files.
 		const hasOwnProject = external.some(([, , project]) => project !== null);
 		let checkout: RelatedCheckout | null | undefined;
 		for (const [name, serverConfig] of Object.entries(config.servers)) {
@@ -985,10 +976,6 @@ export function getServersForFile(config: LspConfig, file: string): Array<[strin
 				continue;
 			}
 			if (hasOwnProject) continue;
-			if (!config.nested.activated.has(name)) {
-				matches.set(name, serverConfig);
-				continue;
-			}
 			if (checkout === undefined) checkout = relatedCheckout(sessionCwd, filePath);
 			if (checkout && isInRelatedCheckout(checkout, serverConfig.rootDir ?? sessionCwd)) {
 				matches.set(name, serverConfig);

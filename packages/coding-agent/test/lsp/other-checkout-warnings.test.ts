@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, it } from "bun:test";
+import { afterEach, beforeEach, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -10,12 +10,14 @@ import {
 	sendRequest,
 	shutdownAll,
 } from "@oh-my-pi/pi-coding-agent/lsp/client";
+import * as lspConfig from "@oh-my-pi/pi-coding-agent/lsp/config";
 import { configCache, getConfig } from "@oh-my-pi/pi-coding-agent/lsp/config";
 import {
 	type CodeAction,
 	FileChangeType,
 	type Location,
 	type LocationLink,
+	type ServerConfig,
 	type WorkspaceEdit,
 } from "@oh-my-pi/pi-coding-agent/lsp/types";
 import { fileToUri } from "@oh-my-pi/pi-coding-agent/lsp/uri";
@@ -56,6 +58,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+	vi.restoreAllMocks();
 	await shutdownAll();
 	configCache.delete(cwd);
 	await dir.remove();
@@ -69,21 +72,21 @@ function location(file: string, line: number, character: number): Location {
 }
 
 async function configureServer(initOptions: FakeLspOptions): Promise<void> {
-	await Bun.write(
-		path.join(cwd, "lsp.json"),
-		JSON.stringify({
-			servers: {
-				[SERVER_NAME]: {
-					command: process.execPath,
-					args: ["run", FIXTURE],
-					fileTypes: [EXT],
-					rootMarkers: ["lsp.json"],
-					isLinter: true,
-					initOptions,
-				},
-			},
-		}),
-	);
+	// Stub getConfig directly because lsp.json rejects empty rootMarkers, while this suite checks
+	// warnings for a server asked about a checkout it cannot load.
+	const server: ServerConfig = {
+		command: process.execPath,
+		resolvedCommand: process.execPath,
+		args: ["run", FIXTURE],
+		fileTypes: [EXT],
+		rootMarkers: [],
+		isLinter: true,
+		initOptions: { ...initOptions },
+	};
+	vi.spyOn(lspConfig, "getConfig").mockReturnValue({
+		servers: { [SERVER_NAME]: server },
+		nested: { cwd, servers: {}, candidates: {}, activationFiles: new Set(), external: new Map() },
+	});
 }
 
 async function executeConfigured(params: LspParams): Promise<string> {

@@ -545,19 +545,18 @@ describe("nested project roots", () => {
 		await Bun.write(otherLoose, "");
 		await Bun.write(wtMirrored, "");
 		await Bun.write(wtLoose, "");
-		await Bun.write(
-			path.join(cwd, ".omp", "lsp.json"),
-			JSON.stringify({
-				servers: {
-					"xyz-ls": {
-						command: process.execPath,
-						args: ["run", FIXTURE],
-						fileTypes: [".xyz"],
-						rootMarkers: ["pyproject.toml"],
-					},
+		const lspJson = JSON.stringify({
+			servers: {
+				"xyz-ls": {
+					command: process.execPath,
+					args: ["run", FIXTURE],
+					fileTypes: [".xyz"],
+					rootMarkers: ["pyproject.toml"],
 				},
-			}),
-		);
+			},
+		});
+		await Bun.write(path.join(cwd, ".omp", "lsp.json"), lspJson);
+		await Bun.write(path.join(rpc, ".omp", "lsp.json"), lspJson);
 
 		const config = loadConfig(cwd);
 		expect(getServersForFile(config, sameRepoLoose)).toEqual([]);
@@ -570,5 +569,13 @@ describe("nested project roots", () => {
 		expect(getServersForFile(config, otherLoose)).toEqual([]);
 		expect(getServersForFile(config, wtLoose)).toEqual([]);
 		expect(getServersForFile(config, wtMirrored).map(([name]) => name)).toEqual(["xyz-ls"]);
+
+		// A server matched at startup in the project root obeys the same checkout check.
+		const startupConfig = loadConfig(rpc);
+		expect(startupConfig.servers["xyz-ls"]).toBeDefined();
+		expect(getServersForFile(startupConfig, sameRepoLoose)).toEqual([]);
+		expect(getServersForFile(startupConfig, otherLoose)).toEqual([]);
+		expect(getServersForFile(startupConfig, wtLoose)).toEqual([]);
+		expect(getServersForFile(startupConfig, wtMirrored).map(([name]) => name)).toEqual(["xyz-ls"]);
 	});
 });
