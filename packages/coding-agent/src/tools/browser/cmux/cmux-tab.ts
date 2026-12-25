@@ -1515,13 +1515,14 @@ export class CmuxTab implements InProcessRunTab {
 		const timeoutMs = opts.timeout ?? this.#runContext?.timeoutMs ?? 30_000;
 		const signal = this.#runContext?.signal;
 		const deadline = Date.now() + timeoutMs;
+		const needle = opts.exact ? text : text.toLowerCase();
 		while (Date.now() <= deadline) {
 			const content = opts.selector
 				? await this.text(opts.selector)
 				: await this.#evalScript<string>("document.body?.innerText || ''");
 			if (content !== null) {
 				const candidate = content.trim();
-				if (opts.exact ? candidate === text : candidate.includes(text)) return;
+				if (opts.exact ? candidate === text : candidate.toLowerCase().includes(needle)) return;
 			}
 			await untilAborted(signal, () => Bun.sleep(100));
 		}
