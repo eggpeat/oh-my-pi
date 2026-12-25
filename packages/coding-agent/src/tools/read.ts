@@ -2890,7 +2890,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				);
 			}
 
-			const sqlitePath = await resolveSqliteReadPath(this.session, readPath, suffixCache, signal);
+			const locatedQuery = located ? splitJsonQueryTarget(located.url)?.queryString : undefined;
+			const sqliteReadPath = locatedQuery && !readPath.includes("?") ? `${readPath}?${locatedQuery}` : readPath;
+			const sqlitePath = await resolveSqliteReadPath(this.session, sqliteReadPath, suffixCache, signal);
 			// A disassembler database stored as SQLite (Binary Ninja `.bndb`) belongs to its backend:
 			// views take the disassembler route below and a bare read shows database metadata.
 			if (sqlitePath && !databaseOwner(sqlitePath.absolutePath)) {
