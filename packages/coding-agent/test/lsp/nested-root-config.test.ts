@@ -338,7 +338,7 @@ describe("nested project roots", () => {
 		const root = tempDir.path();
 		const cwd = path.join(root, "packages", "coding-agent");
 		const utils = path.join(root, "packages", "utils");
-		const utilsFile = path.join(utils, "src", "index.ts");
+		const utilsFile = path.join(utils, "src", "index.xyz");
 		const localOnly = path.join(cwd, "node_modules", ".bin", "only-local-ls");
 		await Bun.write(path.join(cwd, "package.json"), "{}");
 		await Bun.write(path.join(utils, "package.json"), "{}");
@@ -352,12 +352,12 @@ describe("nested project roots", () => {
 					"xyz-ls": {
 						command: process.execPath,
 						args: ["run", FIXTURE],
-						fileTypes: [".ts"],
+						fileTypes: [".xyz"],
 						rootMarkers: ["package.json"],
 					},
 					"local-ls": {
 						command: "only-local-ls",
-						fileTypes: [".ts"],
+						fileTypes: [".xyz"],
 						rootMarkers: ["package.json"],
 					},
 				},
@@ -433,11 +433,64 @@ describe("nested project roots", () => {
 		expect(await reloadServer(client, "rust-analyzer")).toBe("Restarted rust-analyzer");
 	});
 
+	test("keeps a shared trusted parent's local server for sibling files outside cwd", async () => {
+		tempDir = TempDir.createSync("omp-lsp-shared-parent-local-");
+		const projectRoot = tempDir.path();
+		const cwd = path.join(projectRoot, "scripts", "session-stats");
+		const insideFile = path.join(cwd, "audit.xyz");
+		const siblingFile = path.join(projectRoot, "scripts", "setup.xyz");
+		const otherProject = path.join(projectRoot, "packages", "other");
+		const otherFile = path.join(otherProject, "index.xyz");
+		const parentBin = path.join(projectRoot, "node_modules", ".bin", "only-local-ls");
+		const otherBin = path.join(otherProject, "node_modules", ".bin", "only-local-ls");
+		await Bun.write(path.join(projectRoot, "package.json"), "{}");
+		await Bun.write(path.join(otherProject, "package.json"), "{}");
+		await Bun.write(insideFile, "");
+		await Bun.write(siblingFile, "");
+		await Bun.write(otherFile, "");
+		await Bun.write(parentBin, "#!/bin/sh\nexit 0\n");
+		await Bun.write(otherBin, "#!/bin/sh\nexit 0\n");
+		await fs.chmod(parentBin, 0o755);
+		await fs.chmod(otherBin, 0o755);
+		await Bun.write(
+			path.join(cwd, ".omp", "lsp.json"),
+			JSON.stringify({
+				servers: {
+					"local-ls": {
+						command: "only-local-ls",
+						fileTypes: [".xyz"],
+						rootMarkers: ["package.json"],
+					},
+				},
+			}),
+		);
+
+		const config = loadConfig(cwd);
+		const siblingServers = getServersForFile(config, siblingFile);
+		expect(siblingServers.map(([name]) => name)).toEqual(["local-ls"]);
+		expect(siblingServers[0]?.[1].rootDir).toBe(projectRoot);
+		expect(siblingServers[0]?.[1].resolvedCommand).toBe(parentBin);
+		expect(siblingServers[0]?.[1].allowLocalVenv).toBe(true);
+
+		const insideServers = getServersForFile(config, insideFile);
+		expect(insideServers.map(([name]) => name)).toEqual(["local-ls"]);
+		expect(insideServers[0]?.[1].rootDir).toBe(projectRoot);
+		expect(insideServers[0]?.[1].resolvedCommand).toBe(parentBin);
+		expect(insideServers[0]?.[1].allowLocalVenv).toBe(true);
+
+		// A separate project with its own marker stays restricted to PATH.
+		expect(getServersForFile(config, otherFile)).toEqual([]);
+
+		// `localBinaries: false` still blocks the trusted parent's local binary.
+		const pathOnly = loadConfig(cwd, { projectConfig: true, localBinaries: false });
+		expect(getServersForFile(pathOnly, siblingFile)).toEqual([]);
+	});
+
 	test("reaches a parent-rooted server on the first rename_file call", async () => {
 		tempDir = TempDir.createSync("omp-lsp-first-rename-");
 		const projectRoot = tempDir.path();
 		const cwd = path.join(projectRoot, "test", "fixtures");
-		const source = path.join(cwd, "a.ts");
+		const source = path.join(cwd, "a.xyz");
 		await Bun.write(path.join(projectRoot, "package.json"), "{}");
 		await Bun.write(source, "export const value = 1;\n");
 		await Bun.write(
@@ -447,7 +500,7 @@ describe("nested project roots", () => {
 					"xyz-ls": {
 						command: process.execPath,
 						args: ["run", FIXTURE],
-						fileTypes: [".ts"],
+						fileTypes: [".xyz"],
 						rootMarkers: ["package.json"],
 						isLinter: true,
 						initOptions: { responses: { "workspace/willRenameFiles": null } },
@@ -460,8 +513,8 @@ describe("nested project roots", () => {
 			const tool = new LspTool({ cwd, settings: Settings.isolated() } as ToolSession);
 			const result = await tool.execute("rename", {
 				action: "rename_file",
-				file: "a.ts",
-				new_name: "b.ts",
+				file: "a.xyz",
+				new_name: "b.xyz",
 				apply: false,
 			});
 			const output = result.content.map(part => (part.type === "text" ? part.text : "")).join("\n");
