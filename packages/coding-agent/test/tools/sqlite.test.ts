@@ -543,8 +543,30 @@ describe("SQLite tool support", () => {
 		const vscdb = await stampFreshDb("state-raw.vscdb");
 		expect(await read(`${vscdb}?q=SELECT payload FROM wide_rows WHERE id=1:raw`)).toContain(fullPayload);
 
-		// Programmatic :raw reads bypass the result byte cap so callers receive the row, not just headers.
-		const hugePayload = "y".repeat(18_000);
+		// One long note must not pad every short row past the model output byte cap.
+		const longNote = "y".repeat(18_000);
+		const mixedPath = path.join(tmpDir, "mixed-raw.sqlite");
+		const mixedDb = memDb("CREATE TABLE mixed_notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL);");
+		try {
+			const insertNote = mixedDb.prepare("INSERT INTO mixed_notes (id, body) VALUES (?, ?)");
+			for (let i = 1; i <= 99; i++) insertNote.run(i, `short_${i}`);
+			insertNote.run(100, longNote);
+			await Bun.write(mixedPath, mixedDb.serialize());
+		} finally {
+			mixedDb.close();
+		}
+		const mixedRaw = await readTool.execute("sqlite-raw-mixed", {
+			path: `${mixedPath}?q=SELECT body, id FROM mixed_notes ORDER BY id&limit=100:raw`,
+		});
+		const mixedRawText = contentText(mixedRaw.content);
+		expect(mixedRaw.details?.raw).toBe(true);
+		expect(mixedRaw.details?.truncation).toBeUndefined();
+		expect(mixedRawText).toContain("short_1");
+		expect(mixedRawText).toContain("short_99");
+		expect(mixedRawText).toContain(longNote);
+
+		// Programmatic :raw reads bypass the result byte cap even when a single value exceeds 50 KiB.
+		const hugePayload = "z".repeat(60_000);
 		const hugePath = path.join(tmpDir, "huge-raw.sqlite");
 		const hugeDb = memDb("CREATE TABLE big_text (id INTEGER PRIMARY KEY, body TEXT NOT NULL);");
 		try {

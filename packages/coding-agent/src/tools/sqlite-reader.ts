@@ -102,10 +102,9 @@ function stringifySqliteValue(value: unknown): string {
 	}
 }
 
-/** Display width of `text` as a cell, clamped to the column bounds unless `raw` is set. */
-function cellWidth(text: string, raw = false): number {
-	const width = Bun.stringWidth(sanitizeCell(text));
-	return raw ? Math.max(MIN_COLUMN_WIDTH, width) : Math.max(MIN_COLUMN_WIDTH, Math.min(MAX_COLUMN_WIDTH, width));
+/** Display width of `text` as a cell, clamped to the column bounds so padding and dividers stay bounded. */
+function cellWidth(text: string): number {
+	return Math.max(MIN_COLUMN_WIDTH, Math.min(MAX_COLUMN_WIDTH, Bun.stringWidth(sanitizeCell(text))));
 }
 
 function padCell(value: string, width: number, raw = false): string {
@@ -117,7 +116,7 @@ function padCell(value: string, width: number, raw = false): string {
 /** Vertical fallback for too-wide tables, like `psql`'s expanded mode: aligned `column: value` lines per row. */
 function buildVerticalBlocks(columns: string[], rows: SqliteRow[], raw = false): string {
 	if (rows.length === 0) return "(no rows)";
-	const nameWidth = Math.max(...columns.map(column => cellWidth(column, raw)));
+	const nameWidth = Math.max(...columns.map(cellWidth));
 	return rows
 		.map((row, index) =>
 			[
@@ -141,10 +140,7 @@ function buildAsciiTable(columns: string[], rows: SqliteRow[], raw = false): str
 	}
 
 	const widths = columns.map(column =>
-		rows.reduce(
-			(width, row) => Math.max(width, cellWidth(stringifySqliteValue(row[column]), raw)),
-			cellWidth(column, raw),
-		),
+		rows.reduce((width, row) => Math.max(width, cellWidth(stringifySqliteValue(row[column]))), cellWidth(column)),
 	);
 	if (!raw) {
 		// Shrink the widest column one cell at a time until the row fits.
