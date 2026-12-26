@@ -235,6 +235,28 @@ describe("antigravity-cli planTurn", () => {
 		expect(planFor(compacted)).toEqual(resumed);
 		expect(planFor("[shaken ~900 tokens — recover: local://4.log (region 1)]")).toEqual(resumed);
 		expect(planFor(compacted.replace("Line 0", "Edited 0")).kind).toBe("fresh");
+
+		// A custom proseMinTokens below the 600 default elides smaller prose; the
+		// placeholder still keeps the live conversation resumable.
+		const smallProse = Array.from(
+			{ length: 22 },
+			(_, i) => `Line ${i}: notes on legacy parser internals and tradeoffs.`,
+		).join("\n");
+		const smallReply = (text: string) => assistantMessage([{ type: "text", text }], { stopReason: "stop" });
+		const smallLedger = { entries: ledgerEntries([user("start"), smallReply(smallProse)]) };
+		expect(
+			planTurn(
+				[user("start"), smallReply("[shaken ~311 tokens — recover: local://4.log (region 1)]"), next],
+				smallLedger,
+			),
+		).toEqual(resumed);
+		// …but a placeholder claiming more tokens than the original could hold still reseeds.
+		expect(
+			planTurn(
+				[user("start"), smallReply("[shaken ~2000 tokens — recover: local://4.log (region 1)]"), next],
+				smallLedger,
+			).kind,
+		).toBe("fresh");
 	});
 
 	it("reseeds when dropping thinking also changes a tool call", () => {

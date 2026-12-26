@@ -18,6 +18,9 @@ const DEFAULT_COMPACT_TAIL_LINES = 4;
 const DEFAULT_COMPACT_MAX_LINE_CHARS = 240;
 /** Default minimum tokens for a prose block to be considered during Stage 4 deep trim. */
 export const DEFAULT_PROSE_MIN_TOKENS = 600;
+/** Smallest token claim a whole-prose elision placeholder may carry and still match, so a
+ *  custom `proseMinTokens` below the default still keeps a live conversation resumable. */
+export const MIN_PROSE_SHAKE_TOKENS = 150;
 
 /** Find complete, outermost blocks; spans include delimiter lines but not the final newline. */
 export function shakeBlockRanges(text: string): Array<{ start: number; end: number }> {
@@ -212,7 +215,7 @@ function matchesWholeProseShake(original: string, candidate: string): boolean {
 	const placeholderMatch = WHOLE_PLACEHOLDER.exec(candidate);
 	if (placeholderMatch) {
 		const claimedTokens = Number(placeholderMatch[1]);
-		if (claimedTokens < DEFAULT_PROSE_MIN_TOKENS || !isValidSpillUrl(placeholderMatch[2])) return false;
+		if (claimedTokens < MIN_PROSE_SHAKE_TOKENS || !isValidSpillUrl(placeholderMatch[2])) return false;
 		return Buffer.byteLength(original, "utf8") >= claimedTokens;
 	}
 	const footer = WHOLE_COMPACT_FOOTER.exec(candidate);
