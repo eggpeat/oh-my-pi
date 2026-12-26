@@ -827,7 +827,9 @@ function createAssistantAuthError(message: AssistantMessage): Error {
 }
 
 function contextualizeAuthRetryError(model: Model<Api>, error: unknown): unknown {
-	if (!error || typeof error !== "object" || AIError.isAccountPolicyError(error)) return error;
+	if (!error || typeof error !== "object" || AIError.isAccountPolicyError(error, model.api, model.provider)) {
+		return error;
+	}
 	const kinds = AIError.modelEntitlementDenialKinds(error, model.provider, model.id);
 	return kinds === 0 ? error : AIError.attach(error, AIError.create(kinds));
 }
