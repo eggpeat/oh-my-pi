@@ -891,11 +891,16 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			// something useful to say about a rename if it understands one of the
 			// affected file extensions.
 			const allLspServers = getLspServers(config);
-			const relevantTargets = new Map<string, [string, ServerConfig]>();
+			const relevantNames = new Set<string>();
+			const externalTargets = new Map<string, [string, ServerConfig]>();
 			const collectRelevant = (filePath: string) => {
 				for (const [name, serverConfig] of getLspServersForFile(config, filePath)) {
-					const key = `${name}\0${serverConfig.rootDir ?? ""}`;
-					if (!relevantTargets.has(key)) relevantTargets.set(key, [name, serverConfig]);
+					if (config.servers[name] === serverConfig) {
+						relevantNames.add(name);
+					} else {
+						const key = `${name}\0${serverConfig.rootDir ?? ""}`;
+						if (!externalTargets.has(key)) externalTargets.set(key, [name, serverConfig]);
+					}
 				}
 			};
 			collectRelevant(source);
@@ -904,17 +909,19 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				collectRelevant(uriToFile(pair.oldUri));
 				collectRelevant(uriToFile(pair.newUri));
 			}
-			// The lookup results carry a nested server activated by this rename even when it is
-			// absent from the earlier active-server snapshot; use the snapshot only for ordering.
+			// Session servers come from the snapshot taken before the lookups; a nested server
+			// first activated by this rename joins on the next call. Outside projects always use
+			// their own per-root target, so a rename across project roots reaches each of them.
 			const servers: Array<[string, ServerConfig]> = [];
 			const seen = new Set<string>();
 			for (const entry of allLspServers) {
+				if (!relevantNames.has(entry[0])) continue;
 				const key = `${entry[0]}\0${entry[1].rootDir ?? ""}`;
-				if (!relevantTargets.has(key) || seen.has(key)) continue;
+				if (seen.has(key)) continue;
 				seen.add(key);
 				servers.push(entry);
 			}
-			for (const [key, entry] of relevantTargets) {
+			for (const [key, entry] of externalTargets) {
 				if (!seen.has(key)) servers.push(entry);
 			}
 			const respondingServers = new Set<string>();
