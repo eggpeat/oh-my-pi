@@ -77,6 +77,8 @@ export type ExecRunTerm = {
 	readonly images: readonly string[];
 	/** The blob of each image (its placeholder links to the image's file). */
 	readonly imageBlobs?: readonly string[];
+	/** Original image payloads, used if a blob was evicted before its link is written. */
+	readonly imageParts?: readonly ExecImage[];
 	/** Notices under a settled run, in order: `{ text, color }`. */
 	readonly notices: readonly { readonly text: string; readonly color: string }[];
 };
@@ -274,6 +276,7 @@ export function ExecRunBlock(props: { readonly run: ExecRun }): JSXNode {
 		lines: lines(),
 		images: images().list.map(image => imagePlaceholder(image)),
 		imageBlobs: images().list.map(image => imageBlob(image)),
+		imageParts: images().list,
 		notices: run.status() === "running" ? [] : runNotices(run),
 	}));
 	return (
