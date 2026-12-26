@@ -1596,7 +1596,9 @@ fn plan_operations(
 		// A diff-shaped operation whose prefixed rows the file does not hold
 		// verbatim may have its `-`/`+`/` ` prefixes stripped. A `-`-marked
 		// Find that already matched with only spacing differences keeps that
-		// match rather than letting the stripped text select another location.
+		// match rather than letting the stripped text select another location;
+		// stripping space markers must not redirect a spacing-only match to a
+		// different location either.
 		let exact = matches!(&located, Ok((_, candidates)) if candidates.iter().all(|c| c.raw));
 		if !exact
 			&& let Some(unprefixed) = diff_unprefixed(&operation)
@@ -1604,6 +1606,19 @@ fn plan_operations(
 				&& matches!(&located, Ok((_, candidates)) if candidates.iter().all(|c| !c.fuzzy)))
 			&& let Ok(found) = locate_operation(&haystack, &unprefixed.operation, number, path)
 		{
+			let moved = matches!(&located, Ok((_, candidates)) if candidates.iter().all(|c| !c.fuzzy)
+				&& !same_spans(content, candidates, &found.1));
+			if moved {
+				plan.rejected.push((
+					number,
+					EditError::matched(format!(
+						"Operation {number} matched {path} only after ignoring spaces, and stripping \
+						 its diff prefixes moved the match to a different location. Re-send the Find \
+						 without diff prefixes or matching the file's exact text."
+					)),
+				));
+				continue;
+			}
 			operation = Cow::Owned(unprefixed.operation);
 			located = Ok(found);
 		}
@@ -1642,6 +1657,20 @@ fn locate_operation(
 		let candidates = locate(haystack, &pattern, operation, number, path)?;
 		Ok((pattern, candidates))
 	})
+}
+
+fn trimmed_span(content: &str, start: usize, end: usize) -> (usize, usize) {
+	let trimmed_start = content[start..end].trim_start_matches([' ', '\t']);
+	let lead = end - start - trimmed_start.len();
+	let trimmed = trimmed_start.trim_end_matches([' ', '\t']);
+	(start + lead, start + lead + trimmed.len())
+}
+
+fn same_spans(content: &str, left: &[Candidate], right: &[Candidate]) -> bool {
+	left.len() == right.len()
+		&& left.iter().zip(right).all(|(a, b)| {
+			trimmed_span(content, a.start, a.end) == trimmed_span(content, b.start, b.end)
+		})
 }
 
 struct UnprefixedDiff {

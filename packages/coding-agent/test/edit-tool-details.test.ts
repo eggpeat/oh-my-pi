@@ -55,6 +55,17 @@ describe("sloppy edit diff prefix stripping", () => {
 		expect(result.isError).not.toBe(true);
 		expect(await Bun.file(target).text()).toBe("FIRST = 1\nADDED = 3\nSECOND = 2\n");
 	});
+
+	test("refuses stripping space markers when it would move a spacing-only match to another line", async () => {
+		const target = path.join(tempDir, "example.py");
+		const before = "FIRST  = 1\nNOT_FIRST = 1\n";
+		await Bun.write(target, before);
+		const result = await new EditTool(makeSession(tempDir), "sloppy").execute("moved-insertion", {
+			input: "@@:open example.py\n@@:find\n FIRST = 1\n@@:rep\n+ADDED = 3\n FIRST = 1\n",
+		});
+		expect(result.isError).toBe(true);
+		expect(await Bun.file(target).text()).toBe(before);
+	});
 });
 
 describe("EditTool details", () => {
