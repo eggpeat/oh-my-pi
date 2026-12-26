@@ -789,7 +789,7 @@ function isRetryableUpstreamError(
 ): boolean {
 	// A signed-content rejection replays identically on any credential, whatever quota wording rides along.
 	if (AIError.isSignedContentRejection(model.api, { errorStatus: status, errorMessage: message })) return false;
-	if (AIError.isAuthRetryableError(error)) return true;
+	if (AIError.isAuthRetryableError(error, model.provider)) return true;
 	if (AIError.isClientAccessDisabledMessage(message)) return false;
 	// Zen's free tier serves only the OpenCode app: every key 403s identically (#12306).
 	if (AIError.isOpenCodeFreeTierGateMessage(message)) return false;
@@ -1109,6 +1109,7 @@ function streamSimpleRequest<TApi extends Api>(
 					resolved => {
 						nextResolved = resolved;
 					},
+					model.provider,
 				);
 				if (nextKey === undefined) break;
 				const next = await runAttempt(nextResolved);
