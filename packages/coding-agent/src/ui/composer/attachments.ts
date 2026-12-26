@@ -1,5 +1,5 @@
 import type { AudioContent } from "@oh-my-pi/pi-ai";
-import { cacheBlob, getBlob, registerBlob, releaseBlob, retainBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { cacheBlob, markBlobCached, registerBlob, releaseBlob, retainBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { getOwner, onCleanup } from "@oh-my-pi/pi-tui/reactive";
 import type { RichTextPixelSize } from "@oh-my-pi/pi-wire";
 
@@ -29,7 +29,7 @@ function ensureDraftImageBlob(image: DraftImage, hold: boolean): string {
 		onCleanup(() => releaseBlob(held));
 		return held;
 	}
-	if (id === undefined || !getBlob(id)) {
+	if (id === undefined || !markBlobCached(id)) {
 		id = cacheBlob(Buffer.from(image.data, "base64"), image.mimeType);
 		tagged[kBlob] = id;
 	}

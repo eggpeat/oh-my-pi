@@ -89,6 +89,22 @@ export function retainBlob(id: string): boolean {
 }
 
 /**
+ * Mark an already registered blob `id` as an evictable cache entry and move it to the most recently
+ * used position, returning `false` when it is absent. Unlike {@link retainBlob}, this holds no
+ * reference: it may be evicted once the registry exceeds {@link MAX_BLOB_BYTES}, and callers must
+ * not call {@link releaseBlob} for it.
+ */
+export function markBlobCached(id: string): boolean {
+	const entry = registry.get(id);
+	if (!entry) return false;
+	entry.cached = true;
+	// Re-inserted: the most recently used blob goes last.
+	registry.delete(id);
+	registry.set(id, entry);
+	return true;
+}
+
+/**
  * Cache `bytes` as an evictable blob and return their content address. Unlike {@link registerBlob},
  * this holds no reference: it may be evicted once the registry exceeds {@link MAX_BLOB_BYTES}, and
  * callers must not call {@link releaseBlob} for it.

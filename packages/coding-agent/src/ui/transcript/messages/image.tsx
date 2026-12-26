@@ -17,7 +17,14 @@ import {
 	read,
 	signal,
 } from "@oh-my-pi/pi-tui/reactive";
-import { cacheBlob, getBlob, registerBlob, releaseBlob, retainBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import {
+	cacheBlob,
+	getBlob,
+	markBlobCached,
+	registerBlob,
+	releaseBlob,
+	retainBlob,
+} from "@oh-my-pi/pi-tui/native/blobs";
 import type { TspImageProps } from "@oh-my-pi/pi-wire";
 import { type ImageHeaderDimensions, readImageHeaderDimensions } from "../../../utils/image-resize";
 
@@ -42,7 +49,7 @@ function ensureImageBlob(image: ImagePart, hold: boolean): string {
 		onCleanup(() => releaseBlob(held));
 		return held;
 	}
-	if (id === undefined || !getBlob(id)) {
+	if (id === undefined || !markBlobCached(id)) {
 		id = cacheBlob(Buffer.from(image.data, "base64"), image.mimeType);
 		blobIds.set(cacheKey, id);
 	}
@@ -189,7 +196,9 @@ export function ImageNode(props: {
 			const held = blob;
 			onCleanup(() => releaseBlob(held));
 		} else {
-			blob = getBlob(source.blob) ? source.blob : cacheBlob(Buffer.from(image.data, "base64"), image.mimeType);
+			blob = markBlobCached(source.blob)
+				? source.blob
+				: cacheBlob(Buffer.from(image.data, "base64"), image.mimeType);
 		}
 		if (blob !== source.blob) {
 			source = { data: image.data, mimeType: image.mimeType, blob, size: source.size };
