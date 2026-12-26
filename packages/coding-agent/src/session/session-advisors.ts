@@ -2913,11 +2913,13 @@ export class SessionAdvisors {
 		// history only for an eligible native writer, independently of whether the
 		// advisor reader itself can create a new compaction. Without such a writer,
 		// the empty-candidate failure above preserves the existing history.
+		const targetModel = hasNativeHistory ? candidates[0] : advisorModel;
 		const preparation = prepareCompaction(
 			pathEntries,
 			compactionSettings,
-			hasNativeHistory ? candidates[0] : advisorModel,
+			targetModel,
 			agent.tokenizer,
+			targetModel ? messages => this.#host.convertToLlmForSideRequest(messages, targetModel) : undefined,
 		);
 		if (!preparation) {
 			if (hasNativeHistory) {

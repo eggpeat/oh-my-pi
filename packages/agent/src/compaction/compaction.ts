@@ -36,6 +36,7 @@ import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
 import { defuseToolMarkup } from "@oh-my-pi/pi-ai/utils/tool-markup-defuse";
 import { calculateOpenAIUsageAccounting } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { REPLAY_TEXT_LIMIT, replayPromptBytes } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { normalizeSystemPrompts, stripOpenAIResponsesOutputOnlyStatusesForReplay } from "@oh-my-pi/pi-ai/utils";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import type { StandardEffort } from "@oh-my-pi/pi-catalog/effort";
@@ -232,6 +233,13 @@ export const DEFAULT_THRESHOLD_CEILING_TOKENS = 690_000;
  * inside it.
  */
 export const COMPACTION_RECOVERY_BAND = 0.8;
+
+/**
+ * Replay bytes {@link prepareCompaction} lets an Antigravity CLI kept tail fill. The retry after
+ * compaction replays the whole compacted transcript fresh, so the summary (up to
+ * {@link MAX_SUMMARY_TOKENS}) and its framing need the other half of the limit.
+ */
+const ANTIGRAVITY_REPLAY_TAIL_BYTES = Math.floor(REPLAY_TEXT_LIMIT / 2);
 
 /**
  * Hard ceiling on a generated compaction summary.
@@ -966,6 +974,79 @@ function clampConversationToBudget(text: string, budgetTokens: number, tokens: n
 	return `${text.slice(0, keep)}\n\n[... ${text.length - keep} more characters truncated]`;
 }
 
+function buildSummaryPromptText(
+	conversationText: string,
+	escapedPreviousSummary: string | undefined,
+	customInstructions: string | undefined,
+	options: SummaryOptions | undefined,
+): string {
+	// Use update prompt if we have a previous summary, otherwise initial prompt
+	let basePrompt = escapedPreviousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
+	if (options?.promptOverride) {
+		basePrompt = options.promptOverride;
+	}
+	if (customInstructions) {
+		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
+	}
+
+	// Build the prompt with conversation wrapped in tags
+	let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n`;
+	if (escapedPreviousSummary) {
+		promptText += `<previous-summary>\n${escapedPreviousSummary}\n</previous-summary>\n\n`;
+	}
+	promptText += formatAdditionalContext(options?.extraContext);
+	promptText += basePrompt;
+	return promptText;
+}
+
+/**
+ * Bytes of serialized text one local Antigravity CLI summary request may carry after its carried
+ * summary and prompt framing, using the same prompt builder as the request itself.
+ */
+function antigravityConversationByteBudget(
+	escapedPreviousSummary: string | undefined,
+	customInstructions: string | undefined,
+	options: SummaryOptions | undefined,
+): number {
+	const framingBytes = Buffer.byteLength(
+		buildSummaryPromptText("", escapedPreviousSummary, customInstructions, options),
+		"utf8",
+	);
+	// A lone user text block adds 2 bytes in replayPrompt's byte count.
+	return Math.max(1_024, REPLAY_TEXT_LIMIT - framingBytes - 2);
+}
+
+function antigravitySummaryFramingFits(
+	summary: string,
+	customInstructions: string | undefined,
+	options: SummaryOptions | undefined,
+): boolean {
+	return (
+		Buffer.byteLength(
+			buildSummaryPromptText("", escapeSummaryBoundaryTags(summary), customInstructions, options),
+			"utf8",
+		) +
+			2 <=
+		REPLAY_TEXT_LIMIT
+	);
+}
+
+/** Split one serialized window at a Unicode code-point boundary without discarding its remainder. */
+function splitConversationToByteBudget(text: string, maxBytes: number): { text: string; remainder: string } {
+	const totalBytes = Buffer.byteLength(text, "utf8");
+	if (totalBytes <= maxBytes) return { text, remainder: "" };
+	if (totalBytes === text.length) return { text: text.slice(0, maxBytes), remainder: text.slice(maxBytes) };
+	let bytes = 0;
+	let keep = 0;
+	for (const char of text) {
+		const charBytes = Buffer.byteLength(char, "utf8");
+		if (bytes + charBytes > maxBytes) break;
+		bytes += charBytes;
+		keep += char.length;
+	}
+	return { text: text.slice(0, keep), remainder: text.slice(keep) };
+}
+
 export async function generateSummary(
 	currentMessages: AgentMessage[],
 	model: Model,
@@ -977,19 +1058,50 @@ export async function generateSummary(
 	options?: SummaryOptions,
 ): Promise<string> {
 	const maxTokens = regularSummaryMaxTokens(model, reserveTokens, options?.summaryMaxTokens);
+	const byteBudgeted = model.api === "antigravity-acp" && !options?.remoteEndpoint;
+	let carriedSummary = previousSummary;
+	let restoredHistoryCondensed = false;
+	if (byteBudgeted && carriedSummary) {
+		if (!antigravitySummaryFramingFits(carriedSummary, customInstructions, options)) {
+			// A snapcompact archive restored as previous-summary text can exceed the byte limit by
+			// itself. Fold that archive first, then add the new history to the condensed result.
+			const condensed = await generateSummary(
+				[{ role: "user", content: carriedSummary, timestamp: Date.now() }],
+				model,
+				reserveTokens,
+				apiKey,
+				signal,
+				customInstructions,
+				undefined,
+				{ ...options, promptOverride: undefined, summaryMaxTokens: maxTokens },
+			);
+			if (!antigravitySummaryFramingFits(condensed, customInstructions, options)) {
+				throw new Error("Antigravity CLI summary context still exceeds the replay byte limit after compaction");
+			}
+			carriedSummary = condensed;
+			restoredHistoryCondensed = true;
+		}
+	}
 
 	// Serialize conversation to text so model doesn't try to continue it
 	// Convert to LLM messages first (handles custom app messages when caller provides a transformer).
 	const llmMessages = (options?.convertToLlm ?? defaultConvertToLlm)(currentMessages);
+	if (byteBudgeted && llmMessages.length === 0 && restoredHistoryCondensed) return carriedSummary ?? "";
 	const dialect = preferredDialect(model.id);
 	const dropThinking = resolveCatalogPolicy(model).classifierCotExtraction === true;
 	const tokenizer = new Tokenizer(model);
-	let carriedSummary = previousSummary;
 	let start = 0;
 	const catalogBudget = summaryInputBudgetTokens(model, maxTokens);
 	let inputBudget = catalogBudget;
 	let messageTokens: number[] | undefined;
+	let pendingText: string | undefined;
+	let pendingEnd = 0;
 	function nextWindow(budgetTokens: number) {
+		if (pendingText !== undefined) {
+			// Finish the previous window's unsent remainder before packing another window. The
+			// carried summary links each fragment to the one before it.
+			return { text: pendingText, budget: tokenizer.checkTokenBudget(pendingText, budgetTokens), end: pendingEnd };
+		}
 		// Most histories fit without a per-message sizing pass.
 		if (start === 0 && inputBudget === catalogBudget) {
 			const text = serializeConversationForSummary(llmMessages, dialect, dropThinking);
@@ -1025,10 +1137,24 @@ export async function generateSummary(
 		const escapedSummary = carriedSummary && escapeSummaryBoundaryTags(carriedSummary);
 		const carriedTokens = escapedSummary ? tokenizer.countTokens(escapedSummary, "strict") : 0;
 		const budgetTokens = Math.max(1, inputBudget - carriedTokens);
+		const maxBytes = byteBudgeted
+			? antigravityConversationByteBudget(escapedSummary || undefined, customInstructions, options)
+			: undefined;
 		const { text, budget, end } = nextWindow(budgetTokens);
+		let windowText = text;
+		let remainder = "";
+		if (maxBytes === undefined) {
+			if (!budget.fits) windowText = clampConversationToBudget(text, budgetTokens, budget.tokens);
+		} else {
+			// Byte-limited recovery must not discard the tail of an active request. Carry the
+			// unsent suffix into the next request. Token-only overflow still uses the shared retry.
+			const split = splitConversationToByteBudget(windowText, maxBytes);
+			windowText = split.text;
+			remainder = split.remainder + remainder;
+		}
 		try {
 			carriedSummary = await summarizeConversationWindow(
-				budget.fits ? text : clampConversationToBudget(text, budgetTokens, budget.tokens),
+				windowText,
 				escapedSummary,
 				model,
 				maxTokens,
@@ -1048,7 +1174,12 @@ export async function generateSummary(
 			// cap must not spend a call per level of an imaginary ladder. The cheap
 			// fit path never counted this window, so pay for the exact size here —
 			// one tokenization is nothing against the provider round trip already lost.
-			const sentTokens = budget.exact ? budget.tokens : tokenizer.countTokens(text, "strict");
+			const sentTokens =
+				maxBytes !== undefined && windowText !== text && !budget.fits
+					? tokenizer.countTokens(windowText, "strict")
+					: budget.exact
+						? budget.tokens
+						: tokenizer.countTokens(text, "strict");
 			const sent = Math.min(budgetTokens, sentTokens);
 			if (
 				!AIError.is(AIError.classify(error), AIError.Flag.ContextOverflow) ||
@@ -1060,7 +1191,9 @@ export async function generateSummary(
 			continue;
 		}
 		if (!carriedSummary.trim()) throw new Error("Summarization failed: empty summary");
-		start = end;
+		pendingText = remainder || undefined;
+		pendingEnd = end;
+		if (!remainder) start = end;
 	} while (start < llmMessages.length);
 	return carriedSummary ?? "";
 }
@@ -1141,22 +1274,7 @@ async function summarizeConversationWindow(
 	customInstructions: string | undefined,
 	options: SummaryOptions | undefined,
 ): Promise<string> {
-	// Use update prompt if we have a previous summary, otherwise initial prompt
-	let basePrompt = escapedPreviousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
-	if (options?.promptOverride) {
-		basePrompt = options.promptOverride;
-	}
-	if (customInstructions) {
-		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
-	}
-
-	// Build the prompt with conversation wrapped in tags
-	let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n`;
-	if (escapedPreviousSummary) {
-		promptText += `<previous-summary>\n${escapedPreviousSummary}\n</previous-summary>\n\n`;
-	}
-	promptText += formatAdditionalContext(options?.extraContext);
-	promptText += basePrompt;
+	const promptText = buildSummaryPromptText(conversationText, escapedPreviousSummary, customInstructions, options);
 
 	if (options?.remoteEndpoint) {
 		return requestRemoteSummary(options.remoteEndpoint, promptText, model, maxTokens, apiKey, signal, options);
@@ -1381,6 +1499,15 @@ async function generateShortSummary(
 	}
 	promptText += formatAdditionalContext(options?.extraContext);
 	promptText += SHORT_SUMMARY_PROMPT;
+	// This summary is display-only. Do not send a request the provider is known to reject; the full
+	// summary above has already been fitted to the replay budget.
+	if (
+		model.api === "antigravity-acp" &&
+		!options?.remoteEndpoint &&
+		Buffer.byteLength(promptText, "utf8") + 2 > REPLAY_TEXT_LIMIT
+	) {
+		return undefined;
+	}
 
 	let outcome: ShortSummaryOutcome;
 	try {
@@ -1599,9 +1726,10 @@ export function prepareCompaction(
 	settings: CompactionSettings,
 	activeModel?: Model,
 	tokenizer: Tokenizer = new Tokenizer(activeModel),
+	convertToLlm: ConvertToLlm = defaultConvertToLlm,
 ): CompactionPreparation | undefined {
 	return withLoopPhase("compaction.prepare", () =>
-		prepareCompactionUnlabeled(pathEntries, settings, activeModel, tokenizer),
+		prepareCompactionUnlabeled(pathEntries, settings, activeModel, tokenizer, convertToLlm),
 	);
 }
 
@@ -1610,6 +1738,7 @@ function prepareCompactionUnlabeled(
 	settings: CompactionSettings,
 	activeModel: Model | undefined,
 	tokenizer: Tokenizer,
+	convertToLlm: ConvertToLlm,
 ): CompactionPreparation | undefined {
 	const lastEntry = pathEntries[pathEntries.length - 1];
 	// A speculative native record may leave uncovered messages before the record.
@@ -1717,7 +1846,20 @@ function prepareCompactionUnlabeled(
 		}
 	}
 
-	const cutPoint = findCutPoint(compactionEntries, tokenizer, 0, compactionEntries.length, keepRecentTokens);
+	let cutPoint = findCutPoint(compactionEntries, tokenizer, 0, compactionEntries.length, keepRecentTokens);
+	if (activeModel?.api === "antigravity-acp") {
+		// agy refuses a fresh replay above REPLAY_TEXT_LIMIT bytes whatever the token window, and the
+		// compacted retry replays the summary, its framing and the kept tail together. Shrink the tail
+		// until it leaves half the limit to the summary.
+		while (
+			keepRecentTokens > 1 &&
+			replayPromptBytes(convertToLlm(compactionMessages.slice(cutPoint.firstKeptEntryIndex))) >
+				ANTIGRAVITY_REPLAY_TAIL_BYTES
+		) {
+			keepRecentTokens = Math.max(1, Math.floor(keepRecentTokens / 2));
+			cutPoint = findCutPoint(compactionEntries, tokenizer, 0, compactionEntries.length, keepRecentTokens);
+		}
+	}
 
 	// Get ID of first kept entry
 	const firstKeptEntry = compactionEntries[cutPoint.firstKeptEntryIndex];
@@ -2634,33 +2776,61 @@ export async function compact(
 		const inputTokens = getCompactionV2PreserveData(preserveData)?.usedTokens ?? 0;
 		summary = formatRemoteCompactionSummary(inputTokens);
 	} else if (isSplitTurn && turnPrefixMessages.length > 0) {
-		// Generate both summaries in parallel. The first failure aborts the other
-		// request with that failure as the reason, and compaction throws it only
-		// after both requests have stopped, so no summary request outlives the
-		// compaction that started it. The caller's signal, with its own reason,
-		// still reaches both requests.
-		const splitAbort = new AbortController();
-		const summarySignal = signal ? AbortSignal.any([signal, splitAbort.signal]) : splitAbort.signal;
-		const requests = [
-			messagesToSummarize.length > 0 || previousSummaryForCompaction
-				? generateSummary(
-						messagesToSummarize,
-						model,
-						reserveTokens,
-						apiKey,
-						summarySignal,
-						customInstructions,
-						previousSummaryForCompaction,
-						summaryOptions,
-					)
-				: Promise.resolve("No prior history."),
-			generateTurnPrefixSummary(turnPrefixMessages, model, reserveTokens, apiKey, summarySignal, summaryOptions),
-		] as const;
-		const [historyResult, turnPrefixResult] = await Promise.all(requests).catch(async (error: unknown) => {
-			splitAbort.abort(error);
-			await Promise.allSettled(requests);
-			throw error;
-		});
+		let historyResult: string;
+		let turnPrefixResult: string;
+		if (model.api === "antigravity-acp" && !summaryOptions.remoteEndpoint) {
+			// agy serves one request per session at a time; overlapping the two local summaries cancels
+			// the first one even though each isolated route is otherwise valid.
+			historyResult =
+				messagesToSummarize.length > 0 || previousSummaryForCompaction
+					? await generateSummary(
+							messagesToSummarize,
+							model,
+							reserveTokens,
+							apiKey,
+							signal,
+							customInstructions,
+							previousSummaryForCompaction,
+							summaryOptions,
+						)
+					: "No prior history.";
+			turnPrefixResult = await generateTurnPrefixSummary(
+				turnPrefixMessages,
+				model,
+				reserveTokens,
+				apiKey,
+				signal,
+				summaryOptions,
+			);
+		} else {
+			// Generate both summaries in parallel. The first failure aborts the other
+			// request with that failure as the reason, and compaction throws it only
+			// after both requests have stopped, so no summary request outlives the
+			// compaction that started it. The caller's signal, with its own reason,
+			// still reaches both requests.
+			const splitAbort = new AbortController();
+			const summarySignal = signal ? AbortSignal.any([signal, splitAbort.signal]) : splitAbort.signal;
+			const requests = [
+				messagesToSummarize.length > 0 || previousSummaryForCompaction
+					? generateSummary(
+							messagesToSummarize,
+							model,
+							reserveTokens,
+							apiKey,
+							summarySignal,
+							customInstructions,
+							previousSummaryForCompaction,
+							summaryOptions,
+						)
+					: Promise.resolve("No prior history."),
+				generateTurnPrefixSummary(turnPrefixMessages, model, reserveTokens, apiKey, summarySignal, summaryOptions),
+			] as const;
+			[historyResult, turnPrefixResult] = await Promise.all(requests).catch(async (error: unknown) => {
+				splitAbort.abort(error);
+				await Promise.allSettled(requests);
+				throw error;
+			});
+		}
 		// Merge into single summary
 		summary = `${historyResult}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixResult}`;
 	} else if (messagesToSummarize.length > 0) {
@@ -2676,8 +2846,24 @@ export async function compact(
 			summaryOptions,
 		);
 	} else if (previousSummaryForCompaction) {
-		// No new messages to summarize, preserve previous summary
-		summary = previousSummaryForCompaction;
+		// No new messages to summarize. An oversized restored archive still needs condensing before
+		// the short-summary request and the rebuilt replay can use it.
+		summary =
+			model.api === "antigravity-acp" &&
+			!summaryOptions.remoteEndpoint &&
+			(previousSnapcompactArchiveText !== undefined ||
+				!antigravitySummaryFramingFits(previousSummaryForCompaction, customInstructions, summaryOptions))
+				? await generateSummary(
+						[],
+						model,
+						reserveTokens,
+						apiKey,
+						signal,
+						customInstructions,
+						previousSummaryForCompaction,
+						summaryOptions,
+					)
+				: previousSummaryForCompaction;
 	} else {
 		// No messages and no previous summary
 		summary = "No prior history.";
@@ -2754,6 +2940,18 @@ async function generateTurnPrefixSummary(
 		resolveCatalogPolicy(model).classifierCotExtraction === true,
 	);
 	const promptText = `<conversation>\n${conversationText}\n</conversation>\n\n${formatAdditionalContext(options?.extraContext)}${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
+	if (
+		model.api === "antigravity-acp" &&
+		!options?.remoteEndpoint &&
+		Buffer.byteLength(promptText, "utf8") + 2 > REPLAY_TEXT_LIMIT
+	) {
+		// A split turn's prefix is part of the same replay-limited summary flow as ordinary history.
+		return generateSummary(messages, model, reserveTokens, apiKey, signal, undefined, undefined, {
+			...options,
+			summaryMaxTokens: maxTokens,
+			promptOverride: TURN_PREFIX_SUMMARIZATION_PROMPT,
+		});
+	}
 	const response = await completeSummaryPrompt(
 		promptText,
 		model,

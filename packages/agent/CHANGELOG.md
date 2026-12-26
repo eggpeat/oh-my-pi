@@ -10,6 +10,7 @@
 ### Fixed
 
 - Soft compaction rejects blank history or turn summaries before they can replace the original conversation ([#24351](https://github.com/can1357/oh-my-pi/pull/24351) by [@iFwu](https://github.com/iFwu)).
+- Compaction for Antigravity CLI models now sends split-turn summaries one at a time, carries long-request endings into bounded summary calls, and condenses restored archive text before adding new history ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.8.13] - 2026-12-24
 
