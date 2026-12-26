@@ -3,6 +3,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { LspTool } from "@oh-my-pi/pi-coding-agent/lsp";
 import {
 	foreignCheckout,
 	getOrCreateClient,
@@ -10,10 +12,16 @@ import {
 	sendRequest,
 	shutdownAll,
 } from "@oh-my-pi/pi-coding-agent/lsp/client";
-import { describeMissingServers, getServersForFile, loadConfig } from "@oh-my-pi/pi-coding-agent/lsp/config";
+import {
+	configCache,
+	describeMissingServers,
+	getServersForFile,
+	loadConfig,
+} from "@oh-my-pi/pi-coding-agent/lsp/config";
 import { reloadServer } from "@oh-my-pi/pi-coding-agent/lsp/servers";
 import { FileChangeType, type ServerConfig } from "@oh-my-pi/pi-coding-agent/lsp/types";
 import { fileToUri } from "@oh-my-pi/pi-coding-agent/lsp/uri";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const SERVER = {
@@ -577,5 +585,63 @@ describe("nested project roots", () => {
 		expect(getServersForFile(startupConfig, otherLoose)).toEqual([]);
 		expect(getServersForFile(startupConfig, wtLoose)).toEqual([]);
 		expect(getServersForFile(startupConfig, wtMirrored).map(([name]) => name)).toEqual(["xyz-ls"]);
+	});
+
+	test("includes import edits from a parent-rooted server on the first rename_file preview", async () => {
+		tempDir = TempDir.createSync("omp-lsp-first-rename-");
+		const projectRoot = tempDir.path();
+		const cwd = path.join(projectRoot, "packages", "coding-agent", "src", "lsp");
+		const source = path.join(cwd, "config.xyz");
+		const importer = path.join(cwd, "client.xyz");
+		await Bun.write(path.join(projectRoot, "package.json"), "{}");
+		await Bun.write(source, "export const value = 1;\n");
+		await Bun.write(importer, 'import { value } from "./config";\n');
+		await Bun.write(
+			path.join(cwd, ".omp", "lsp.json"),
+			JSON.stringify({
+				servers: {
+					"xyz-ls": {
+						command: process.execPath,
+						args: ["run", FIXTURE],
+						fileTypes: [".xyz"],
+						rootMarkers: ["package.json"],
+						isLinter: true,
+						initOptions: {
+							responses: {
+								"workspace/willRenameFiles": {
+									changes: {
+										[fileToUri(importer)]: [
+											{
+												range: { start: { line: 0, character: 22 }, end: { line: 0, character: 30 } },
+												newText: "./renamed",
+											},
+										],
+									},
+								},
+							},
+						},
+					},
+				},
+			}),
+		);
+
+		try {
+			const tool = new LspTool({ cwd, settings: Settings.isolated() } as ToolSession);
+			for (let i = 0; i < 2; i++) {
+				const result = await tool.execute(`rename-${i}`, {
+					action: "rename_file",
+					file: "config.xyz",
+					new_name: "renamed.xyz",
+					apply: false,
+				});
+				const output = result.content.map(part => (part.type === "text" ? part.text : "")).join("\n");
+				expect(output).not.toContain("no language server handles these files");
+				expect(output).toContain("client.xyz");
+				expect(output).toContain("1 edit");
+				expect(result.details?.serverName).toContain("xyz-ls");
+			}
+		} finally {
+			configCache.delete(cwd);
+		}
 	});
 });
