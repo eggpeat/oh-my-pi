@@ -2608,16 +2608,20 @@ async function sendWorkspaceWatchedFiles(
 					// (the ACP bridge, for one) leaves the overlay on the old text, so its report is stale.
 					const openFile = client.openFiles.get(uri);
 					const published = client.diagnostics.get(uri);
-					const current =
+					const synced =
 						change.type === FileChangeType.Changed &&
-						(pendingDiskWrites.has(uri) || syncedUris?.has(uri) === true) &&
-						published !== undefined &&
-						published.version === openFile?.version;
-					if (!current) {
+						(pendingDiskWrites.has(uri) || syncedUris?.has(uri) === true);
+					const current = synced && published !== undefined && published.version === openFile?.version;
+					// A server that numbers nothing cannot prove the report answers the new text,
+					// but the sync dropped the previous report, so this one arrived after it. Keep
+					// it as provisional and leave the document pending: a wait settles on it, or a
+					// newer publish supersedes it, instead of handing the server an empty context.
+					const provisional = synced && !current && openFile !== undefined && published?.version === null;
+					if (!current && !provisional) {
 						client.diagnostics.delete(uri);
 						client.pulledDiagnostics.delete(uri);
-						if (openFile) openFile.diagnosticsPending = true;
 					}
+					if (openFile && !current) openFile.diagnosticsPending = true;
 					return { uri, type: change.type };
 				});
 			if (clientChanges.length === 0) return;
