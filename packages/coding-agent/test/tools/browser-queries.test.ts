@@ -362,12 +362,18 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser semantic selectors and queries", (
 			heading.id = "tern-heading-upper";
 			heading.textContent = "EXAMPLE HEADING";
 			document.body.append(heading);
+			const greek = document.createElement("div");
+			greek.id = "tern-greek";
+			greek.textContent = "ΚΟΣΜΟΣ";
+			document.body.append(greek);
 		});`);
 		try {
 			await client.connect();
 			const ternTab = new TernTab({ client, block: 7, name: "main", viewport: { width: 800, height: 600 } });
 			await ternTab.waitForText("Example Heading", { timeout: 2_000 });
 			await ternTab.waitForText("Example Heading", { selector: "#tern-heading-upper", timeout: 2_000 });
+			await ternTab.waitForText("ΚΟΣ", { timeout: 2_000 });
+			await ternTab.waitForText("ΚΟΣ", { selector: "#tern-greek", timeout: 2_000 });
 			await expect(ternTab.waitForText("Example Heading", { exact: true, timeout: 150 })).rejects.toThrow(
 				"tab.waitForText",
 			);
@@ -384,6 +390,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser semantic selectors and queries", (
 			await daemon.close();
 			await main.run(`await tab.evaluate(() => {
 				document.querySelector("#tern-heading-upper")?.remove();
+				document.querySelector("#tern-greek")?.remove();
 				delete globalThis.__ompTernKit;
 			});`);
 		}

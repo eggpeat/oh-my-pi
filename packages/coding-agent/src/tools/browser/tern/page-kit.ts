@@ -1127,7 +1127,11 @@ const kit = {
 			content = document.body ? document.body.innerText || "" : "";
 		}
 		const candidate = String(content).trim();
-		return exact ? candidate === text : candidate.toLowerCase().includes(text.toLowerCase());
+		if (exact) return candidate === text;
+		// Σ lowercases to σ mid-word but to final σ (ς) at a word end, so fold ς to σ first to
+		// let a mid-word search still find the word (and vice versa) at its end.
+		const foldSigma = value => value.toLowerCase().replaceAll("ς", "σ");
+		return foldSigma(candidate).includes(foldSigma(text));
 	},
 	geometry: () => ({
 		innerWidth,
