@@ -6,6 +6,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import type { ClientBridge } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { ReadTool, SNAPSHOT_MAX_BYTES } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
@@ -130,6 +131,48 @@ describe("read tool multi-range selector", () => {
 		} else {
 			expect(text).not.toContain("to continue");
 		}
+	});
+
+	it("names the first omitted line and its :raw continuation when a spilled raw read hits the line limit", async () => {
+		const lines = Array.from({ length: 3200 }, (_, i) => `line ${i + 1}`.padEnd(80, " "));
+		await Bun.write(path.join(tmpDir, "example.txt"), lines.join("\n"));
+		const artifacts: string[] = [];
+		const tool = wrapToolWithMetaNotice(new ReadTool(createSession(tmpDir)));
+		const result = await tool.execute("read", { path: "example.txt:raw:1-3100,3151-3200" }, undefined, undefined, {
+			sessionManager: {
+				saveArtifact: async (content: string) => {
+					artifacts.push(content);
+					return "1";
+				},
+			},
+			settings: undefined,
+		} as never);
+		const text = textOutput(result);
+		// The spill notice names the cut, so lines 3001-3100 are not silently missing.
+		expect(text).toContain(
+			"[Range 1-3100 stopped before line 3001 at the 3000-line limit (3200 lines total). Use :raw:3001-3100 to continue]",
+		);
+		// The raw bytes stay exact: no diagnostic in the selected text or its saved artifact.
+		expect(text.split("\n").filter(line => line.startsWith("line 3001"))).toHaveLength(0);
+		expect(artifacts).toHaveLength(1);
+		expect(artifacts[0].split("\n").filter(line => line.startsWith("line 3001"))).toHaveLength(0);
+		// The diagnostic also stays in `details.notes` for the TUI and programmatic consumers.
+		expect(result.details?.notes).toContain(
+			"[Range 1-3100 stopped before line 3001 at the 3000-line limit (3200 lines total). Use :raw:3001-3100 to continue]",
+		);
+	});
+
+	it("names the first omitted line when a spilled raw read hits the byte budget", async () => {
+		const lines = Array.from({ length: 300 }, (_, i) => `line ${i + 1}`.padEnd(2000, " "));
+		await Bun.write(path.join(tmpDir, "wide.txt"), lines.join("\n"));
+		const tool = wrapToolWithMetaNotice(new ReadTool(createSession(tmpDir)));
+		const result = await tool.execute("read", { path: "wide.txt:raw:1-100,295-300" }, undefined, undefined, {
+			sessionManager: { saveArtifact: async () => "1" },
+			settings: undefined,
+		} as never);
+		expect(textOutput(result)).toContain(
+			"[Range 1-100 stopped before line 26 at the 50.0KB read budget. Use :raw:26-100 to continue]",
+		);
 	});
 
 	it("keeps the selected bytes of a capped streamed raw read and continues it without a scan to EOF", async () => {
