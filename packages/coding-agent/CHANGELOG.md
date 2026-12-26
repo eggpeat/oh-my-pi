@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- `lsp` rename previews now ask every matching language server at once, so a rename across projects gets each project's import edits without waiting for the servers one after another ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 - `lsp` now uses each file's project folder as the language server workspace for subfolder sessions and outside files, without launching from or loading startup code from an untrusted outside folder ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 - `commit.draft()` no longer uses gigabytes of memory in sessions that edited and committed the same large file many times ([#24011](https://github.com/can1357/oh-my-pi/pull/24011) by [@rmagur1203](https://github.com/rmagur1203)).
 - Handoffs and compaction summaries now list files changed by `edit` even when the call names them only inside the patch, with both the old and new path of a moved file ([#23429](https://github.com/can1357/oh-my-pi/pull/23429) by [@will-bogusz](https://github.com/will-bogusz))

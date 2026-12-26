@@ -929,67 +929,95 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			// Relevant servers that do not implement workspace/willRenameFiles: they rewrite no imports.
 			const nonRenamingServers: string[] = [];
 
-			for (const [serverName, serverConfig] of servers) {
-				throwIfAborted(signal);
-				let client: LspClient;
-				// A server that never received the rename's checkouts answers without them.
-				let folderError: unknown;
-				try {
-					client = await getOrCreateClient(serverConfig, this.session.cwd, undefined, signal);
-					// Per renamed file, both sides, not per directory: a rename can span checkouts.
-					// One file per directory is enough, and one notification adds them all.
+			// Ask every matching server in parallel so cold starts, project loads, and the
+			// willRenameFiles round trips overlap instead of adding up past the tool timeout.
+			// Outcomes are folded in server order below, so combined edits, notes, and failure
+			// lists keep the order they had when the servers answered one after another.
+			interface RenameServerOutcome {
+				serverName: string;
+				kind: "unreachable" | "not-found" | "failed" | "answered";
+				message?: string;
+				folderError?: unknown;
+				edit?: WorkspaceEdit | null;
+			}
+			const outcomes: RenameServerOutcome[] = await Promise.all(
+				servers.map(async ([serverName, serverConfig]): Promise<RenameServerOutcome> => {
+					throwIfAborted(signal);
+					let client: LspClient;
+					// A server that never received the rename's checkouts answers without them.
+					let folderError: unknown;
 					try {
-						await ensureWorkspaceFolders(client, workspaceProbes, signal, { canonical: true });
+						client = await getOrCreateClient(serverConfig, this.session.cwd, undefined, signal);
+						// Per renamed file, both sides, not per directory: a rename can span checkouts.
+						// One file per directory is enough, and one notification adds them all.
+						try {
+							await ensureWorkspaceFolders(client, workspaceProbes, signal, { canonical: true });
+						} catch (err) {
+							if (err instanceof ToolAbortError || signal?.aborted) throw err;
+							folderError = err;
+						}
+						if (isProjectAwareLspServer(serverConfig)) {
+							await waitForProjectLoaded(client, signal);
+						}
 					} catch (err) {
-						if (err instanceof ToolAbortError || signal?.aborted) throw err;
-						folderError = err;
+						if (err instanceof ToolAbortError || signal?.aborted) {
+							throw err;
+						}
+						// Could not reach the server at all; note it but don't block —
+						// this is not a willRenameFiles failure.
+						const msg = err instanceof Error ? err.message : String(err);
+						return { serverName, kind: "unreachable", message: msg };
 					}
-					if (isProjectAwareLspServer(serverConfig)) {
-						await waitForProjectLoaded(client, signal);
+					try {
+						// Edits are computed against the server's documents: sync any changed on disk first.
+						await reconcileOpenFilesFromDisk(client, signal, undefined, "throw");
+						const result = (await sendRequest(
+							client,
+							"workspace/willRenameFiles",
+							lspParams,
+							signal,
+						)) as WorkspaceEdit | null;
+						return { serverName, kind: "answered", folderError, edit: result };
+					} catch (err) {
+						if (err instanceof ToolAbortError || signal?.aborted) {
+							throw err;
+						}
+						// method-not-found means the server doesn't implement the request.
+						// Any other error is a genuine failure from a server that supports
+						// willRenameFiles.
+						const msg = err instanceof Error ? err.message : String(err);
+						return {
+							serverName,
+							kind: isMethodNotFoundError(err) ? "not-found" : "failed",
+							message: msg,
+						};
 					}
-				} catch (err) {
-					if (err instanceof ToolAbortError || signal?.aborted) {
-						throw err;
-					}
-					// Could not reach the server at all; note it but don't block —
-					// this is not a willRenameFiles failure.
-					const msg = err instanceof Error ? err.message : String(err);
-					serverNotes.push(`  ${serverName}: ${msg}`);
+				}),
+			);
+
+			for (const { serverName, kind, message, folderError, edit } of outcomes) {
+				if (kind === "unreachable") {
+					serverNotes.push(`  ${serverName}: ${message}`);
 					continue;
 				}
-				try {
-					// Edits are computed against the server's documents: sync any changed on disk first.
-					await reconcileOpenFilesFromDisk(client, signal, undefined, "throw");
-					const result = (await sendRequest(
-						client,
-						"workspace/willRenameFiles",
-						lspParams,
-						signal,
-					)) as WorkspaceEdit | null;
-					respondingServers.add(serverName);
-					if (folderError !== undefined) {
-						// Its edits leave out the checkout it never loaded; method-not-found
-						// (below) means it has no rename edits to miss.
-						const msg = folderError instanceof Error ? folderError.message : String(folderError);
-						serverNotes.push(`  ${serverName}: could not add the rename's checkout to its workspace: ${msg}`);
-						hardFailures.push(serverName);
-					} else if (result && (result.changes || result.documentChanges)) {
-						perServerEdits.push({ serverName, edit: result });
-					}
-				} catch (err) {
-					if (err instanceof ToolAbortError || signal?.aborted) {
-						throw err;
-					}
-					// method-not-found means the server doesn't implement the request.
-					// Any other error is a genuine failure from a server that supports
-					// willRenameFiles.
-					if (isMethodNotFoundError(err)) {
-						if (!nonRenamingServers.includes(serverName)) nonRenamingServers.push(serverName);
-					} else {
-						const msg = err instanceof Error ? err.message : String(err);
-						serverNotes.push(`  ${serverName}: ${msg}`);
-						if (!hardFailures.includes(serverName)) hardFailures.push(serverName);
-					}
+				if (kind === "not-found") {
+					if (!nonRenamingServers.includes(serverName)) nonRenamingServers.push(serverName);
+					continue;
+				}
+				if (kind === "failed") {
+					serverNotes.push(`  ${serverName}: ${message}`);
+					if (!hardFailures.includes(serverName)) hardFailures.push(serverName);
+					continue;
+				}
+				respondingServers.add(serverName);
+				if (folderError !== undefined) {
+					// Its edits leave out the checkout it never loaded; method-not-found
+					// (above) means it has no rename edits to miss.
+					const msg = folderError instanceof Error ? folderError.message : String(folderError);
+					serverNotes.push(`  ${serverName}: could not add the rename's checkout to its workspace: ${msg}`);
+					hardFailures.push(serverName);
+				} else if (edit && (edit.changes || edit.documentChanges)) {
+					perServerEdits.push({ serverName, edit });
 				}
 			}
 
