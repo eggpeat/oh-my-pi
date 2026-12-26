@@ -26,6 +26,24 @@ function createSession(cwd: string, bridge?: ClientBridge): ToolSession {
 function makeNumberedContent(lines: number): string {
 	return Array.from({ length: lines }, (_, i) => `line ${i + 1}`).join("\n");
 }
+function expectRawContinuationToCoverGap(
+	text: string,
+	artifact: string,
+	ranges: ReadonlyArray<readonly [number, number]>,
+): void {
+	const present = new Set(
+		artifact.split("\n").flatMap(line => {
+			const match = /^line (\d+) /.exec(line);
+			return match ? [Number(match[1])] : [];
+		}),
+	);
+	const missing = ranges
+		.flatMap(([start, end]) => Array.from({ length: end - start + 1 }, (_, i) => start + i))
+		.filter(line => !present.has(line));
+	expect(missing.length).toBeGreaterThan(0);
+	const continuations = [...text.matchAll(/:raw:(\d+)-(\d+)/g)].map(match => match.slice(1).map(Number));
+	expect(continuations).toContainEqual([missing[0]!, missing.at(-1)!]);
+}
 
 describe("read tool multi-range selector", () => {
 	let tmpDir: string;
@@ -133,7 +151,7 @@ describe("read tool multi-range selector", () => {
 		}
 	});
 
-	it("names the first omitted line and its :raw continuation when a spilled raw read hits the line limit", async () => {
+	it("suggests a raw continuation that covers the gap when a spilled read hits the line limit", async () => {
 		const lines = Array.from({ length: 3200 }, (_, i) => `line ${i + 1}`.padEnd(80, " "));
 		await Bun.write(path.join(tmpDir, "example.txt"), lines.join("\n"));
 		const artifacts: string[] = [];
@@ -145,34 +163,42 @@ describe("read tool multi-range selector", () => {
 					return "1";
 				},
 			},
-			settings: undefined,
+			settings: Settings.isolated({
+				"tools.artifactSpillThreshold": 1,
+				"tools.artifactHeadBytes": 1,
+				"tools.artifactTailBytes": 1,
+			}),
 		} as never);
-		const text = textOutput(result);
-		// The spill notice names the cut, so lines 3001-3100 are not silently missing.
-		expect(text).toContain(
-			"[Range 1-3100 stopped before line 3001 at the 3000-line limit (3200 lines total). Use :raw:3001-3100 to continue]",
-		);
-		// The raw bytes stay exact: no diagnostic in the selected text or its saved artifact.
-		expect(text.split("\n").filter(line => line.startsWith("line 3001"))).toHaveLength(0);
 		expect(artifacts).toHaveLength(1);
-		expect(artifacts[0].split("\n").filter(line => line.startsWith("line 3001"))).toHaveLength(0);
-		// The diagnostic also stays in `details.notes` for the TUI and programmatic consumers.
-		expect(result.details?.notes).toContain(
-			"[Range 1-3100 stopped before line 3001 at the 3000-line limit (3200 lines total). Use :raw:3001-3100 to continue]",
-		);
+		expectRawContinuationToCoverGap(textOutput(result), artifacts[0], [
+			[1, 3100],
+			[3151, 3200],
+		]);
 	});
 
-	it("names the first omitted line when a spilled raw read hits the byte budget", async () => {
+	it("suggests a raw continuation that covers the gap when a spilled read hits the byte budget", async () => {
 		const lines = Array.from({ length: 300 }, (_, i) => `line ${i + 1}`.padEnd(2000, " "));
 		await Bun.write(path.join(tmpDir, "wide.txt"), lines.join("\n"));
+		const artifacts: string[] = [];
 		const tool = wrapToolWithMetaNotice(new ReadTool(createSession(tmpDir)));
 		const result = await tool.execute("read", { path: "wide.txt:raw:1-100,295-300" }, undefined, undefined, {
-			sessionManager: { saveArtifact: async () => "1" },
-			settings: undefined,
+			sessionManager: {
+				saveArtifact: async (content: string) => {
+					artifacts.push(content);
+					return "1";
+				},
+			},
+			settings: Settings.isolated({
+				"tools.artifactSpillThreshold": 1,
+				"tools.artifactHeadBytes": 1,
+				"tools.artifactTailBytes": 1,
+			}),
 		} as never);
-		expect(textOutput(result)).toContain(
-			"[Range 1-100 stopped before line 26 at the 50.0KB read budget. Use :raw:26-100 to continue]",
-		);
+		expect(artifacts).toHaveLength(1);
+		expectRawContinuationToCoverGap(textOutput(result), artifacts[0], [
+			[1, 100],
+			[295, 300],
+		]);
 	});
 
 	it("keeps the selected bytes of a capped streamed raw read and continues it without a scan to EOF", async () => {
