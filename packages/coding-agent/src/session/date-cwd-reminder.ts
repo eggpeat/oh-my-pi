@@ -78,6 +78,13 @@ function placementOfEntry(entry: SessionEntry): DateCwdReminderPlacement | undef
 	};
 }
 
+/** Placements recorded on `branch` since its latest `/clear`, oldest first. */
+export function loadDateCwdReminderPlacements(branch: readonly SessionEntry[]): DateCwdReminderPlacement[] {
+	// The model's history starts after the latest `/clear`; earlier placements belong to a history it no longer sees.
+	const start = branch.findLastIndex(entry => entry.type === "reset_boundary") + 1;
+	return branch.slice(start).flatMap(entry => placementOfEntry(entry) ?? []);
+}
+
 /** Identifies a first turn by what it carries, not by its key: a re-created copy digests the same. */
 function firstTurnDigest(message: UserMessage): string {
 	return Bun.hash(JSON.stringify([message.attribution ?? "", message.content])).toString(16);
@@ -112,12 +119,7 @@ export function createSessionDateCwdReminderJournal(sessionManager: {
 		return false;
 	};
 	return {
-		load: () => {
-			// The model's history starts after the latest `/clear`; earlier placements belong to a history it no longer sees.
-			const branch = sessionManager.getBranchView();
-			const start = branch.findLastIndex(entry => entry.type === "reset_boundary") + 1;
-			return branch.slice(start).flatMap(entry => placementOfEntry(entry) ?? []);
-		},
+		load: () => loadDateCwdReminderPlacements(sessionManager.getBranchView()),
 		record: placement => {
 			written.add(sessionManager.appendCustomEntry(DATE_CWD_REMINDER_CUSTOM_TYPE, placement));
 		},
@@ -143,6 +145,14 @@ function injectReminder(message: UserMessage, reminder: string): UserMessage {
 			? `${reminder}\n\n${message.content}`
 			: [{ type: "text", text: reminder }, ...message.content];
 	return { ...message, content };
+}
+
+function firstUserIndex(messages: Message[]): number {
+	// The root is the first persistent user turn: a per-call one (a context hook's bootstrap) need
+	// not come back, and the turn after it would then take a second first reminder. A request of
+	// per-call turns only (a side question on an empty history) still gets the reminder.
+	const persistent = messages.findIndex(message => message.role === "user" && !isPerCallContextMessage(message));
+	return persistent !== -1 ? persistent : messages.findIndex(message => message.role === "user");
 }
 
 /** Developer turns the injector inserted; every other output message maps to an input one. */
@@ -258,6 +268,28 @@ export class DateCwdReminderInjector {
 		const reminder = renderDateCwdReminder(date, cwd);
 		const messages = this.#inject(context.messages, reminder);
 		return messages === context.messages ? context : { ...context, messages };
+	}
+
+	/**
+	 * Restore journaled reminder state for `context` without placing a new reminder, so a later
+	 * {@link transform} on a compacted history inherits placements whose turns survive.
+	 */
+	restore(context: Context): void {
+		if (!context.systemPrompt || context.systemPrompt.length === 0 || context.messages.length === 0) return;
+		const firstIndex = firstUserIndex(context.messages);
+		if (firstIndex === -1) return;
+		const { keys, counts } = this.#keysOf(context.messages);
+		const root = keys[firstIndex]!;
+		const restored = this.#restoredRootState(
+			context.messages,
+			keys,
+			counts,
+			root,
+			context.messages[firstIndex] as UserMessage,
+		);
+		if (!restored) return;
+		this.#moveLegacyControls(restored, context.messages, keys, root);
+		this.#activate(root, restored);
 	}
 
 	/**
@@ -565,11 +597,7 @@ export class DateCwdReminderInjector {
 	}
 
 	#inject(messages: Message[], reminder: string): Message[] {
-		// The root is the first persistent user turn: a per-call one (a context hook's bootstrap) need
-		// not come back, and the turn after it would then take a second first reminder. A request of
-		// per-call turns only (a side question on an empty history) still gets the reminder.
-		let firstIndex = messages.findIndex(message => message.role === "user" && !isPerCallContextMessage(message));
-		if (firstIndex === -1) firstIndex = messages.findIndex(message => message.role === "user");
+		const firstIndex = firstUserIndex(messages);
 		if (firstIndex === -1) return messages;
 		const firstUser = messages[firstIndex] as UserMessage;
 		const { keys, counts } = this.#keysOf(messages);

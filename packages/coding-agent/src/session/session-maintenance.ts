@@ -68,7 +68,11 @@ import type {
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { providerManagesServerContext } from "@oh-my-pi/pi-ai/provider-session-state";
 import { antigravityCliReplayedDigests } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
-import { transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
+import {
+	REPLAY_TEXT_LIMIT,
+	replayPromptBytes,
+	transcriptDigest,
+} from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
@@ -145,8 +149,12 @@ import {
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	isUserAuthoredMessage,
 	replaceLiveMessages,
+	wrapSteeringForModel,
 	type CustomMessage,
 } from "./messages";
+import { DateCwdReminderInjector, loadDateCwdReminderPlacements } from "./date-cwd-reminder";
+import { formatLocalCalendarDate } from "../utils/local-date";
+import { normalizePromptPath } from "../utils/prompt-path";
 import { type CompletionJournal, journalCompletion } from "./model-usage-journal";
 import { isTerminalTextAssistantAnswer, queuedSubmissionQuery } from "./queued-messages";
 import {
@@ -547,6 +555,41 @@ function withoutRetainedPromptBudget(
 	const { [RETAINED_PROMPT_BUDGET_KEY]: _budget, ...rest } = preserveData;
 	for (const _key in rest) return rest;
 	return undefined;
+}
+
+function convertMessagesForReplay(messages: AgentMessage[], model: Model | undefined): Message[] {
+	return convertToLlm(wrapSteeringForModel(messages), model);
+}
+
+/**
+ * Text bytes Antigravity CLI replays for `agentMessages` after the session's user-message
+ * conversion and the date/cwd reminders the retry will actually send. A read-only journal
+ * avoids appending entries while sizing; `previousMessages` lets a compaction projection inherit
+ * journaled placements whose turns survive in the compacted tail.
+ */
+function antigravityOutgoingReplayBytes(
+	agentMessages: AgentMessage[],
+	model: Model,
+	cwd: string,
+	systemPrompt: string[],
+	branch: readonly SessionEntry[],
+	previousMessages?: AgentMessage[],
+): number {
+	const llm = convertMessagesForReplay(agentMessages, model);
+	const placements = loadDateCwdReminderPlacements(branch);
+	const injector = new DateCwdReminderInjector({
+		load: () => placements,
+		record: () => {},
+	});
+	if (previousMessages && placements.length > 0) {
+		injector.restore({ systemPrompt, messages: convertMessagesForReplay(previousMessages, model) });
+	}
+	const withReminders = injector.transform(
+		{ systemPrompt, messages: llm },
+		formatLocalCalendarDate(),
+		normalizePromptPath(cwd),
+	);
+	return replayPromptBytes(withReminders.messages);
 }
 
 function mergeLlmCompactionPreserveData(
@@ -1975,7 +2018,9 @@ export class SessionMaintenance {
 				);
 			}
 			const pathEntries = snapshot?.entries ?? manager.getModelBranch();
-			const preparation = prepareCompaction(pathEntries, effectiveSettings, activeModel, this.#tokenizer);
+			const preparation = prepareCompaction(pathEntries, effectiveSettings, activeModel, this.#tokenizer, messages =>
+				convertMessagesForReplay(messages, activeModel),
+			);
 			if (!preparation) {
 				// Check why we can't compact
 				const lastEntry = pathEntries[pathEntries.length - 1];
@@ -2111,6 +2156,12 @@ export class SessionMaintenance {
 							model: this.#model?.id,
 						});
 						throw snapcompactFailure("snapcompact could not bring the context under the limit");
+					}
+					if (this.#snapcompactExceedsReplayLimit(snapcompactResult, compactionPrep.preserveData)) {
+						logger.warn("Snapcompact still exceeds the Antigravity CLI replay byte limit", {
+							model: this.#model?.id,
+						});
+						throw snapcompactFailure("snapcompact could not fit the Antigravity CLI replay byte limit");
 					}
 				}
 			}
@@ -2394,7 +2445,9 @@ export class SessionMaintenance {
 	): Promise<CompactionResult> {
 		const entries = this.#host.sessionManager.getModelBranch();
 		const settings = this.#compactionSettings;
-		const preparation = prepareCompaction(entries, settings, model, this.#tokenizer);
+		const preparation = prepareCompaction(entries, settings, model, this.#tokenizer, messages =>
+			convertMessagesForReplay(messages, model),
+		);
 		if (!preparation)
 			throw new ManualCompactionNoOpError("Nothing to compact (session too small or already rolled over)");
 
@@ -2496,7 +2549,9 @@ export class SessionMaintenance {
 		if (!model || this.isCompacting) return COMPACTION_CHECK_NONE;
 		const settings = this.#compactionSettings;
 		const branch = this.#host.sessionManager.getModelBranch();
-		const preparation = prepareCompaction(branch, settings, model, this.#tokenizer);
+		const preparation = prepareCompaction(branch, settings, model, this.#tokenizer, messages =>
+			convertMessagesForReplay(messages, model),
+		);
 		if (!preparation) return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
 		const sourceLeafId = branch.at(-1)?.id;
 		const sourceSessionId = this.#host.sessionId();
@@ -3180,7 +3235,9 @@ export class SessionMaintenance {
 		const branch = pendingEntry < 0 ? fullBranch : fullBranch.slice(0, pendingEntry);
 		const snapshotLeafId = branch[branch.length - 1]?.id;
 		if (!snapshotLeafId) return clear();
-		const preparation = prepareCompaction(branch, effectiveSettings, model, this.#tokenizer);
+		const preparation = prepareCompaction(branch, effectiveSettings, model, this.#tokenizer, messages =>
+			convertMessagesForReplay(messages, model),
+		);
 		if (!preparation) return clear();
 		run.snapshotLeafId = snapshotLeafId;
 		run.firstKeptEntryId = preparation.firstKeptEntryId;
@@ -3888,6 +3945,7 @@ export class SessionMaintenance {
 				compactionSettings,
 				model,
 				this.#tokenizer,
+				messages => convertMessagesForReplay(messages, model),
 			);
 			if (
 				prep === undefined ||
@@ -4172,7 +4230,13 @@ export class SessionMaintenance {
 			// and MUST re-arm rather than stay suppressed until provider overflow.
 			const deadEndFirstKeptId = this.#midTurnCompactionDeadEnds.get(activeMessages);
 			const prep = model
-				? prepareCompaction(this.#host.sessionManager.getModelBranch(), compactionSettings, model, this.#tokenizer)
+				? prepareCompaction(
+						this.#host.sessionManager.getModelBranch(),
+						compactionSettings,
+						model,
+						this.#tokenizer,
+						messages => convertMessagesForReplay(messages, model),
+					)
 				: undefined;
 			if (prep === undefined || (deadEndFirstKeptId !== null && prep.firstKeptEntryId === deadEndFirstKeptId)) {
 				return;
@@ -4222,8 +4286,13 @@ export class SessionMaintenance {
 		});
 		if (result.automaticContinuationBlocked) {
 			const deadEndFirstKeptId = model
-				? (prepareCompaction(this.#host.sessionManager.getModelBranch(), compactionSettings, model, this.#tokenizer)
-						?.firstKeptEntryId ?? null)
+				? (prepareCompaction(
+						this.#host.sessionManager.getModelBranch(),
+						compactionSettings,
+						model,
+						this.#tokenizer,
+						messages => convertMessagesForReplay(messages, model),
+					)?.firstKeptEntryId ?? null)
 				: null;
 			this.#midTurnCompactionDeadEnds.set(activeMessages, deadEndFirstKeptId);
 			this.#midTurnDeadEndPendingPrePrompt = deadEndFirstKeptId;
@@ -4392,6 +4461,7 @@ export class SessionMaintenance {
 						resolveMethodSettings(payloadCompactionSettings, candidate),
 						payloadModel,
 						this.#tokenizer,
+						messages => convertMessagesForReplay(messages, payloadModel),
 					);
 					return (
 						preparation?.messagesToSummarize.some(
@@ -5496,6 +5566,14 @@ export class SessionMaintenance {
 			// A budget carried from the previous archive was sized for another trigger.
 			result = { ...result, preserveData: withoutRetainedPromptBudget(result.preserveData) };
 		}
+		if (this.#model?.api === "antigravity-acp") {
+			result = this.#fitSnapcompactRetainedPromptsToReplayLimit(
+				result,
+				this.#model,
+				this.#host.sessionManager.getBranch(),
+				this.#host.evalStateContextMessage(),
+			).result;
+		}
 		const finalFrameByteBudget = snapcompact.frameDataBytesBudget(this.#model);
 		if (framePayloadBytes > finalFrameByteBudget) {
 			logger.warn("Snapcompact exceeded the per-request frame payload budget", {
@@ -5609,19 +5687,16 @@ export class SessionMaintenance {
 		return this.#projectCompactionContextTokens(args);
 	}
 
-	#projectCompactionContextTokens(args: CompactionProjectionArgs): number {
-		const nonMessageTokens = computeNonMessageTokens(
-			this.#host.nonMessageTokenSource(),
-			this.#tokenizer,
-			this.#host.settings.revision,
-		);
-		const branch = this.#host.sessionManager.getBranch();
+	#projectCompactionMessages(
+		args: CompactionProjectionArgs,
+		branch: readonly SessionEntry[] = this.#host.sessionManager.getBranch(),
+	): { messages: AgentMessage[]; entries: SessionEntry[] } {
 		const leaf = branch.at(-1);
-		const archive = snapcompact.getPreservedArchive(args.preserveData);
-		const blocks = archive
-			? snapcompact.historyBlocks(archive, { maxFrameDataBytes: snapcompact.frameDataBytesBudget(this.#model) })
-			: undefined;
 		if (!leaf) {
+			const archive = snapcompact.getPreservedArchive(args.preserveData);
+			const blocks = archive
+				? snapcompact.historyBlocks(archive, { maxFrameDataBytes: snapcompact.frameDataBytesBudget(this.#model) })
+				: undefined;
 			const summaryMessage = createCompactionSummaryMessage(
 				args.summary,
 				args.tokensBefore,
@@ -5633,7 +5708,7 @@ export class SessionMaintenance {
 				},
 			);
 			const following = args.followingMessage ? [args.followingMessage] : [];
-			return nonMessageTokens + this.#countProjectedMessages([summaryMessage, ...following]);
+			return { messages: [summaryMessage, ...following], entries: [] };
 		}
 		const pending: CompactionEntry = {
 			type: "compaction",
@@ -5660,7 +5735,114 @@ export class SessionMaintenance {
 			});
 		}
 		const rebuilt = buildSessionContext(projected, undefined, undefined, this.#contextBuildOptions);
-		return nonMessageTokens + this.#countProjectedMessages(rebuilt.messages, projected);
+		return { messages: rebuilt.messages, entries: projected };
+	}
+
+	#projectCompactionContextTokens(args: CompactionProjectionArgs): number {
+		const nonMessageTokens = computeNonMessageTokens(
+			this.#host.nonMessageTokenSource(),
+			this.#tokenizer,
+			this.#host.settings.revision,
+		);
+		const { messages, entries } = this.#projectCompactionMessages(args);
+		return nonMessageTokens + this.#countProjectedMessages(messages, entries.length > 0 ? entries : undefined);
+	}
+
+	#projectedCompactionReplayBytes(
+		args: CompactionProjectionArgs,
+		model: Model,
+		branch: readonly SessionEntry[] = this.#host.sessionManager.getBranch(),
+	): number {
+		const { messages, entries } = this.#projectCompactionMessages(args, branch);
+		const read = this.#messagesAsRead(
+			messages,
+			entries.length > 0 ? entries : this.#host.sessionManager.getBranchView(),
+			model,
+		);
+		return antigravityOutgoingReplayBytes(
+			read,
+			model,
+			this.#host.sessionManager.getCwd(),
+			this.#host.agent.state.systemPrompt,
+			this.#host.sessionManager.getBranchView(),
+			this.#host.messages(),
+		);
+	}
+
+	#snapcompactExceedsReplayLimit(
+		result: snapcompact.CompactionResult,
+		basePreserveData: Record<string, unknown> | undefined,
+	): boolean {
+		const model = this.#model;
+		if (model?.api !== "antigravity-acp") return false;
+		return (
+			this.#projectedCompactionReplayBytes(
+				{
+					summary: result.summary,
+					shortSummary: result.shortSummary,
+					firstKeptEntryId: result.firstKeptEntryId,
+					tokensBefore: result.tokensBefore,
+					details: result.details,
+					preserveData: { ...basePreserveData, ...result.preserveData },
+					method: "snapcompact",
+					followingMessage: this.#host.evalStateContextMessage(),
+				},
+				model,
+			) > REPLAY_TEXT_LIMIT
+		);
+	}
+
+	/**
+	 * Shrink a snapcompact archive's retained-prompt allowance until the rebuilt
+	 * Antigravity CLI replay fits under {@link REPLAY_TEXT_LIMIT}. If even zero
+	 * retained prompts exceed the limit, returns the zero-budget projection so
+	 * callers reject the archive.
+	 */
+	#fitSnapcompactRetainedPromptsToReplayLimit(
+		result: snapcompact.CompactionResult,
+		model: Model,
+		branch: readonly SessionEntry[],
+		followingMessage?: CustomMessage,
+	): { result: snapcompact.CompactionResult; replayBytes: number } {
+		const projection = (preserveData: Record<string, unknown> | undefined): CompactionProjectionArgs => ({
+			summary: result.summary,
+			shortSummary: result.shortSummary,
+			firstKeptEntryId: result.firstKeptEntryId,
+			tokensBefore: result.tokensBefore,
+			details: result.details,
+			preserveData,
+			method: "snapcompact",
+			followingMessage,
+		});
+		const currentBytes = this.#projectedCompactionReplayBytes(projection(result.preserveData), model, branch);
+		if (currentBytes <= REPLAY_TEXT_LIMIT) return { result, replayBytes: currentBytes };
+
+		const zeroPreserveData = { ...result.preserveData, [RETAINED_PROMPT_BUDGET_KEY]: 0 };
+		const withoutPromptsBytes = this.#projectedCompactionReplayBytes(projection(zeroPreserveData), model, branch);
+		if (withoutPromptsBytes > REPLAY_TEXT_LIMIT) {
+			return { result: { ...result, preserveData: zeroPreserveData }, replayBytes: withoutPromptsBytes };
+		}
+
+		const configured = cfgCompactionV2RetainedMessageBudget.get(this.#host.settings);
+		const saved = result.preserveData?.[RETAINED_PROMPT_BUDGET_KEY];
+		const roomBudget = Math.floor((REPLAY_TEXT_LIMIT - withoutPromptsBytes) / 4);
+		let budget = Math.max(
+			0,
+			Math.min(
+				typeof saved === "number" && Number.isFinite(saved) ? Math.min(saved, configured) : configured,
+				roomBudget,
+			),
+		);
+		// The retained-prompts block budgets ~4 UTF-16 code units per token, while replay
+		// counts UTF-8 bytes plus template framing; step down until the rebuilt replay fits.
+		for (let attempt = 0; budget > 0; attempt++) {
+			const preserveData = { ...result.preserveData, [RETAINED_PROMPT_BUDGET_KEY]: budget };
+			const bytes = this.#projectedCompactionReplayBytes(projection(preserveData), model, branch);
+			const overshoot = bytes - REPLAY_TEXT_LIMIT;
+			if (overshoot <= 0) return { result: { ...result, preserveData }, replayBytes: bytes };
+			budget = attempt < 3 ? Math.max(0, budget - Math.ceil(overshoot / 4)) : Math.floor(budget / 2);
+		}
+		return { result: { ...result, preserveData: zeroPreserveData }, replayBytes: withoutPromptsBytes };
 	}
 
 	/**
@@ -6008,7 +6190,26 @@ export class SessionMaintenance {
 	 * `0.8 × 170k` (PR #3412 review).
 	 */
 	#compactionCreatedRetryFit(): boolean {
-		return this.#model ? this.contextFitsModel(this.#model) : true;
+		const model = this.#model;
+		if (!model) return true;
+		if (!this.contextFitsModel(model)) return false;
+		if (model.api !== "antigravity-acp") return true;
+		const messages = this.#host.messages();
+		let end = messages.length;
+		while (end > 0) {
+			const last = messages[end - 1];
+			if (last?.role !== "assistant" || last.stopReason !== "error") break;
+			end--;
+		}
+		return (
+			antigravityOutgoingReplayBytes(
+				messages.slice(0, end),
+				model,
+				this.#host.sessionManager.getCwd(),
+				this.#host.agent.state.systemPrompt,
+				this.#host.sessionManager.getBranchView(),
+			) <= REPLAY_TEXT_LIMIT
+		);
 	}
 
 	/**
@@ -6257,6 +6458,7 @@ export class SessionMaintenance {
 		let rebuilt: snapcompact.Archive | undefined;
 		let tokensAfter = 0;
 		let evalStateContext: CustomMessage | undefined;
+		let replayBytes = 0;
 		for (let render = 0; render < 3; render++) {
 			try {
 				result = await this.#rerenderSnapcompactArchive(staleEntry, model, maxFrames, includeThinking);
@@ -6284,6 +6486,16 @@ export class SessionMaintenance {
 				});
 				result = this.#withRetainedPromptBudget(result, branchEntries, Math.floor(band) - withoutPrompts);
 			}
+			if (model.api === "antigravity-acp") {
+				const fitted = this.#fitSnapcompactRetainedPromptsToReplayLimit(
+					result,
+					model,
+					branchEntries,
+					evalStateContext,
+				);
+				result = fitted.result;
+				replayBytes = fitted.replayBytes;
+			}
 			tokensAfter = this.#projectCompactedContextTokens({
 				summary: result.summary,
 				shortSummary: result.shortSummary,
@@ -6307,6 +6519,7 @@ export class SessionMaintenance {
 		// A text-only rebuild is safe only if the full source fits the recovery target, as is one a reader of the
 		// archive's text reads; an unknown window cannot show that.
 		if ((rebuilt.frames.length === 0 || readsText) && (band === undefined || tokensAfter > band)) return undefined;
+		if (model.api === "antigravity-acp" && replayBytes > REPLAY_TEXT_LIMIT) return undefined;
 
 		const rebuiltEntryId = this.#host.sessionManager.appendCompaction(
 			result.summary,
@@ -7346,7 +7559,13 @@ export class SessionMaintenance {
 			const pathEntries = this.#host.sessionManager.getModelBranch();
 
 			let pathEntriesForCompaction = pathEntries;
-			let preparation = prepareCompaction(pathEntriesForCompaction, effectiveSettings, this.#model, this.#tokenizer);
+			let preparation = prepareCompaction(
+				pathEntriesForCompaction,
+				effectiveSettings,
+				this.#model,
+				this.#tokenizer,
+				messages => convertMessagesForReplay(messages, this.#model),
+			);
 			if (!preparation) {
 				// prepareCompaction found nothing to summarize because the kept region
 				// is a single oversized recent turn — findCutPoint never cuts inside a
@@ -7405,6 +7624,7 @@ export class SessionMaintenance {
 									effectiveSettings,
 									this.#model,
 									this.#tokenizer,
+									messages => convertMessagesForReplay(messages, this.#model),
 								);
 								return preparation !== undefined;
 							},
@@ -7722,6 +7942,13 @@ export class SessionMaintenance {
 								});
 								snapcompactBlocker =
 									"snapcompact could not bring the context under the limit; trying the next preferred compaction method.";
+								snapcompactResult = undefined;
+							} else if (this.#snapcompactExceedsReplayLimit(snapcompactResult, compactionPrep.preserveData)) {
+								logger.warn("Snapcompact still exceeds the Antigravity CLI replay byte limit", {
+									model: this.#model?.id,
+								});
+								snapcompactBlocker =
+									"snapcompact could not fit the Antigravity CLI replay byte limit; trying the next preferred compaction method.";
 								snapcompactResult = undefined;
 							} else if (
 								!willRetry &&
@@ -8646,6 +8873,26 @@ export class SessionMaintenance {
 					const postShakeTokens = this.#host.getContextUsage({ contextWindow })?.tokens ?? 0;
 					stillOverThreshold = shouldCompact(postShakeTokens, contextWindow, compactionSettings);
 				}
+			}
+			// Antigravity CLI refuses a fresh replay above REPLAY_TEXT_LIMIT bytes however wide the token
+			// window is; retrying a shaken transcript still above it hits the same overflow again.
+			const model = this.#model;
+			if (!stillOverThreshold && reason === "overflow" && model?.api === "antigravity-acp") {
+				const current = this.#host.messages();
+				let retryEnd = current.length;
+				while (retryEnd > 0) {
+					const last = current[retryEnd - 1]!;
+					if (last.role === "assistant" && last.stopReason === "error") retryEnd--;
+					else break;
+				}
+				stillOverThreshold =
+					antigravityOutgoingReplayBytes(
+						current.slice(0, retryEnd),
+						model,
+						this.#host.sessionManager.getCwd(),
+						this.#host.agent.state.systemPrompt,
+						this.#host.sessionManager.getBranchView(),
+					) > REPLAY_TEXT_LIMIT;
 			}
 			const spotlightFailed = action === "spotlight" && result.usedSpotlight === false;
 			const spotlightUnavailable = spotlightFailed && !this.#isSpotlightAvailable();
