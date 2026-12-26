@@ -890,6 +890,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			// language servers and hit the wall-clock timeout. A server only has
 			// something useful to say about a rename if it understands one of the
 			// affected file extensions.
+			const allLspServers = getLspServers(config);
 			const relevantNames = new Set<string>();
 			const externalTargets = new Map<string, [string, ServerConfig]>();
 			const collectRelevant = (filePath: string) => {
@@ -908,9 +909,6 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				collectRelevant(uriToFile(pair.oldUri));
 				collectRelevant(uriToFile(pair.newUri));
 			}
-			// Read active servers after discovering all rename paths so nested servers activated
-			// during lookup are included on the first call.
-			const allLspServers = getLspServers(config);
 			const servers: Array<[string, ServerConfig]> = [];
 			const seen = new Set<string>();
 			for (const entry of allLspServers) {
