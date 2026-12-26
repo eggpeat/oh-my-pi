@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed JavaScript eval in compiled binaries loading a package's root `index.js` instead of the entry its `package.json` declares, and failing to resolve packages imported from inside other installed packages ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- Fixed JavaScript eval in compiled binaries loading a package's root `index.js` instead of the entry its `package.json` declares, and `require.resolve` ignoring the folders it was told to search ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.8.2] - 2026-12-18
 

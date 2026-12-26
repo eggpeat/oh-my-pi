@@ -440,24 +440,23 @@ function resolveImportSpecifier(baseDir: string, source: string, packageRoot: st
 }
 
 function resolveBareSpecifierWithinProject(source: string, baseDir: string): string {
-	const mode = packageResolutionMode();
-	let resolved = mode === "compiled" ? resolveInstalledPackageModule(source, baseDir, "import") : undefined;
-	if (resolved === undefined) {
-		try {
-			resolved = Bun.resolveSync(source, baseDir);
-		} catch (error) {
-			// A compiled binary reads the installed manifest before Bun, so it only
-			// reaches this miss when the package truly cannot be resolved.
-			if (mode === "compiled" || !String(error).includes("Cannot find package")) throw error;
-			const installed = findInstalledPackageDir(source, baseDir);
-			if (!installed) throw error;
-			// Bun caches node_modules listings per process: a package installed after this worker
-			// first looked there stays invisible to it until the worker restarts.
-			throw new Error(
-				`${error instanceof Error ? error.message : String(error)}\n${installed} exists on disk but was installed after this JS worker first resolved packages there; rerun the cell with reset: true to load it.`,
-				{ cause: error },
-			);
-		}
+	let resolved: string;
+	try {
+		resolved = Bun.resolveSync(source, baseDir);
+	} catch (error) {
+		const installed = findInstalledPackageDir(source, baseDir);
+		if (!installed || !String(error).includes("Cannot find package")) throw error;
+		// Bun caches node_modules listings per process: a package installed after this worker
+		// first looked there stays invisible to it until the worker restarts.
+		throw new Error(
+			`${error instanceof Error ? error.message : String(error)}\n${installed} exists on disk but was installed after this JS worker first resolved packages there; rerun the cell with reset: true to load it.`,
+			{ cause: error },
+		);
+	}
+	// A compiled binary's resolver only finds `<pkg>/index.js` for bare specifiers on the real
+	// filesystem (Bun #1763): prefer the entry the installed manifest declares.
+	if (packageResolutionMode() === "compiled") {
+		resolved = resolveInstalledPackageModule(source, baseDir, "import") ?? resolved;
 	}
 	if (!path.isAbsolute(resolved)) {
 		throw new Error(

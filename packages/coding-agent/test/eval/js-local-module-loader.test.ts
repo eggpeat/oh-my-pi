@@ -56,28 +56,6 @@ describe("LocalModuleLoader bare package resolution", () => {
 		});
 	});
 
-	it("resolves a managed-environment package when the project does not have it", async () => {
-		const root = await project();
-		const managed = await project();
-		await installPackage(
-			managed,
-			"plain-dep",
-			{ type: "module", exports: { ".": { import: "./dist/index.js" } }, main: "./dist/index.js" },
-			{ "dist/index.js": "export const value = 1;\n" },
-		);
-		spyOn(utilsEnv, "isCompiledBinary").mockReturnValue(true);
-		spyOn(Bun, "resolveSync").mockImplementation(() => {
-			throw new Error("Cannot find package 'plain-dep'");
-		});
-		const loader = new LocalModuleLoader("managed-entry");
-		loader.setPackageRoot(managed);
-
-		await expect(loader.resolveForRun(root, "plain-dep")).resolves.toEqual({
-			mode: "external",
-			target: pathToFileURL(path.join(managed, "node_modules/plain-dep/dist/index.js")).href,
-		});
-	});
-
 	it("loads installed packages and their dependencies in place inside a compiled binary", async () => {
 		const root = await fs.realpath(await project());
 		const buildDir = await project();
@@ -100,6 +78,7 @@ describe("LocalModuleLoader bare package resolution", () => {
 			"outer",
 			{ type: "module", exports: { ".": "./dist/index.js" }, main: "./dist/index.js" },
 			{
+				"index.js": 'throw new Error("outer root index.js must not load");\n',
 				"dist/index.js": [
 					'import fs from "node:fs";',
 					'import { createRequire } from "node:module";',
@@ -132,6 +111,7 @@ describe("LocalModuleLoader bare package resolution", () => {
 			"neighbor-only",
 			{ type: "module", exports: { ".": "./dist/index.js" }, main: "./dist/index.js" },
 			{
+				"index.js": 'throw new Error("neighbor-only root index.js must not load");\n',
 				"dist/index.js": [
 					'import fs from "node:fs";',
 					'export { helperData } from "./helper.js";',
@@ -210,6 +190,7 @@ describe("LocalModuleLoader bare package resolution", () => {
 			"babel-style-cjs",
 			{ exports: { ".": { require: "./lib/index.cjs" } }, main: "./lib/index.cjs" },
 			{
+				"index.js": 'throw new Error("babel-style-cjs root index.js must not load");\n',
 				"lib/index.cjs": [
 					'Object.defineProperty(exports, "__esModule", { value: true });',
 					'const plain = require("plain-dep");',
@@ -225,6 +206,7 @@ describe("LocalModuleLoader bare package resolution", () => {
 			"fn-style-cjs",
 			{ main: "./lib/index.cjs" },
 			{
+				"index.js": 'throw new Error("fn-style-cjs root index.js must not load");\n',
 				"lib/index.cjs": [
 					'const plain = require("plain-dep");',
 					"function fnExport() { return plain.value * 2; }",
