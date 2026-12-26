@@ -1613,8 +1613,9 @@ fn plan_operations(
 					number,
 					EditError::matched(format!(
 						"Operation {number} matched {path} only after ignoring spaces, and stripping \
-						 its diff prefixes moved the match to a different location. Re-send the Find \
-						 without diff prefixes or matching the file's exact text."
+						 its diff prefixes moved the match to a different location. Re-send the \
+						 intended lines copied verbatim with unique surrounding context and no diff \
+						 markers on either side."
 					)),
 				));
 				continue;
