@@ -348,10 +348,13 @@ function resolveBareForRequire(
 	options?: { paths?: string[] },
 ): RequireResolution {
 	if (mode === "compiled") {
-		const manifestResolved = resolveInstalledPackageModule(id, baseDir, "require");
-		if (manifestResolved) {
-			prepareCompiledPackageEntry(manifestResolved);
-			return { resolved: manifestResolved, direct: true };
+		const searchDirs = options?.paths?.length ? options.paths : [baseDir];
+		for (const dir of searchDirs) {
+			const manifestResolved = resolveInstalledPackageModule(id, dir, "require");
+			if (manifestResolved) {
+				prepareCompiledPackageEntry(manifestResolved);
+				return { resolved: manifestResolved, direct: true };
+			}
 		}
 	}
 	return { resolved: req.resolve(id, options), direct: false };
@@ -368,10 +371,12 @@ function buildRequire(fromPath: string, packageRoot: string | undefined): NodeJS
 		id: string,
 		options?: { paths?: string[] },
 	): { req: NodeJS.Require; resolution: RequireResolution } => {
+		const explicitPaths = Boolean(options?.paths?.length);
 		try {
 			return { req: primary, resolution: resolveBareForRequire(primary, id, primaryDir, mode, options) };
 		} catch (primaryError) {
-			if (!fallback || !packageRoot) throw primaryError;
+			// Explicit `paths` choose where to look; never substitute the managed folder.
+			if (explicitPaths || !fallback || !packageRoot) throw primaryError;
 			try {
 				return {
 					req: fallback,

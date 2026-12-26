@@ -580,9 +580,15 @@ function compileCommonJsSource(source: string, filename: string): string {
 
 function toModuleNamespace(moduleExports: unknown): Record<string, unknown> {
 	const namespace: Record<string, unknown> = Object.create(null);
-	namespace.default = moduleExports;
-	if ((typeof moduleExports === "object" && moduleExports !== null) || typeof moduleExports === "function") {
-		for (const key of Object.getOwnPropertyNames(moduleExports)) {
+	const isObjectLike =
+		(typeof moduleExports === "object" && moduleExports !== null) || typeof moduleExports === "function";
+	// Babel/TypeScript CommonJS output sets __esModule and keeps its default export
+	// on `default`; re-export that value rather than wrapping module.exports again.
+	const unwrappedDefault =
+		isObjectLike && Reflect.get(moduleExports, "__esModule") === true && "default" in moduleExports;
+	namespace.default = unwrappedDefault ? Reflect.get(moduleExports, "default") : moduleExports;
+	if (isObjectLike) {
+		for (const key of Object.keys(moduleExports)) {
 			if (key !== "default") namespace[key] = Reflect.get(moduleExports, key);
 		}
 	}

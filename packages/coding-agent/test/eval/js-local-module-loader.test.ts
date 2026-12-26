@@ -205,6 +205,58 @@ describe("LocalModuleLoader bare package resolution", () => {
 				"lib/index.cjs": 'require("plain-dep"); throw new Error("must not execute on resolve");\n',
 			},
 		);
+		await installPackage(
+			root,
+			"babel-style-cjs",
+			{ exports: { ".": { require: "./lib/index.cjs" } }, main: "./lib/index.cjs" },
+			{
+				"lib/index.cjs": [
+					'Object.defineProperty(exports, "__esModule", { value: true });',
+					'const plain = require("plain-dep");',
+					"function getTargets() { return plain.value + 17; }",
+					"exports.default = getTargets;",
+					"exports.helperValue = plain.value;",
+					"",
+				].join("\n"),
+			},
+		);
+		await installPackage(
+			root,
+			"fn-style-cjs",
+			{ main: "./lib/index.cjs" },
+			{
+				"lib/index.cjs": [
+					'const plain = require("plain-dep");',
+					"function fnExport() { return plain.value * 2; }",
+					"module.exports = fnExport;",
+					"",
+				].join("\n"),
+			},
+		);
+		await installPackage(
+			root,
+			"width-dep",
+			{ main: "./lib/index.cjs" },
+			{
+				"lib/index.cjs": 'module.exports = { version: "9.0.0", measure: () => "top-level" };\n',
+			},
+		);
+		await installPackage(
+			root,
+			"width-host",
+			{ main: "./lib/index.cjs" },
+			{
+				"lib/index.cjs": "module.exports = { host: true };\n",
+			},
+		);
+		await installPackage(
+			path.join(root, "node_modules/width-host"),
+			"width-dep",
+			{ main: "./lib/index.cjs" },
+			{
+				"lib/index.cjs": 'module.exports = { version: "4.2.3", measure: () => "nested" };\n',
+			},
+		);
 
 		const entry = path.join(buildDir, "probe.ts");
 		const loaderModule = path.resolve(import.meta.dir, "../../src/eval/js/shared/local-module-loader.ts");
@@ -228,6 +280,16 @@ describe("LocalModuleLoader bare package resolution", () => {
 				'const cjs = req("outer-cjs");',
 				'const mid = req("plain-cjs-mid");',
 				'const noExecResolved = req.resolve("no-exec");',
+				'const babelResolution = await loader.resolveForRun(root, "babel-style-cjs");',
+				'if (babelResolution.mode !== "external") throw new Error("expected external babel-style-cjs");',
+				"const babelNs = await import(babelResolution.target);",
+				'const fnResolution = await loader.resolveForRun(root, "fn-style-cjs");',
+				'if (fnResolution.mode !== "external") throw new Error("expected external fn-style-cjs");',
+				"const fnNs = await import(fnResolution.target);",
+				`const nestedWidthResolved = req.resolve("width-dep", { paths: [${JSON.stringify(path.join(root, "node_modules/width-host"))}] });`,
+				"const nestedWidth = req(nestedWidthResolved) as { version: string; measure: () => string };",
+				"const topWidthResolved = req.resolve('width-dep');",
+				"const topWidth = req(topWidthResolved) as { version: string };",
 				"console.log(JSON.stringify({",
 				"	outerTarget: outerResolution.target,",
 				"	outer: {",
@@ -247,6 +309,15 @@ describe("LocalModuleLoader bare package resolution", () => {
 				"	cjs,",
 				"	mid,",
 				"	noExecResolved,",
+				"	babelTarget: babelResolution.target,",
+				"	babelDefaultType: typeof babelNs.default,",
+				"	babelDefaultResult: babelNs.default(),",
+				"	babelNamedValue: babelNs.helperValue,",
+				"	fnDefaultType: typeof fnNs.default,",
+				"	fnDefaultResult: fnNs.default(),",
+				"	nestedWidthResolved,",
+				"	nestedWidth: { version: nestedWidth.version, measure: nestedWidth.measure() },",
+				"	topWidth: { version: topWidth.version },",
 				"}));",
 				"",
 			].join("\n"),
@@ -278,6 +349,8 @@ describe("LocalModuleLoader bare package resolution", () => {
 		const cjsLib = path.join(root, "node_modules/outer-cjs/lib");
 		const midLib = path.join(root, "node_modules/plain-cjs-mid/lib");
 		const noExecIndex = path.join(root, "node_modules/no-exec/lib/index.cjs");
+		const babelTarget = path.join(root, "node_modules/babel-style-cjs/lib/index.cjs");
+		const nestedWidthLib = path.join(root, "node_modules/width-host/node_modules/width-dep/lib/index.cjs");
 		expect(JSON.parse(stdout)).toEqual({
 			outerTarget: pathToFileURL(outerIndex).href,
 			outer: {
@@ -307,6 +380,15 @@ describe("LocalModuleLoader bare package resolution", () => {
 				data: "leaf-data",
 			},
 			noExecResolved: noExecIndex,
+			babelTarget: pathToFileURL(babelTarget).href,
+			babelDefaultType: "function",
+			babelDefaultResult: 18,
+			babelNamedValue: 1,
+			fnDefaultType: "function",
+			fnDefaultResult: 2,
+			nestedWidthResolved: nestedWidthLib,
+			nestedWidth: { version: "4.2.3", measure: "nested" },
+			topWidth: { version: "9.0.0" },
 		});
 	});
 });
