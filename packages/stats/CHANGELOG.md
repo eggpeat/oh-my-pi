@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Made stats syncs and backfills faster by indexing Spotlight need lookups by tool call ID ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+
 ## [19.8.13] - 2026-12-24
 
 ### Fixed

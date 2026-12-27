@@ -443,6 +443,7 @@ function initializeStatsDatabase(database: Database): void {
 			edit TEXT NOT NULL,
 			PRIMARY KEY (session_file, tool_call_id)
 		) WITHOUT ROWID;
+		CREATE INDEX IF NOT EXISTS idx_spotlight_needs_call ON spotlight_needs(tool_call_id);
 
 		-- Snapcompact compactions: the session's context estimate before and after each one.
 		CREATE TABLE IF NOT EXISTS snapcompact_compactions (
