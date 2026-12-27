@@ -62,7 +62,7 @@ function processSessionSource(processEntryModule: string, root: string, managed:
 		"	return [",
 		`		await runCell("cell-plain", 'import { value } from "plain-dep"; console.log(value);'),`,
 		`		await runCell("cell-managed", 'import { value } from "managed-dep"; console.log(value);'),`,
-		`		await runCell("cell-transitive", 'import { value } from "outer"; console.log(value);'),`,
+		`		await runCell("cell-local-helper", 'const m = await import("./entry-helper.ts"); console.log(m.loaded);'),`,
 		`		await runCell("cell-cjs-default", 'import getTargets from "babel-style-cjs"; console.log(typeof getTargets === "function" ? getTargets() : "not-a-function");'),`,
 		"	];",
 		"}",
@@ -348,6 +348,12 @@ describe("LocalModuleLoader bare package resolution", () => {
 			"managed-dep",
 			{ type: "module", exports: { ".": { import: "./dist/index.js" } }, main: "./dist/index.js" },
 			{ "dist/index.js": "export const value = 7;\n" },
+		);
+		// A plain project module Bun loads natively: its bare import can only resolve
+		// through the compiled process's global resolver hook.
+		await Bun.write(
+			path.join(root, "entry-helper.ts"),
+			'import { value } from "plain-dep";\nexport const loaded = value;\n',
 		);
 
 		const entry = path.join(buildDir, "probe.ts");
