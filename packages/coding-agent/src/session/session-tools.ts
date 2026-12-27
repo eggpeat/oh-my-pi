@@ -570,6 +570,12 @@ export interface PersistedHeadData {
 	 * still tells the model about a schema that changed under the same name. Absent in older entries.
 	 */
 	readonly parameterHashes?: Readonly<Record<string, string>>;
+	/**
+	 * The skills the head's `<skills>` listing actually showed, as the skill notice diffs live skills
+	 * against them on resume. Empty when the listing was empty (`skillful` off, no skill reader, or no
+	 * listed skills); absent in older entries, which fall back to the live skills on restore.
+	 */
+	readonly promptSkills?: ReadonlyArray<{ readonly name: string; readonly description: string }>;
 }
 
 /** A {@link PersistedHeadData} as read back, with its {@link headHashes} (computed on read, not stored). */
@@ -591,6 +597,17 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 			parameterHashes[name] = hash;
 		}
 	}
+	let promptSkills: Array<{ name: string; description: string }> | undefined;
+	if (data.promptSkills !== undefined) {
+		if (!Array.isArray(data.promptSkills)) return undefined;
+		promptSkills = [];
+		for (const entry of data.promptSkills) {
+			if (!isRecord(entry) || typeof entry.name !== "string" || typeof entry.description !== "string") {
+				return undefined;
+			}
+			promptSkills.push({ name: entry.name, description: entry.description });
+		}
+	}
 	const version = typeof data.version === "string" ? data.version : undefined;
 	const wire = data.wire;
 	if (wire === undefined) {
@@ -600,6 +617,7 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 			systemPrompt,
 			wire: undefined,
 			parameterHashes,
+			promptSkills,
 			...headHashes(systemPrompt, undefined),
 		};
 	}
@@ -621,6 +639,7 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 		systemPrompt,
 		wire: restored,
 		parameterHashes,
+		promptSkills,
 		...headHashes(systemPrompt, restored),
 	};
 }
@@ -641,6 +660,8 @@ export interface HeadFold {
 	readonly toolsHash: string;
 	/** See {@link PersistedHeadData.parameterHashes}. */
 	readonly parameterHashes?: Readonly<Record<string, string>>;
+	/** See {@link PersistedHeadData.promptSkills}. */
+	readonly promptSkills?: ReadonlyArray<{ readonly name: string; readonly description: string }>;
 	/** Whether the head's bytes differ from the head it replaced for the same model. */
 	readonly changed: boolean;
 	readonly cause: string;
@@ -2189,7 +2210,36 @@ export class SessionTools {
 			promptHash,
 			toolsHash,
 			parameterHashes: Object.fromEntries(parameterHashes),
+			promptSkills: this.#listedPromptSkills(head),
 		};
+	}
+
+	/**
+	 * The skills `head`'s prompt actually listed, persisted with the head so a resume diffs live skills
+	 * against what the model was shown. Empty when the listing was empty: `skillful` off, no active or
+	 * mounted tool reading `skill://`, or no skill listed under the head's hidden names.
+	 */
+	#listedPromptSkills(head: CommittedHead): Array<{ readonly name: string; readonly description: string }> {
+		if (cfgSkillful.get(this.#host.settings) !== true) return [];
+		const readsSkillUris = (name: string) => toolReadsSkillUris(this.getToolByName(name));
+		const hasReader =
+			head.activeToolNames.some(readsSkillUris) ||
+			[...(this.#toolCommands?.mountedNames ?? [])].some(readsSkillUris);
+		if (!hasReader) return [];
+		return head.promptSkills
+			.filter(skill => isSkillListed(skill, head.surface.hiddenSkillNames))
+			.map(skill => ({ name: skill.name, description: skill.description }));
+	}
+
+	/** Turns a persisted listing back into the skill-shaped baseline {@link #promptSkills} diffs against. */
+	#promptSkillsFromListed(listed: ReadonlyArray<{ readonly name: string; readonly description: string }>): Skill[] {
+		return listed.map(entry => ({
+			name: entry.name,
+			description: entry.description,
+			filePath: "",
+			baseDir: "",
+			source: "",
+		}));
 	}
 
 	/**
@@ -2238,6 +2288,16 @@ export class SessionTools {
 		this.#baseSystemPrompt = restored.systemPrompt;
 		this.#applyAgentSystemPrompt(restored.systemPrompt);
 		this.#host.agent.setWireTools(restored.wire);
+		if (restored.promptSkills !== undefined) {
+			// The persisted listing was already filtered when the head was folded: take it as-is,
+			// with an empty hidden set, so the notice diffs against what the prompt listed.
+			this.#promptSkills = this.#promptSkillsFromListed(restored.promptSkills);
+			this.#promptSurface = { ...this.#promptSurface, hiddenSkillNames: NO_HIDDEN_SKILLS };
+		} else {
+			// Older entries did not record the listing: the live skills are the best guess,
+			// never an outgoing session or model's baseline left in place.
+			this.#promptSkills = this.#skills;
+		}
 		this.#recordCommittedHead(
 			restored.wire,
 			restored.wire?.tools.map(tool => tool.name) ?? this.getActiveToolNames(),
@@ -2334,14 +2394,14 @@ export class SessionTools {
 	get committedHead(): PersistedHead | undefined {
 		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
 		if (!head) return undefined;
-		const { modelKey, systemPrompt, wire, promptHash, toolsHash, parameterHashes } = head;
+		const { modelKey, systemPrompt, wire, parameterHashes } = head;
 		return {
 			modelKey,
 			systemPrompt,
 			wire,
-			promptHash,
-			toolsHash,
 			parameterHashes: Object.fromEntries(parameterHashes),
+			promptSkills: this.#listedPromptSkills(head),
+			...headHashes(systemPrompt, wire),
 		};
 	}
 

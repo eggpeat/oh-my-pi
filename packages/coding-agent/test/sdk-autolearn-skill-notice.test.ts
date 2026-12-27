@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
+import * as path from "node:path";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -93,6 +94,16 @@ describe("auto-learn skill notice", () => {
 		});
 	}
 
+	/** Writes (or rewrites) the managed skill file directly, as an edit on disk rather than a tool call. */
+	async function writeSkillFile(description = "Poll Apple store pickup", name = SKILL) {
+		const dir = kit.dir.join(".omp", "agent", "managed-skills", name);
+		fs.mkdirSync(dir, { recursive: true });
+		await Bun.write(
+			path.join(dir, "SKILL.md"),
+			`---\nname: ${name}\ndescription: ${description}\n---\n# ${name}\n\nPoll the endpoint.\n`,
+		);
+	}
+
 	/** first turn → create the skill → second turn. */
 	async function learnBetweenTurns(session: AgentSession) {
 		await session.sendUserMessage("first");
@@ -173,5 +184,122 @@ describe("auto-learn skill notice", () => {
 		// and the earlier notice is replayed, not repeated.
 		expect(systemPrompt(third)).toBe(systemPrompt(first));
 		expect(noticeCount(third)).toBe(1);
+	});
+
+	// A skill listed in turn 1's persisted prompt, changed on disk before a resume, must be
+	// reconciled by the notice even while the warm cache keeps the old prompt bytes.
+
+	it("announces a skill listed in the prompt that was deleted before a resume", async () => {
+		const sessionManager = SessionManager.create(cwd, kit.dir.join("sessions"));
+		const session = await startSession(sessionManager);
+		await writeSkillFile();
+		await session.refreshSkills();
+		await session.sendUserMessage("first");
+		await session.forceHeadFold();
+		await session.sendUserMessage("second");
+		const first = turns()[0]!;
+		expect(systemPrompt(first)).toContain(SKILL);
+		await session.dispose();
+
+		fs.rmSync(kit.dir.join(".omp", "agent", "managed-skills", SKILL), { recursive: true, force: true });
+		const resumed = await startSession(await SessionManager.open(sessionManager.getSessionFile()!));
+		await resumed.sendUserMessage("third");
+
+		const third = turns()[2]!;
+		expect(systemPrompt(third)).toBe(systemPrompt(first));
+		expect(noticeCount(third)).toBe(1);
+	});
+
+	it("announces a skill added on disk before a resume", async () => {
+		const sessionManager = SessionManager.create(cwd, kit.dir.join("sessions"));
+		const session = await startSession(sessionManager);
+		await session.sendUserMessage("first");
+		await session.dispose();
+
+		await writeSkillFile();
+		const resumed = await startSession(await SessionManager.open(sessionManager.getSessionFile()!));
+		await resumed.sendUserMessage("second");
+
+		const [first, second] = turns() as [string, string];
+		expect(systemPrompt(first)).not.toContain(SKILL);
+		expect(systemPrompt(second)).toBe(systemPrompt(first));
+		expect(noticeCount(second)).toBe(1);
+	});
+
+	it("announces an edited description of a skill listed in the prompt before a resume", async () => {
+		const sessionManager = SessionManager.create(cwd, kit.dir.join("sessions"));
+		const session = await startSession(sessionManager);
+		await writeSkillFile();
+		await session.refreshSkills();
+		await session.sendUserMessage("first");
+		await session.forceHeadFold();
+		await session.sendUserMessage("second");
+		const first = turns()[0]!;
+		expect(systemPrompt(first)).toContain(SKILL);
+		await session.dispose();
+
+		await writeSkillFile("Watch Apple store stock and file a deploy ticket");
+		const resumed = await startSession(await SessionManager.open(sessionManager.getSessionFile()!));
+		await resumed.sendUserMessage("third");
+
+		const third = turns()[2]!;
+		expect(systemPrompt(third)).toBe(systemPrompt(first));
+		expect(noticeCount(third)).toBe(1);
+		expect(JSON.stringify(wireMessages(third).at(-2)?.content)).toContain("file a deploy ticket");
+	});
+
+	it("diffs against the resumed session's persisted head, not the outgoing session, on switchSession", async () => {
+		const sessionsDir = kit.dir.join("sessions");
+		const targetManager = SessionManager.create(cwd, sessionsDir);
+		const target = await startSession(targetManager);
+		await writeSkillFile();
+		await target.refreshSkills();
+		await target.sendUserMessage("first");
+		await target.forceHeadFold();
+		await target.sendUserMessage("second");
+		const targetFile = targetManager.getSessionFile()!;
+		await target.dispose();
+
+		// A file-backed source: switchSession reads the target from the source's storage.
+		const source = await startSession(SessionManager.create(cwd, sessionsDir));
+		await source.sendUserMessage("outgoing");
+		await source.switchSession(targetFile);
+		// Rediscover without folding: the switch's fold is free, so only a plain
+		// rediscover (no proposeHeadRefresh) keeps the persisted head warm.
+		await source.rediscoverSkills();
+		await source.sendUserMessage("resumed turn");
+
+		const [first, , , second] = turns() as [string, string, string, string];
+		// The resumed session's prompt still lists the skill, and the switch must not announce it
+		// as removed merely because the outgoing session had no skills.
+		expect(systemPrompt(first)).toContain(SKILL);
+		expect(noticeCount(second)).toBe(0);
+	});
+
+	it("announces a skill listed in the persisted head that was deleted before a switchSession", async () => {
+		const sessionsDir = kit.dir.join("sessions");
+		const targetManager = SessionManager.create(cwd, sessionsDir);
+		const target = await startSession(targetManager);
+		await writeSkillFile();
+		await target.refreshSkills();
+		await target.sendUserMessage("first");
+		await target.forceHeadFold();
+		await target.sendUserMessage("second");
+		const targetFile = targetManager.getSessionFile()!;
+		await target.dispose();
+
+		fs.rmSync(kit.dir.join(".omp", "agent", "managed-skills", SKILL), { recursive: true, force: true });
+		// A file-backed source: switchSession reads the target from the source's storage.
+		const source = await startSession(SessionManager.create(cwd, sessionsDir));
+		await source.sendUserMessage("outgoing");
+		await source.switchSession(targetFile);
+		// Rediscover without folding: the switch's fold is free, so only a plain
+		// rediscover (no proposeHeadRefresh) keeps the persisted head warm.
+		await source.rediscoverSkills();
+		await source.sendUserMessage("resumed turn");
+
+		const [first, , , second] = turns() as [string, string, string, string];
+		expect(systemPrompt(first)).toContain(SKILL);
+		expect(noticeCount(second)).toBe(1);
 	});
 });

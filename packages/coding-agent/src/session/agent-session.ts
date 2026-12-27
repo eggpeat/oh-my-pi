@@ -8265,6 +8265,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			systemPrompt: [...fold.systemPrompt],
 			wire: fold.wire,
 			parameterHashes: fold.parameterHashes,
+			promptSkills: fold.promptSkills,
 		};
 		this.sessionManager.appendCustomEntry(COMMITTED_HEAD_CUSTOM_TYPE, data);
 	}
@@ -10055,6 +10056,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Rediscovers reloadable skills; the prompt's skill list follows at the next allowed fold. */
 	refreshSkills(): Promise<void> {
 		return this.#tools.refreshSkills();
+	}
+
+	/** Rediscovers reloadable skills without proposing a head change; the caller decides when to fold. */
+	rediscoverSkills(): Promise<void> {
+		return this.#tools.rediscoverSkills();
 	}
 
 	/**
