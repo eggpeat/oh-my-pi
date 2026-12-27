@@ -10058,11 +10058,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#tools.refreshSkills();
 	}
 
-	/** Rediscovers reloadable skills without proposing a head change; the caller decides when to fold. */
-	rediscoverSkills(): Promise<void> {
-		return this.#tools.rediscoverSkills();
-	}
-
 	/**
 	 * This session as the holder `skill://`, `/skill:` and autoload rediscover through when a skill
 	 * goes stale: a reloadable session refreshes its skills (also when the plugin registries replaced
@@ -18559,6 +18554,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				logger.warn("Failed to reconcile session mode after switch", {
 					targetSessionFile: sessionPath,
 					error: String(error),
+				});
+			}
+			// Rescan reloadable skills before restoring the head so notices diff the target
+			// prompt against what is currently on disk, not the outgoing session's stale list.
+			try {
+				await this.#tools.rediscoverSkills();
+			} catch (skillErr) {
+				logger.warn("Failed to rediscover skills after session switch", {
+					targetSessionFile: sessionPath,
+					error: String(skillErr),
 				});
 			}
 			// Refresh the workspace-roots block to match the resumed session's directory set.
