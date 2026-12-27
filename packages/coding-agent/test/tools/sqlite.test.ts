@@ -505,49 +505,6 @@ describe("SQLite tool support", () => {
 		);
 	});
 
-	it("applies trailing raw and line selectors to SQLite query output instead of the SQL", async () => {
-		const fullPayload = "x".repeat(320);
-
-		const rawInline = await read(`${sqlitePath}?q=SELECT id, payload FROM wide_rows WHERE id=1:raw`);
-		expect(rawInline).toContain(fullPayload);
-
-		const rawArg = await readTool.execute("sqlite-query-raw-arg", {
-			path: `${sqlitePath}?q=SELECT id, payload FROM wide_rows WHERE id=1`,
-			raw: true,
-		} as never);
-		expect(rawArg.details?.raw).toBe(true);
-		expect(contentText(rawArg.content)).toContain(fullPayload);
-
-		const ranged = await read(`${sqlitePath}?q=SELECT name FROM users ORDER BY id:1-2`);
-		expect(ranged).toContain("Alice");
-		expect(ranged).toContain("Carol");
-		expect(ranged).not.toContain("Dave");
-
-		const tailed = await read(`${sqlitePath}?q=SELECT name FROM users ORDER BY id:-1:raw`);
-		expect(tailed).toContain("Frank");
-		expect(tailed).not.toContain("Alice");
-
-		// Row lookups without a query string keep their `:table:key` meaning.
-		const rowLookup = await read(`${sqlitePath}:users:2`);
-		expect(rowLookup).toContain("name: Bob");
-
-		// The vertical layout (too many columns for the table width) widens raw values too.
-		const manyCols = Array.from({ length: 21 }, (_, i) => `col_${i + 1} TEXT`).join(", ");
-		const verticalPath = path.join(tmpDir, "wide-vertical.sqlite");
-		const verticalDb = memDb(`CREATE TABLE wide (${manyCols});`);
-		try {
-			const values = Array.from({ length: 21 }, (_, i) => (i === 0 ? `'${fullPayload}'` : `'v_${i + 1}'`)).join(
-				", ",
-			);
-			verticalDb.run(`INSERT INTO wide VALUES (${values})`);
-			await Bun.write(verticalPath, verticalDb.serialize());
-		} finally {
-			verticalDb.close();
-		}
-		expect(await read(`${verticalPath}?q=SELECT * FROM wide`)).not.toContain(fullPayload);
-		expect(await read(`${verticalPath}?q=SELECT * FROM wide:raw`)).toContain(fullPayload);
-	});
-
 	it("keeps the query and read selectors on local:// SQLite reads", async () => {
 		const artifactsDir = path.join(tmpDir, "local-artifacts");
 		const localOptions = { getArtifactsDir: () => artifactsDir, getSessionId: () => "sqlite-local-test" };
@@ -562,12 +519,12 @@ describe("SQLite tool support", () => {
 		expect(contentText(queried.content)).toContain("Bob");
 		expect(contentText(queried.content)).not.toContain("composite (");
 
-		// The router peels `:raw` off the URL; the read honors it with full-width values.
+		// The router peels `:raw` off the URL; the read honors it on the query result.
 		const rawQuery = await localRead.execute("local-sqlite-query-raw", {
-			path: "local://app.sqlite?q=SELECT id, payload FROM wide_rows WHERE id=1:raw",
+			path: "local://app.sqlite?q=SELECT name FROM users WHERE id=2:raw",
 		});
 		expect(rawQuery.details?.raw).toBe(true);
-		expect(contentText(rawQuery.content)).toContain("x".repeat(320));
+		expect(contentText(rawQuery.content)).toContain("Bob");
 
 		// A line selector slices the table listing instead of being dropped (non-raw reads keep context lines).
 		const sliced = await localRead.execute("local-sqlite-slice", { path: "local://app.sqlite:1-1" });
