@@ -10,8 +10,9 @@ name: robo-egg
 #   suite    `bun run gen:prompts && bun run --filter './packages/*' --sequential --if-present
 #             check:types && bun run ci:test:smoke && bun run ci:test:ts:workspace` (test_minutes = 30)
 #   named    `bun test <test_args>`                              (its prefix, minus the install)
-#   natives  `bun run build:native`                              (outputs: packages/natives/native/*.node)
-#   env      OMP_TEST_CONCURRENCY=1, OMP_TEST_TIMEOUT=120
+#   natives  `CARGO_PROFILE_LOCAL_OPT_LEVEL=0 CARGO_PROFILE_LOCAL_INCREMENTAL=false bun run build:native`
+#                                                                (outputs: packages/natives/native/*.node)
+#   env      OMP_TEST_CONCURRENCY=4, OMP_TEST_TIMEOUT=120        (4-vCPU GitHub-hosted runner)
 # `bun install --frozen-lockfile` is run by ./.github/actions/bun-install, which also installs the
 # pinned bun and warms the shared store. The read-only token and `persist-credentials: false` keep
 # the run from writing to the repository, and the natives job builds only a commit that is already
@@ -102,8 +103,10 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.sha }}
-          # The base branch and the merge base with it are read below, so the history is needed.
+          # The base branch and the merge base with it are read below, so commit/tree history is
+          # needed; blob:none avoids downloading historical file blobs on every run.
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
 
       # Mirrors robo-egg's `checks.native_key` (SHA-256 of the git object ids of the key paths) and
@@ -172,6 +175,19 @@ jobs:
           ref: ${{ steps.native.outputs.source }}
           persist-credentials: false
 
+      - name: Restore Cargo cache for incremental native builds
+        id: cargo-cache
+        if: steps.native.outputs.source != '' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/local
+          key: robo-egg-cargo-v1-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            robo-egg-cargo-v1-${{ runner.os }}-
+
       - name: Install dependencies
         if: steps.native.outputs.source != '' && steps.cache.outputs.cache-hit != 'true'
         uses: ./.github/actions/bun-install
@@ -179,6 +195,10 @@ jobs:
       - name: Build the native addon
         id: build
         if: steps.native.outputs.source != '' && steps.cache.outputs.cache-hit != 'true'
+        env:
+          # Test-only addon: skip workspace opt-level 3 and incremental bloat (matches robo-egg config).
+          CARGO_PROFILE_LOCAL_OPT_LEVEL: "0"
+          CARGO_PROFILE_LOCAL_INCREMENTAL: "false"
         run: |
           set -uo pipefail
           log="$RUNNER_TEMP/native-build.log"
@@ -191,6 +211,16 @@ jobs:
             echo "::error title=Native build failed::bun run build:native exited $code"
             tail -n 200 "$log" >&2
           fi
+
+      - name: Save Cargo cache for incremental native builds
+        if: steps.native.outputs.source != '' && steps.cache.outputs.cache-hit != 'true' && steps.build.outputs.failed != 'true' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/local
+          key: robo-egg-cargo-v1-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
 
       - name: Stage the addon for the artifact and the cache
         if: steps.native.outputs.source != '' && steps.build.outputs.failed != 'true'
@@ -306,7 +336,7 @@ jobs:
     # robo-egg's `test_minutes` for this repo.
     timeout-minutes: 30
     env:
-      OMP_TEST_CONCURRENCY: "1"
+      OMP_TEST_CONCURRENCY: "4"
       OMP_TEST_TIMEOUT: "120"
       ROBO_EGG_SUITE_COMMAND: >-
         bun run gen:prompts && bun run --filter './packages/*' --sequential --if-present check:types
@@ -369,7 +399,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     env:
-      OMP_TEST_CONCURRENCY: "1"
+      OMP_TEST_CONCURRENCY: "4"
       OMP_TEST_TIMEOUT: "120"
       # robo-egg validates every argument before it dispatches (no shell syntax; each one names a
       # test file the change touches), and they reach `bun test` as separate argv words here.
