@@ -564,6 +564,59 @@ it("reports a rejected agy sign-in as a retryable 401", async () => {
 	expect(AIError.isAuthRetryableError(error)).toBe(true);
 });
 
+describe("AgyHost managed binary resolution", () => {
+	it("does not let a slow managed install trip the ACP setup deadline", async () => {
+		const harness = new Harness();
+		const release = Promise.withResolvers<string>();
+		let binary: string | undefined;
+		const host = new AgyHost({
+			startupTimeoutMs: 20,
+			schedule: harness.schedule,
+			resolveBinary: () => release.promise,
+			startTransport: options => {
+				binary = options.binary;
+				return harness.startTransport(options);
+			},
+		});
+		try {
+			const stream = new AssistantMessageEventStream();
+			const writer = new StepWriter(model, stream);
+			const step = host.step(model, { messages: [user("hi")] }, { geminiDir: harness.geminiDir }, writer);
+			await Bun.sleep(50);
+			expect(stream.hasPendingLocalWork).toBe(true);
+			expect(harness.transports).toHaveLength(0);
+			release.resolve("agy-downloaded");
+			await step;
+			expect(binary).toBe("agy-downloaded");
+			expect(stream.hasPendingLocalWork).toBe(false);
+			expect(writer.output.stopReason).toBe("stop");
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("fails the step when resolving the managed binary fails", async () => {
+		const harness = new Harness();
+		const host = new AgyHost({
+			startupTimeoutMs: 20,
+			schedule: harness.schedule,
+			resolveBinary: () => Promise.reject(new Error("manifest unreachable")),
+			startTransport: harness.startTransport,
+		});
+		try {
+			const writer = new StepWriter(model, new AssistantMessageEventStream());
+			await expect(
+				host.step(model, { messages: [user("hi")] }, { geminiDir: harness.geminiDir }, writer),
+			).rejects.toThrow(/manifest unreachable/);
+			expect(harness.transports).toHaveLength(0);
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+});
+
 describe("AgyHost idle stop", () => {
 	it("stops the transport on the idle timer and reloads the same conversation on the next turn", async () => {
 		const harness = new Harness();
