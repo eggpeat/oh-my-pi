@@ -962,6 +962,7 @@ const streamOpenAIResponsesOnce = (
 					disableStrictTools,
 					attemptContext.dropEncryptedReasoning,
 					additionalToolsRejected,
+					resolvedBaseUrl,
 				);
 				const { params, trailingScaffoldingItems } = builtParams;
 				wireToolNames = builtParams.toolNamesByWire;
@@ -1333,6 +1334,7 @@ const streamOpenAIResponsesOnce = (
 								forceDisableStrictTools,
 								attemptContext.dropEncryptedReasoning,
 								additionalToolsRejected,
+								resolvedBaseUrl,
 							);
 							const currentParams = currentBuilt.params;
 							recordResponsesToolControls(output, currentBuilt.responsesToolControls);
@@ -1917,6 +1919,7 @@ export function buildParams(
 	disableStrictToolsOverride = false,
 	dropEncryptedReasoning = false,
 	disableAdditionalTools = false,
+	resolvedFallbackBaseUrl?: string,
 ): {
 	params: OpenAIResponsesSamplingParams;
 	trailingScaffoldingItems: number;
@@ -2154,7 +2157,7 @@ export function buildParams(
 	if (model.reasoningMode && !options?.forceReasoningOff) {
 		params.reasoning = { ...params.reasoning, mode: model.reasoningMode };
 	}
-	applyResponsesStableEffort(model, params, messages, options, providerSessionState);
+	applyResponsesStableEffort(model, params, messages, options, providerSessionState, resolvedFallbackBaseUrl);
 
 	if (model.compat.isVercelGatewayHost) {
 		applyVercelResponsesCacheControls(params, model.compat, cacheRetention);
@@ -2198,6 +2201,7 @@ function applyResponsesStableEffort(
 	input: ResponseInput,
 	options: OpenAIResponsesOptions | undefined,
 	providerSessionState: OpenAIResponsesProviderSessionState | undefined,
+	resolvedFallbackBaseUrl?: string,
 ): void {
 	if (!model.compat.supportsConfigurationUpdate || model.reasoningMode === "pro" || !providerSessionState) return;
 	const reasoning = params.reasoning;
@@ -2206,7 +2210,10 @@ function applyResponsesStableEffort(
 	if (effort === undefined || effort === null || effort === "none") return;
 	const sessionId = getOpenAIResponsesRoutingSessionId(options);
 	if (!sessionId) return;
-	const fallbackBaseUrl = (model.baseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "");
+	const fallbackBaseUrl = (resolvedFallbackBaseUrl ?? model.baseUrl ?? "https://api.openai.com/v1").replace(
+		/\/+$/,
+		"",
+	);
 	const fallbackKey = createOpenAIReasoningEffortFallbackKey(
 		"responses",
 		fallbackBaseUrl,
