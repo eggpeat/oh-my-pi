@@ -7,11 +7,11 @@ name: robo-egg
 # and `robo-egg-natives-<sha>` (the built addon + `native-result.json`).
 #
 # The commands and the environment mirror robo-egg's `config.toml` for this fork:
-#   suite    `bun run --filter './packages/*' --sequential --if-present check:types && bun run
-#             ci:test:ts:workspace && bun run ci:test:smoke`      (test_minutes = 30)
+#   suite    `bun run gen:prompts && bun run --filter './packages/*' --sequential --if-present
+#             check:types && bun run ci:test:smoke && bun run ci:test:ts:workspace` (test_minutes = 30)
 #   named    `bun test <test_args>`                              (its prefix, minus the install)
 #   natives  `bun run build:native`                              (outputs: packages/natives/native/*.node)
-#   env      OMP_TEST_CONCURRENCY=2, OMP_TEST_TIMEOUT=120
+#   env      OMP_TEST_CONCURRENCY=1, OMP_TEST_TIMEOUT=120
 # `bun install --frozen-lockfile` is run by ./.github/actions/bun-install, which also installs the
 # pinned bun and warms the shared store. The read-only token and `persist-credentials: false` keep
 # the run from writing to the repository, and the natives job builds only a commit that is already
@@ -306,11 +306,11 @@ jobs:
     # robo-egg's `test_minutes` for this repo.
     timeout-minutes: 30
     env:
-      OMP_TEST_CONCURRENCY: "2"
+      OMP_TEST_CONCURRENCY: "1"
       OMP_TEST_TIMEOUT: "120"
       ROBO_EGG_SUITE_COMMAND: >-
-        bun run --filter './packages/*' --sequential --if-present check:types
-        && bun run ci:test:ts:workspace && bun run ci:test:smoke
+        bun run gen:prompts && bun run --filter './packages/*' --sequential --if-present check:types
+        && bun run ci:test:smoke && bun run ci:test:ts:workspace
     steps:
       - name: Check out this workflow's tooling
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -369,7 +369,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     env:
-      OMP_TEST_CONCURRENCY: "2"
+      OMP_TEST_CONCURRENCY: "1"
       OMP_TEST_TIMEOUT: "120"
       # robo-egg validates every argument before it dispatches (no shell syntax; each one names a
       # test file the change touches), and they reach `bun test` as separate argv words here.
