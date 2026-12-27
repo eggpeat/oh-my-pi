@@ -1,4 +1,3 @@
-import { installCompiledPackageResolver } from "./shared/package-resolver";
 import { type RejectionInterceptor, WorkerCore } from "./worker-core";
 import type { WorkerInbound, WorkerOutbound } from "./worker-protocol";
 
@@ -10,7 +9,6 @@ export function startJsEvalProcess(
 	},
 	interceptUnhandledRejections: RejectionInterceptor,
 ): void {
-	installCompiledPackageResolver();
 	new WorkerCore(
 		{
 			send: message => transport.send(message),
