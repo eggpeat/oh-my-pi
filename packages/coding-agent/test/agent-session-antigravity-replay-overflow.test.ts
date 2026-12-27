@@ -1,10 +1,11 @@
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "bun:test";
-import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, RESCUE_SHAKE_CONFIG } from "@oh-my-pi/pi-agent-core";
 import { type CompactionPreparation, generateSummary } from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantMessage, Message, Model } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Context, Message, Model } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { replayPrompt } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { defuseToolMarkup } from "@oh-my-pi/pi-ai/utils/tool-markup-defuse";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -16,6 +17,7 @@ import {
 	DateCwdReminderInjector,
 } from "@oh-my-pi/pi-coding-agent/session/date-cwd-reminder";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { RETAINED_PROMPT_BUDGET_KEY } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { formatLocalCalendarDate } from "@oh-my-pi/pi-coding-agent/utils/local-date";
 import { normalizePromptPath } from "@oh-my-pi/pi-coding-agent/utils/prompt-path";
@@ -34,6 +36,7 @@ let session: AgentSession | undefined;
 beforeAll(async () => {
 	authStorage = await AuthStorage.create(":memory:");
 	authStorage.keys.setRuntime("anthropic", "test-key");
+	authStorage.keys.setRuntime("google", "test-key");
 	modelRegistry = new ModelRegistry(authStorage);
 });
 
@@ -602,20 +605,52 @@ it("falls back past snapcompact when the resumed eval state note pushes zero-pro
 	expectOutgoingReplayFits(active, model);
 });
 
-/** Runs the date/cwd injector and Antigravity CLI's own replayPrompt check on the live session. */
-function expectOutgoingReplayFits(active: AgentSession, model: Model): void {
+/** The next request's messages with the reminders the retry will send, before the sender escapes them. */
+function outgoingReplayRawMessages(active: AgentSession, model: Model): Message[] {
 	const llm = convertToLlm(active.agent.state.messages, model);
 	const journal = createSessionDateCwdReminderJournal(active.sessionManager);
-	const withReminders = new DateCwdReminderInjector({
+	return new DateCwdReminderInjector({
 		load: () => journal.load(),
 		record: () => {},
 	}).transform(
 		{ systemPrompt: active.agent.state.systemPrompt, messages: llm },
 		formatLocalCalendarDate(),
 		normalizePromptPath(active.sessionManager.getCwd()),
-	);
-	// replayPrompt is the provider's own check: it throws the overflow error above the limit.
-	expect(() => replayPrompt(withReminders.messages)).not.toThrow();
+	).messages;
+}
+
+/** The next request's messages as the sender escapes them. */
+function outgoingReplayMessages(active: AgentSession, model: Model): Message[] {
+	return defuseToolMarkup(model, {
+		systemPrompt: active.agent.state.systemPrompt,
+		messages: outgoingReplayRawMessages(active, model),
+	}).messages;
+}
+
+function expectOutgoingReplayFits(active: AgentSession, model: Model): void {
+	// replayPrompt is the provider's own check, on the request as the sender escapes it: it throws
+	// the overflow error above the limit.
+	expect(() => replayPrompt(outgoingReplayMessages(active, model))).not.toThrow();
+}
+
+/** Whether the provider would reject the next replay. */
+function outgoingReplayRejected(active: AgentSession, model: Model): boolean {
+	try {
+		replayPrompt(outgoingReplayMessages(active, model));
+		return false;
+	} catch {
+		return true;
+	}
+}
+
+/** Whether the provider accepts the next replay as raw text, before the sender escapes it. */
+function outgoingReplayAcceptedRaw(active: AgentSession, model: Model): boolean {
+	try {
+		replayPrompt(outgoingReplayRawMessages(active, model));
+		return true;
+	} catch {
+		return false;
+	}
 }
 
 it("keeps a recent @file screenshot when compacting for Antigravity", async () => {
@@ -942,7 +977,7 @@ it("splits a long unfinished Antigravity turn without overlapping or rejecting s
 	const rejectedRequestBytes: number[] = [];
 	let inFlight = 0;
 	let maxInFlight = 0;
-	const sideStreamFn = (requestModel: Model, context: { messages: Message[] }) => {
+	const sideStreamFn = (requestModel: Model, context: Context) => {
 		inFlight++;
 		maxInFlight = Math.max(maxInFlight, inFlight);
 		queueMicrotask(() => {
@@ -950,7 +985,7 @@ it("splits a long unfinished Antigravity turn without overlapping or rejecting s
 		});
 		const bytes = messageTextBytes(context.messages);
 		try {
-			replayPrompt(context.messages);
+			replayPrompt(defuseToolMarkup(requestModel, context).messages);
 		} catch (error) {
 			rejectedRequestBytes.push(bytes);
 			return summaryErrorStream(requestModel, error);
@@ -1035,12 +1070,12 @@ it("condenses an oversized snapcompact archive before soft compaction adds new h
 	const agent = new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } });
 	const prompts: string[] = [];
 	const rejectedRequestBytes: number[] = [];
-	const sideStreamFn = (requestModel: Model, context: { messages: Message[] }) => {
+	const sideStreamFn = (requestModel: Model, context: Context) => {
 		const content = context.messages[0]?.content;
 		const promptText = typeof content === "string" ? content : content?.[0]?.type === "text" ? content[0].text : "";
 		prompts.push(promptText);
 		try {
-			replayPrompt(context.messages);
+			replayPrompt(defuseToolMarkup(requestModel, context).messages);
 		} catch (error) {
 			rejectedRequestBytes.push(messageTextBytes(context.messages));
 			return summaryErrorStream(requestModel, error);
@@ -1144,12 +1179,12 @@ it("summarizes restored archive history when the first turn after snapcompact ha
 	const agent = new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } });
 	const prompts: string[] = [];
 	const rejectedRequestBytes: number[] = [];
-	const sideStreamFn = (requestModel: Model, context: { messages: Message[] }) => {
+	const sideStreamFn = (requestModel: Model, context: Context) => {
 		const content = context.messages[0]?.content;
 		const promptText = typeof content === "string" ? content : content?.[0]?.type === "text" ? content[0].text : "";
 		prompts.push(promptText);
 		try {
-			replayPrompt(context.messages);
+			replayPrompt(defuseToolMarkup(requestModel, context).messages);
 		} catch (error) {
 			rejectedRequestBytes.push(messageTextBytes(context.messages));
 			return summaryErrorStream(requestModel, error);
@@ -1225,7 +1260,7 @@ it("carries the full 170,000-byte Antigravity user request into later summary re
 		{
 			completeImpl: async (requestModel, context) => {
 				// The provider's real guard rejects any summary request over the replay byte limit.
-				replayPrompt(context.messages);
+				replayPrompt(defuseToolMarkup(requestModel, context).messages);
 				const content = context.messages[0]?.content;
 				prompts.push(typeof content === "string" ? content : content?.[0]?.type === "text" ? content[0].text : "");
 				return {
@@ -1251,6 +1286,362 @@ it("carries the full 170,000-byte Antigravity user request into later summary re
 		.join("");
 	expect(prompts.length).toBeGreaterThan(1);
 	expect(conversation).toContain(longRequest);
+});
+
+it("keeps escaped Antigravity summary requests under the replay byte limit", async () => {
+	const bundled = getBundledModel("google", "gemini-3-pro-preview");
+	if (!bundled) throw new Error("Expected built-in google model to exist");
+	const model = { ...bundled, api: "antigravity-acp" as const, contextWindow: 1_000_000 };
+	// Fenced reasoning openers the sender escapes on the wire: the host counts the escaped request,
+	// so a summary window that fits as raw text can still be over the limit once it is sent.
+	const opener = "```thinking\n";
+	let request = "";
+	while (Buffer.byteLength(request, "utf8") < 320_000) request += `${opener}${"x".repeat(200)}`;
+	const oversizeRequests: number[] = [];
+	let requests = 0;
+	const summary = await generateSummary(
+		[{ role: "user", content: request, timestamp: 1 }],
+		model,
+		16_384,
+		"test-token",
+		undefined,
+		undefined,
+		undefined,
+		{
+			completeImpl: async (requestModel, context) => {
+				requests++;
+				// The provider's own guard, on the request as the sender escapes it.
+				try {
+					replayPrompt(defuseToolMarkup(requestModel, context).messages);
+				} catch {
+					oversizeRequests.push(requests);
+				}
+				return {
+					role: "assistant",
+					content: [{ type: "text", text: "summary" }],
+					api: requestModel.api,
+					provider: requestModel.provider,
+					model: requestModel.id,
+					stopReason: "stop",
+					usage: zeroUsage,
+					timestamp: Date.now(),
+				};
+			},
+		},
+	);
+	expect(oversizeRequests).toEqual([]);
+	expect(requests).toBeGreaterThan(1);
+	expect(summary).toBe("summary");
+});
+
+it("rescues the latest output when a partial shake leaves the Antigravity replay over the byte limit", async () => {
+	const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
+	if (!bundled) throw new Error("Expected built-in anthropic model to exist");
+	const model = { ...bundled, api: "antigravity-acp" as const, contextWindow: 1_000_000 };
+	const sessionManager = SessionManager.inMemory();
+	const now = Date.now();
+	const messages: AgentMessage[] = [
+		{ role: "user", content: "run the old check", timestamp: now - 50 },
+		{
+			role: "assistant",
+			content: [{ type: "toolCall", id: "old-0", name: "bash", arguments: { command: "old" } }],
+			api: model.api,
+			provider: "anthropic",
+			model: model.id,
+			stopReason: "toolUse",
+			usage: zeroUsage,
+			timestamp: now - 49,
+		},
+		{
+			role: "toolResult",
+			toolCallId: "old-0",
+			toolName: "bash",
+			content: [{ type: "text", text: `old:${"x".repeat(42_000)}` }],
+			isError: false,
+			timestamp: now - 48,
+		},
+		{
+			role: "assistant",
+			content: [{ type: "text", text: "old done" }],
+			api: model.api,
+			provider: "anthropic",
+			model: model.id,
+			stopReason: "stop",
+			usage: zeroUsage,
+			timestamp: now - 47,
+		},
+		{ role: "user", content: "run four recent checks", timestamp: now },
+		{
+			role: "assistant",
+			content: [0, 1, 2, 3].map(i => ({
+				type: "toolCall" as const,
+				id: `call-${i}`,
+				name: "bash",
+				arguments: { command: `check ${i}` },
+			})),
+			api: model.api,
+			provider: "anthropic",
+			model: model.id,
+			stopReason: "toolUse",
+			usage: zeroUsage,
+			timestamp: now + 1,
+		},
+		...[0, 1, 2, 3].map((i): AgentMessage => ({
+			role: "toolResult",
+			toolCallId: `call-${i}`,
+			toolName: "bash",
+			content: [{ type: "text", text: "x".repeat(40_000) }],
+			isError: false,
+			timestamp: now + 2 + i,
+		})),
+	];
+	for (const message of messages) sessionManager.appendMessage(message as never);
+	const agent = new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages } });
+	const extensionRunner = {
+		hasHandlers: (type: string) => type === "session_before_compact",
+		emit: async (event: { type: string; preparation?: CompactionPreparation }) => {
+			if (event.type !== "session_before_compact" || !event.preparation) return undefined;
+			const { firstKeptEntryId, tokensBefore } = event.preparation;
+			return { compaction: { summary: "compacted", firstKeptEntryId, tokensBefore, details: {} } };
+		},
+		emitBeforeAgentStart: async () => undefined,
+	};
+	const active = new AgentSession({
+		agent,
+		sessionManager,
+		settings: Settings.isolated({
+			"compaction.autoContinue": true,
+			"contextPromotion.enabled": false,
+			"compaction.methodOrder": ["shake", "soft"],
+			"compaction.keepRecentTokens": 20_000,
+		}),
+		modelRegistry,
+		extensionRunner: extensionRunner as never,
+	});
+	session = active;
+	vi.spyOn(active.agent, "prompt").mockResolvedValue(undefined as never);
+	const continueSpy = vi.spyOn(active.agent, "continue").mockResolvedValue();
+	// Ordinary shake protects the recent results and frees only the older one; the dead-end rescue
+	// reaches inside that window.
+	vi.spyOn(active, "shake").mockImplementation(async (_mode, options) => {
+		const rescue = options?.config === RESCUE_SHAKE_CONFIG;
+		const next = active.agent.state.messages.map(message => {
+			if (message.role !== "toolResult") return message;
+			const first = message.content[0];
+			const text = first?.type === "text" ? first.text : "";
+			if (!rescue && !text.startsWith("old:")) return message;
+			return { ...message, content: [{ type: "text" as const, text: "[elided]" }] };
+		});
+		active.agent.replaceMessages(next);
+		return { mode: "elide" as const, toolResultsDropped: 1, blocksDropped: 0, tokensFreed: 5_228 };
+	});
+	const compactionStarts: string[] = [];
+	const settled = Promise.withResolvers<void>();
+	active.subscribe((event: AgentSessionEvent) => {
+		if (event.type === "auto_compaction_start") compactionStarts.push(event.action);
+		if (event.type === "auto_compaction_end") settled.resolve();
+	});
+	emitAntigravityOverflow(active, model, now + 101);
+	await settled.promise;
+	await active.waitForIdle();
+	expect(compactionStarts).toEqual(["shake", "context-full"]);
+	expect(continueSpy).toHaveBeenCalledTimes(1);
+	expectOutgoingReplayFits(active, model);
+});
+
+it("refits a standing snapcompact archive before giving up on an Antigravity replay", async () => {
+	const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
+	if (!bundled) throw new Error("Expected built-in anthropic model to exist");
+	const model = { ...bundled, api: "antigravity-acp" as const, contextWindow: 1_000_000 };
+	const sessionManager = SessionManager.inMemory();
+	const now = Date.now();
+	const messages: AgentMessage[] = [];
+	for (let k = 0; k < 4; k++) {
+		messages.push(
+			{ role: "user", content: `prompt ${k} ${"p".repeat(30_000)}`, timestamp: now - 1000 + k * 2 },
+			{
+				role: "assistant",
+				content: [{ type: "text", text: `noted ${k}` }],
+				api: model.api,
+				provider: "anthropic",
+				model: model.id,
+				stopReason: "stop",
+				usage: zeroUsage,
+				timestamp: now - 1000 + k * 2 + 1,
+			},
+		);
+	}
+	// A kept tail whose heavy results neither shake nor the dead-end rescue may elide.
+	for (let i = 0; i < 3; i++) {
+		const base = now + i * 10;
+		messages.push(
+			{ role: "user", content: `run check ${i}`, timestamp: base },
+			{
+				role: "assistant",
+				content: [{ type: "toolCall", id: `call-${i}`, name: "skill", arguments: { command: `check ${i}` } }],
+				api: model.api,
+				provider: "anthropic",
+				model: model.id,
+				stopReason: "toolUse",
+				usage: zeroUsage,
+				timestamp: base + 1,
+			},
+			{
+				role: "toolResult",
+				toolCallId: `call-${i}`,
+				toolName: "skill",
+				content: [{ type: "text", text: "x".repeat(12_000) }],
+				isError: false,
+				timestamp: base + 2,
+			},
+			{
+				role: "assistant",
+				content: [{ type: "text", text: `done ${i}` }],
+				api: model.api,
+				provider: "anthropic",
+				model: model.id,
+				stopReason: "stop",
+				usage: zeroUsage,
+				timestamp: base + 3,
+			},
+		);
+	}
+	messages.push({ role: "user", content: "summarize the last result", timestamp: now + 100 });
+	for (const message of messages) sessionManager.appendMessage(message as never);
+	const agent = new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages } });
+	const active = new AgentSession({
+		agent,
+		sessionManager,
+		settings: Settings.isolated({
+			"compaction.autoContinue": true,
+			"contextPromotion.enabled": false,
+			"compaction.methodOrder": ["snapcompact", "soft"],
+			"compaction.keepRecentTokens": 60_000,
+		}),
+		modelRegistry,
+	});
+	session = active;
+	vi.spyOn(snapcompact, "compact").mockImplementation(async preparation => ({
+		summary: "snapcompact archive",
+		shortSummary: "archive",
+		firstKeptEntryId: preparation.firstKeptEntryId,
+		tokensBefore: 100_000,
+		details: { readFiles: [], modifiedFiles: [] },
+		preserveData: {
+			[snapcompact.PRESERVE_KEY]: { frames: [], totalChars: 100, truncatedChars: 0, text: "snapcompact archive" },
+		},
+	}));
+	vi.spyOn(active.agent, "prompt").mockResolvedValue(undefined as never);
+	const continueSpy = vi.spyOn(active.agent, "continue").mockResolvedValue();
+	const savedAllowance = () => sessionManager.getLatestCompaction()?.preserveData?.[RETAINED_PROMPT_BUDGET_KEY];
+	let settled = Promise.withResolvers<void>();
+	active.subscribe((event: AgentSessionEvent) => {
+		if (event.type === "auto_compaction_end") settled.resolve();
+	});
+	emitAntigravityOverflow(active, model, now + 101);
+	await settled.promise;
+	await active.waitForIdle();
+	// The archive kept the older prompts on an allowance fitted to this first retry.
+	const fittedAllowance = savedAllowance();
+	expect(typeof fittedAllowance).toBe("number");
+	expectOutgoingReplayFits(active, model);
+
+	// The answered turn: a short reply, then a new question big enough that the fresh replay crosses
+	// the limit.
+	const kept = active.agent.state.messages;
+	const answer: AgentMessage = {
+		role: "assistant",
+		content: [{ type: "text", text: "done" }],
+		api: model.api,
+		provider: "anthropic",
+		model: model.id,
+		stopReason: "stop",
+		usage: zeroUsage,
+		timestamp: now + 200,
+	};
+	let question: AgentMessage | undefined;
+	for (let size = 1_000; size <= 200_000; size += 1_000) {
+		question = { role: "user", content: `What is left? ${"q".repeat(size)}`, timestamp: now + 201 };
+		active.agent.replaceMessages([...kept, answer, question]);
+		if (outgoingReplayRejected(active, model)) break;
+	}
+	expect(outgoingReplayRejected(active, model)).toBe(true);
+	sessionManager.appendMessage(answer as never);
+	sessionManager.appendMessage(question as never);
+	settled = Promise.withResolvers<void>();
+	emitAntigravityOverflow(active, model, now + 301);
+	await settled.promise;
+	await active.waitForIdle();
+	expect(savedAllowance()).toBeLessThan(fittedAllowance as number);
+	expect(continueSpy).toHaveBeenCalledTimes(2);
+	expectOutgoingReplayFits(active, model);
+});
+
+it("pauses instead of retrying when only escaping puts the Antigravity replay over the byte limit", async () => {
+	const bundled = getBundledModel("google", "gemini-3-pro-preview");
+	if (!bundled) throw new Error("Expected built-in google model to exist");
+	const model = { ...bundled, api: "antigravity-acp" as const, contextWindow: 1_000_000 };
+	const sessionManager = SessionManager.inMemory();
+	const now = Date.now();
+	const messages: AgentMessage[] = [];
+	for (let i = 0; i < 6; i++) {
+		messages.push(
+			{ role: "user", content: `question ${i} ${"u".repeat(6_000)}`, timestamp: now - 1000 + i * 2 },
+			{
+				role: "assistant",
+				content: [{ type: "text", text: `answer ${i} ${"a".repeat(6_000)}` }],
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				stopReason: "stop",
+				usage: zeroUsage,
+				timestamp: now - 1000 + i * 2 + 1,
+			},
+		);
+	}
+	messages.push({ role: "user", content: "latest question", timestamp: now });
+	for (const message of messages) sessionManager.appendMessage(message as never);
+	const agent = new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages } });
+	// A rebuilt conversation whose raw text fits the host's limit while what the sender escapes from it
+	// does not: every fenced reasoning opener the summary carries costs bytes on the wire.
+	const opener = "```thinking\n";
+	const summary = `${opener.repeat(10_000)}${"s".repeat(5_000)}`;
+	const extensionRunner = {
+		hasHandlers: (type: string) => type === "session_before_compact",
+		emit: async (event: { type: string; preparation?: CompactionPreparation }) => {
+			if (event.type !== "session_before_compact" || !event.preparation) return undefined;
+			const { firstKeptEntryId, tokensBefore } = event.preparation;
+			return { compaction: { summary, firstKeptEntryId, tokensBefore, details: {} } };
+		},
+		emitBeforeAgentStart: async () => undefined,
+	};
+	const active = new AgentSession({
+		agent,
+		sessionManager,
+		settings: Settings.isolated({
+			"compaction.autoContinue": true,
+			"contextPromotion.enabled": false,
+			"compaction.methodOrder": ["soft"],
+			"compaction.keepRecentTokens": 1_000,
+		}),
+		modelRegistry,
+		extensionRunner: extensionRunner as never,
+	});
+	session = active;
+	vi.spyOn(active.agent, "prompt").mockResolvedValue(undefined as never);
+	const continueSpy = vi.spyOn(active.agent, "continue").mockResolvedValue();
+	const settled = Promise.withResolvers<void>();
+	active.subscribe((event: AgentSessionEvent) => {
+		if (event.type === "auto_compaction_end") settled.resolve();
+	});
+	emitAntigravityOverflow(active, model, now + 101);
+	await settled.promise;
+	await active.waitForIdle();
+	// The host takes the raw text and refuses what the sender escapes from it.
+	expect(outgoingReplayAcceptedRaw(active, model)).toBe(true);
+	expect(outgoingReplayRejected(active, model)).toBe(true);
+	expect(sessionManager.getLatestCompaction()?.warning).toContain("Compaction freed too little context");
+	expect(continueSpy).not.toHaveBeenCalled();
 });
 
 /** Text bytes Antigravity CLI counts for a lone summary prompt (one user text block plus its 2-byte margin). */

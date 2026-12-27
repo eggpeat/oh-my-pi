@@ -1000,34 +1000,47 @@ function buildSummaryPromptText(
 }
 
 /**
+ * Bytes the Antigravity CLI host counts for one local summary request carrying `promptText`: the
+ * request as the sender escapes it (`withDefusedToolMarkup` in `stream.ts`), through the provider's
+ * own byte counter. Escaping only inserts, so measuring the raw prompt text undercounts every markup
+ * opener the sender breaks and lets the host reject a request that was planned to fit.
+ */
+function antigravitySummaryRequestBytes(model: Model, promptText: string): number {
+	const wire = defuseToolMarkup(model, {
+		systemPrompt: [SUMMARIZATION_SYSTEM_PROMPT],
+		messages: [{ role: "user", content: [{ type: "text", text: promptText }], timestamp: 0 }],
+	});
+	return replayPromptBytes(wire.messages);
+}
+
+/**
  * Bytes of serialized text one local Antigravity CLI summary request may carry after its carried
- * summary and prompt framing, using the same prompt builder as the request itself.
+ * summary and prompt framing, using the same prompt builder and escaping as the request itself.
  */
 function antigravityConversationByteBudget(
+	model: Model,
 	escapedPreviousSummary: string | undefined,
 	customInstructions: string | undefined,
 	options: SummaryOptions | undefined,
 ): number {
-	const framingBytes = Buffer.byteLength(
+	const framingBytes = antigravitySummaryRequestBytes(
+		model,
 		buildSummaryPromptText("", escapedPreviousSummary, customInstructions, options),
-		"utf8",
 	);
-	// A lone user text block adds 2 bytes in replayPrompt's byte count.
-	return Math.max(1_024, REPLAY_TEXT_LIMIT - framingBytes - 2);
+	return Math.max(1_024, REPLAY_TEXT_LIMIT - framingBytes);
 }
 
 function antigravitySummaryFramingFits(
+	model: Model,
 	summary: string,
 	customInstructions: string | undefined,
 	options: SummaryOptions | undefined,
 ): boolean {
 	return (
-		Buffer.byteLength(
+		antigravitySummaryRequestBytes(
+			model,
 			buildSummaryPromptText("", escapeSummaryBoundaryTags(summary), customInstructions, options),
-			"utf8",
-		) +
-			2 <=
-		REPLAY_TEXT_LIMIT
+		) <= REPLAY_TEXT_LIMIT
 	);
 }
 
@@ -1047,6 +1060,34 @@ function splitConversationToByteBudget(text: string, maxBytes: number): { text: 
 	return { text: text.slice(0, keep), remainder: text.slice(keep) };
 }
 
+/**
+ * Drop the tail of `text` until the summary request the sender escapes from it fits the replay
+ * limit. Escaping never removes bytes, so cutting the overshoot in raw bytes always brings the
+ * escaped request under the limit, and the caller keeps the cut suffix for the next request.
+ */
+function fitAntigravitySummaryWindow(
+	model: Model,
+	text: string,
+	escapedPreviousSummary: string | undefined,
+	customInstructions: string | undefined,
+	options: SummaryOptions | undefined,
+): string {
+	const requestBytes = (conversationText: string) =>
+		antigravitySummaryRequestBytes(
+			model,
+			buildSummaryPromptText(conversationText, escapedPreviousSummary, customInstructions, options),
+		);
+	const bytes = requestBytes(text);
+	if (bytes <= REPLAY_TEXT_LIMIT) return text;
+	const cut = splitConversationToByteBudget(
+		text,
+		Math.max(0, Buffer.byteLength(text, "utf8") - (bytes - REPLAY_TEXT_LIMIT)),
+	);
+	// A framing that leaves no room for any of the window cannot be fitted by cutting it: send the
+	// window the raw budget planned and let the provider's rejection end the fold.
+	return cut.text || text;
+}
+
 export async function generateSummary(
 	currentMessages: AgentMessage[],
 	model: Model,
@@ -1062,7 +1103,7 @@ export async function generateSummary(
 	let carriedSummary = previousSummary;
 	let restoredHistoryCondensed = false;
 	if (byteBudgeted && carriedSummary) {
-		if (!antigravitySummaryFramingFits(carriedSummary, customInstructions, options)) {
+		if (!antigravitySummaryFramingFits(model, carriedSummary, customInstructions, options)) {
 			// A snapcompact archive restored as previous-summary text can exceed the byte limit by
 			// itself. Fold that archive first, then add the new history to the condensed result.
 			const condensed = await generateSummary(
@@ -1075,7 +1116,7 @@ export async function generateSummary(
 				undefined,
 				{ ...options, promptOverride: undefined, summaryMaxTokens: maxTokens },
 			);
-			if (!antigravitySummaryFramingFits(condensed, customInstructions, options)) {
+			if (!antigravitySummaryFramingFits(model, condensed, customInstructions, options)) {
 				throw new Error("Antigravity CLI summary context still exceeds the replay byte limit after compaction");
 			}
 			carriedSummary = condensed;
@@ -1138,7 +1179,7 @@ export async function generateSummary(
 		const carriedTokens = escapedSummary ? tokenizer.countTokens(escapedSummary, "strict") : 0;
 		const budgetTokens = Math.max(1, inputBudget - carriedTokens);
 		const maxBytes = byteBudgeted
-			? antigravityConversationByteBudget(escapedSummary || undefined, customInstructions, options)
+			? antigravityConversationByteBudget(model, escapedSummary || undefined, customInstructions, options)
 			: undefined;
 		const { text, budget, end } = nextWindow(budgetTokens);
 		let windowText = text;
@@ -1149,8 +1190,10 @@ export async function generateSummary(
 			// Byte-limited recovery must not discard the tail of an active request. Carry the
 			// unsent suffix into the next request. Token-only overflow still uses the shared retry.
 			const split = splitConversationToByteBudget(windowText, maxBytes);
-			windowText = split.text;
-			remainder = split.remainder + remainder;
+			// The sender escapes markup on the wire, so the escaped request, not the raw window, is what
+			// must fit; whatever that costs the window is carried into the next request.
+			windowText = fitAntigravitySummaryWindow(model, split.text, escapedSummary, customInstructions, options);
+			remainder = split.remainder + split.text.slice(windowText.length) + remainder;
 		}
 		try {
 			carriedSummary = await summarizeConversationWindow(
@@ -1501,12 +1544,8 @@ async function generateShortSummary(
 	promptText += SHORT_SUMMARY_PROMPT;
 	// This summary is display-only. Do not send a request the provider is known to reject; the full
 	// summary above has already been fitted to the replay budget.
-	if (
-		model.api === "antigravity-acp" &&
-		!options?.remoteEndpoint &&
-		Buffer.byteLength(promptText, "utf8") + 2 > REPLAY_TEXT_LIMIT
-	) {
-		return undefined;
+	if (model.api === "antigravity-acp" && !options?.remoteEndpoint) {
+		if (antigravitySummaryRequestBytes(model, promptText) > REPLAY_TEXT_LIMIT) return undefined;
 	}
 
 	let outcome: ShortSummaryOutcome;
@@ -1853,8 +1892,12 @@ function prepareCompactionUnlabeled(
 		// until it leaves half the limit to the summary.
 		while (
 			keepRecentTokens > 1 &&
-			replayPromptBytes(convertToLlm(compactionMessages.slice(cutPoint.firstKeptEntryIndex))) >
-				ANTIGRAVITY_REPLAY_TAIL_BYTES
+			replayPromptBytes(
+				defuseToolMarkup(activeModel, {
+					systemPrompt: [],
+					messages: convertToLlm(compactionMessages.slice(cutPoint.firstKeptEntryIndex)),
+				}).messages,
+			) > ANTIGRAVITY_REPLAY_TAIL_BYTES
 		) {
 			keepRecentTokens = Math.max(1, Math.floor(keepRecentTokens / 2));
 			cutPoint = findCutPoint(compactionEntries, tokenizer, 0, compactionEntries.length, keepRecentTokens);
@@ -2852,7 +2895,7 @@ export async function compact(
 			model.api === "antigravity-acp" &&
 			!summaryOptions.remoteEndpoint &&
 			(previousSnapcompactArchiveText !== undefined ||
-				!antigravitySummaryFramingFits(previousSummaryForCompaction, customInstructions, summaryOptions))
+				!antigravitySummaryFramingFits(model, previousSummaryForCompaction, customInstructions, summaryOptions))
 				? await generateSummary(
 						[],
 						model,
@@ -2943,7 +2986,7 @@ async function generateTurnPrefixSummary(
 	if (
 		model.api === "antigravity-acp" &&
 		!options?.remoteEndpoint &&
-		Buffer.byteLength(promptText, "utf8") + 2 > REPLAY_TEXT_LIMIT
+		antigravitySummaryRequestBytes(model, promptText) > REPLAY_TEXT_LIMIT
 	) {
 		// A split turn's prefix is part of the same replay-limited summary flow as ordinary history.
 		return generateSummary(messages, model, reserveTokens, apiKey, signal, undefined, undefined, {

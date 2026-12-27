@@ -64,6 +64,7 @@ import type {
 	Message,
 	Model,
 	ProviderSessionState,
+	Tool,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { providerManagesServerContext } from "@oh-my-pi/pi-ai/provider-session-state";
@@ -77,6 +78,7 @@ import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { resolveCacheAffinitySessionId } from "@oh-my-pi/pi-ai/utils";
+import { defuseToolMarkup } from "@oh-my-pi/pi-ai/utils/tool-markup-defuse";
 import { cascadeRulesRevision } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-cache-lookback";
 import {
@@ -565,13 +567,16 @@ function convertMessagesForReplay(messages: AgentMessage[], model: Model | undef
  * Text bytes Antigravity CLI replays for `agentMessages` after the session's user-message
  * conversion and the date/cwd reminders the retry will actually send. A read-only journal
  * avoids appending entries while sizing; `previousMessages` lets a compaction projection inherit
- * journaled placements whose turns survive in the compacted tail.
+ * journaled placements whose turns survive in the compacted tail. The request is measured as the
+ * sender escapes it (`withDefusedToolMarkup` in `stream.ts`), because the host's own guard counts
+ * the escaped replay and rejects one this sizing only thought fitted.
  */
 function antigravityOutgoingReplayBytes(
 	agentMessages: AgentMessage[],
 	model: Model,
 	cwd: string,
 	systemPrompt: string[],
+	tools: Tool[] | undefined,
 	branch: readonly SessionEntry[],
 	previousMessages?: AgentMessage[],
 ): number {
@@ -589,7 +594,8 @@ function antigravityOutgoingReplayBytes(
 		formatLocalCalendarDate(),
 		normalizePromptPath(cwd),
 	);
-	return replayPromptBytes(withReminders.messages);
+	const wire = defuseToolMarkup(model, { systemPrompt, messages: withReminders.messages, tools });
+	return replayPromptBytes(wire.messages);
 }
 
 function mergeLlmCompactionPreserveData(
@@ -5764,9 +5770,72 @@ export class SessionMaintenance {
 			model,
 			this.#host.sessionManager.getCwd(),
 			this.#host.agent.state.systemPrompt,
+			this.#host.agent.state.tools,
 			this.#host.sessionManager.getBranchView(),
 			this.#host.messages(),
 		);
+	}
+
+	/**
+	 * Replay bytes the current branch sends with `budget` saved prompts kept beside its standing
+	 * snapcompact archive, measured as the retry will send them.
+	 */
+	#standingArchiveReplayBytes(
+		branchEntries: readonly SessionEntry[],
+		entry: CompactionEntry,
+		budget: number,
+		model: Model,
+	): number {
+		const projected = branchEntries.map(candidate =>
+			candidate.id === entry.id && candidate.type === "compaction"
+				? { ...candidate, preserveData: { ...candidate.preserveData, [RETAINED_PROMPT_BUDGET_KEY]: budget } }
+				: candidate,
+		);
+		const rebuilt = buildSessionContext(projected, undefined, undefined, this.#contextBuildOptions);
+		const read = this.#messagesAsRead(rebuilt.messages, projected, model);
+		return antigravityOutgoingReplayBytes(
+			read,
+			model,
+			this.#host.sessionManager.getCwd(),
+			this.#host.agent.state.systemPrompt,
+			this.#host.agent.state.tools,
+			this.#host.sessionManager.getBranchView(),
+			this.#host.messages(),
+		);
+	}
+
+	/**
+	 * Refit the standing snapcompact archive's saved prompts against the messages the next replay
+	 * sends. Those copies of older prompts count against every fresh replay, not only the retry the
+	 * pass that saved them fitted, so a history that grew past the limit can still fit with a smaller
+	 * allowance. A larger allowance never sends fewer bytes, so search for the largest one that fits.
+	 * Saves it and reports whether the entry changed.
+	 */
+	async #refitStandingArchiveToReplayLimit(branchEntries: readonly SessionEntry[]): Promise<boolean> {
+		const model = this.#model;
+		if (model?.api !== "antigravity-acp") return false;
+		const entry = getLatestCompactionEntry(branchEntries);
+		if (!entry || !snapcompact.getPreservedArchive(entry.preserveData)) return false;
+		const configured = cfgCompactionV2RetainedMessageBudget.get(this.#host.settings);
+		const saved = entry.preserveData?.[RETAINED_PROMPT_BUDGET_KEY];
+		const current = typeof saved === "number" && Number.isFinite(saved) ? Math.min(saved, configured) : configured;
+		const fits = (budget: number) =>
+			this.#standingArchiveReplayBytes(branchEntries, entry, budget, model) <= REPLAY_TEXT_LIMIT;
+		if (fits(current)) return false;
+		if (!fits(0)) return false;
+		let low = 0;
+		let high = current;
+		while (high - low > 1) {
+			const mid = Math.floor((low + high) / 2);
+			if (fits(mid)) low = mid;
+			else high = mid;
+		}
+		entry.preserveData = { ...entry.preserveData, [RETAINED_PROMPT_BUDGET_KEY]: low };
+		await this.#host.sessionManager.rewriteEntries();
+		const sessionContext = this.#host.buildDisplaySessionContext();
+		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
+		this.#host.rebaseAfterCompaction();
+		return true;
 	}
 
 	#snapcompactExceedsReplayLimit(
@@ -6193,7 +6262,17 @@ export class SessionMaintenance {
 		const model = this.#model;
 		if (!model) return true;
 		if (!this.contextFitsModel(model)) return false;
-		if (model.api !== "antigravity-acp") return true;
+		return !this.#antigravityReplayOverLimit();
+	}
+
+	/**
+	 * Whether the retry's Antigravity CLI replay still exceeds the byte limit. Ordinary shake protects
+	 * the recent results that would have to go to get under it, so this is what can still block a
+	 * retry after a shake freed something.
+	 */
+	#antigravityReplayOverLimit(): boolean {
+		const model = this.#model;
+		if (model?.api !== "antigravity-acp") return false;
 		const messages = this.#host.messages();
 		let end = messages.length;
 		while (end > 0) {
@@ -6207,8 +6286,9 @@ export class SessionMaintenance {
 				model,
 				this.#host.sessionManager.getCwd(),
 				this.#host.agent.state.systemPrompt,
+				this.#host.agent.state.tools,
 				this.#host.sessionManager.getBranchView(),
-			) <= REPLAY_TEXT_LIMIT
+			) > REPLAY_TEXT_LIMIT
 		);
 	}
 
@@ -7566,6 +7646,22 @@ export class SessionMaintenance {
 				this.#tokenizer,
 				messages => convertMessagesForReplay(messages, this.#model),
 			);
+			// A standing snapcompact archive's saved prompts count against every fresh replay, not only
+			// the retry the pass that saved them fitted. Refit them against the current messages, then
+			// retry if the replay fits, instead of giving up on a conversation recovery can still send.
+			if (!preparation && willRetry && this.#model?.api === "antigravity-acp") {
+				if (await this.#refitStandingArchiveToReplayLimit(pathEntriesForCompaction)) {
+					pathEntriesForCompaction = this.#host.sessionManager.getModelBranch();
+					if (this.#compactionCreatedRetryFit()) {
+						await emitAuto(
+							{ type: "auto_compaction_end", action, result: undefined, aborted: false, willRetry: true },
+							options.detachPostCommit === true,
+						);
+						this.#host.scheduleAgentContinue({ source: "compaction-retry", delayMs: 100, generation });
+						return { continuationScheduled: true, historyRewritten: true };
+					}
+				}
+			}
 			if (!preparation) {
 				// prepareCompaction found nothing to summarize because the kept region
 				// is a single oversized recent turn — findCutPoint never cuts inside a
@@ -8528,10 +8624,21 @@ export class SessionMaintenance {
 			// here turned recoverable overflows into manual dead-ends (#3412 review),
 			// so use the looser fit budget.
 			retryFits = this.#compactionCreatedRetryFit();
+			if (!retryFits && this.#model?.api === "antigravity-acp") {
+				// Saved copies of older prompts beside a standing archive count against every fresh replay,
+				// not only the retry the pass that saved them fitted. Shrinking that allowance costs nothing
+				// the conversation can still reach, so try it before a rescue that offloads recent output.
+				if (await this.#refitStandingArchiveToReplayLimit(this.#host.sessionManager.getModelBranch())) {
+					rescueRan = true;
+					retryFits = this.#compactionCreatedRetryFit();
+				}
+			}
 			if (!retryFits) {
 				rescueRan = true;
 				retryFits = await this.#rescueCompactionDeadEnd(autoCompactionSignal, {
-					skipElide: args.fallbackFromShake,
+					// A shake that ran first protected the recent results; the byte limit needs the rescue
+					// that reaches inside that window, so it still runs once when the byte check is what fails.
+					skipElide: args.fallbackFromShake && !this.#antigravityReplayOverLimit(),
 					hasProgress: () => this.#compactionCreatedRetryFit(),
 				});
 			}
@@ -8891,6 +8998,7 @@ export class SessionMaintenance {
 						model,
 						this.#host.sessionManager.getCwd(),
 						this.#host.agent.state.systemPrompt,
+						this.#host.agent.state.tools,
 						this.#host.sessionManager.getBranchView(),
 					) > REPLAY_TEXT_LIMIT;
 			}
