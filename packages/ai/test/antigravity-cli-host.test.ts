@@ -565,14 +565,19 @@ it("reports a rejected agy sign-in as a retryable 401", async () => {
 });
 
 describe("AgyHost managed binary resolution", () => {
-	it("does not let a slow managed install trip the ACP setup deadline", async () => {
+	it("keeps a slow managed install outside the ACP setup deadline", async () => {
 		const harness = new Harness();
+		const startupTimeoutMs = 20;
 		const release = Promise.withResolvers<string>();
+		let resolving = false;
 		let binary: string | undefined;
 		const host = new AgyHost({
-			startupTimeoutMs: 20,
+			startupTimeoutMs,
 			schedule: harness.schedule,
-			resolveBinary: () => release.promise,
+			resolveBinary: () => {
+				resolving = true;
+				return release.promise;
+			},
 			startTransport: options => {
 				binary = options.binary;
 				return harness.startTransport(options);
@@ -582,14 +587,22 @@ describe("AgyHost managed binary resolution", () => {
 			const stream = new AssistantMessageEventStream();
 			const writer = new StepWriter(model, stream);
 			const step = host.step(model, { messages: [user("hi")] }, { geminiDir: harness.geminiDir }, writer);
-			await Bun.sleep(50);
-			expect(stream.hasPendingLocalWork).toBe(true);
+			// An assertion below can fail while the step is still pending; keep its rejection observed.
+			void step.catch(() => undefined);
+			for (let round = 0; round < 20 && !resolving && harness.transports.length === 0; round++) await Bun.sleep(0);
+			expect(resolving).toBe(true);
 			expect(harness.transports).toHaveLength(0);
+			// The setup deadline must not be running while the download is pending: a host
+			// that armed it around the install would reject the step before spawning agy.
+			expect(harness.timers.filter(timer => timer.delayMs === startupTimeoutMs && !timer.cancelled)).toEqual([]);
+			expect(stream.hasPendingLocalWork).toBe(true);
 			release.resolve("agy-downloaded");
 			await step;
 			expect(binary).toBe("agy-downloaded");
 			expect(stream.hasPendingLocalWork).toBe(false);
 			expect(writer.output.stopReason).toBe("stop");
+			// It is still armed for spawning and initializing the CLI.
+			expect(harness.timers.some(timer => timer.delayMs === startupTimeoutMs)).toBe(true);
 		} finally {
 			host.close();
 			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
