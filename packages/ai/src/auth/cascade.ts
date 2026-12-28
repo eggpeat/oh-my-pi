@@ -331,7 +331,7 @@ export class KeyCascade implements KeysApi {
 				});
 			}
 			if (getApiKey) return this.#encodeOAuthKey(getApiKey, oauthSelection.credential);
-			if (authPolicyFor(provider)?.apiKeyFormat === "structured") {
+			if (provider === "antigravity-cli") {
 				return formatStructuredOAuthApiKey(oauthSelection.credential);
 			}
 			return oauthSelection.credential.access;
