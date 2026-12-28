@@ -245,6 +245,63 @@ describe("AgentSession prompt-cache status", () => {
 		expect(sm.getLeafId()).toBe(toolResultId);
 		expectStatus(readAt + SHORT_TTL_MS - 1, { state: "warm", touchedAt: readAt });
 		expectStatus(readAt + SHORT_TTL_MS, expired(readAt + SHORT_TTL_MS));
+
+		// Another off-branch record rebuilds the branch view: the side turn still counts.
+		sm.appendModelUsage(
+			{
+				purpose: "title",
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage: usage({}),
+				stopReason: "stop",
+			},
+			{ sessionId: sm.getSessionId(), parentId: replyId },
+		);
+		expectStatus(readAt + SHORT_TTL_MS - 1, { state: "warm", touchedAt: readAt });
+	});
+
+	it("counts off-branch side turns after switching to a new session", async () => {
+		session.setCacheWarmingMode("off");
+		const recordOffBranchSideTurn = () => {
+			const sm = session.sessionManager;
+			const sentAt = Date.now();
+			const replyId = append(usage({ cacheWrite: 50_000 }));
+			vi.advanceTimersByTime(200_000);
+			sm.appendMessage({
+				role: "toolResult",
+				toolCallId: "call-1",
+				toolName: "read",
+				content: [{ type: "text", text: "ok" }],
+				isError: false,
+				timestamp: Date.now(),
+			});
+			const readAt = Date.now();
+			sm.appendModelUsage(
+				{
+					purpose: "recap",
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+					usage: usage({ cacheRead: 50_000 }),
+					stopReason: "stop",
+					conversationReadAt: readAt,
+				},
+				{ sessionId: sm.getSessionId(), parentId: replyId },
+			);
+			return { readAt, sentAt };
+		};
+
+		// The first session's scan reaches past the entries of the next session.
+		for (let i = 0; i < 5; i++) user();
+		const first = recordOffBranchSideTurn();
+		expectStatus(first.readAt + SHORT_TTL_MS - 1, { state: "warm", touchedAt: first.readAt });
+
+		await session.sessionManager.newSession();
+		const second = recordOffBranchSideTurn();
+		expectStatus(second.sentAt + SHORT_TTL_MS, { state: "warm", touchedAt: second.readAt });
+		expectStatus(second.readAt + SHORT_TTL_MS - 1, { state: "warm", touchedAt: second.readAt });
+		expectStatus(second.readAt + SHORT_TTL_MS, expired(second.readAt + SHORT_TTL_MS));
 	});
 
 	describe("for a request this process sent", () => {

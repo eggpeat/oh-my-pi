@@ -1089,7 +1089,9 @@ interface BranchPromptCacheScan {
 	 * moves the leaf or transfers across a branch switch or compaction.
 	 */
 	sideTurnReceipts: Map<string, ModelUsageEntry[]>;
-	/** Entries of {@link SessionManager.getEntriesView} already considered for {@link sideTurnReceipts}. */
+	/** The `SessionManager.getEntriesView()` array `sideTurnReceipts` and `receiptsScanned` belong to. */
+	entries: readonly SessionEntry[];
+	/** Entries of `entries` already considered for {@link sideTurnReceipts}. */
 	receiptsScanned: number;
 }
 
@@ -1125,10 +1127,11 @@ function foldConversationRead(scan: BranchPromptCacheScan, entry: ModelUsageEntr
 /** Folds `scan.branch`'s unscanned entries into what the newest reply that read or wrote the prompt cache left. */
 function scanBranchPromptCache(scan: BranchPromptCacheScan): void {
 	const { branch } = scan;
+	// Kept in the map: a new branch array re-folds the whole branch from scratch
+	// into fresh observations, and must fold these receipts again.
 	const foldSideTurns = (entry: SessionEntry): void => {
 		const receipts = scan.sideTurnReceipts.get(entry.id);
 		if (!receipts) return;
-		scan.sideTurnReceipts.delete(entry.id);
 		for (const receipt of receipts) foldConversationRead(scan, receipt);
 	};
 	for (let index = scan.scanned; index < branch.length; index++) {
@@ -8188,20 +8191,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#branchPromptCacheScanned(): BranchPromptCacheScan {
 		const branch = this.sessionManager.getBranchView();
 		let scan = this.#branchPromptCacheScan;
-		if (scan?.branch !== branch) {
+		const entries = this.sessionManager.getEntriesView();
+		if (scan?.branch !== branch || scan.entries !== entries) {
+			// Carry receipts only for the same journal array; a new, switched or
+			// rolled-back session hands out a new array and must scan from 0.
+			const keepReceipts = scan?.entries === entries ? scan : undefined;
 			scan = {
 				branch,
 				scanned: 0,
 				observation: undefined,
 				byModel: new Map(),
 				lastReply: undefined,
-				// A new branch array may follow an off-branch append; carry the
-				// receipts not yet folded and only consider newly appended entries.
-				sideTurnReceipts: scan?.sideTurnReceipts ?? new Map(),
-				receiptsScanned: scan?.receiptsScanned ?? 0,
+				sideTurnReceipts: keepReceipts?.sideTurnReceipts ?? new Map(),
+				entries,
+				receiptsScanned: keepReceipts?.receiptsScanned ?? 0,
 			};
 			this.#branchPromptCacheScan = scan;
-			this.#collectOffBranchSideTurnReceipts(scan, branch);
+			this.#collectOffBranchSideTurnReceipts(scan, branch, entries);
 		}
 		if (scan.scanned < branch.length) scanBranchPromptCache(scan);
 		return scan;
@@ -8215,8 +8221,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * against the prefix they read, without moving the leaf. Receipts that
 	 * already sit on the branch are folded by the scan itself.
 	 */
-	#collectOffBranchSideTurnReceipts(scan: BranchPromptCacheScan, branch: readonly SessionEntry[]): void {
-		const entries = this.sessionManager.getEntriesView();
+	#collectOffBranchSideTurnReceipts(
+		scan: BranchPromptCacheScan,
+		branch: readonly SessionEntry[],
+		entries: readonly SessionEntry[],
+	): void {
 		const onBranch = new Set<string>();
 		for (const entry of branch) onBranch.add(entry.id);
 		for (let index = scan.receiptsScanned; index < entries.length; index++) {
