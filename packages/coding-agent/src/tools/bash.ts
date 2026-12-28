@@ -2018,25 +2018,15 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		if (earlier) await earlier;
 
 		// Extract a leading `cd <path> && ...` / `cd <path>; ...` into the working
-		// directory. The scanner captures only a single path token and defers to the
-		// shell for anything else (redirects, extra args, shell expansion), so it
-		// never absorbs shell syntax like `cd /tmp 2>/dev/null && ...`. `&&` always
-		// hoists: a missing directory fails early, as the shell would short-circuit.
-		// `;` runs the rest even when `cd` fails, so it hoists only onto an existing
-		// host directory; anything else (URL targets included) stays with the shell.
+		// directory only when the target resolves to an existing directory. The
+		// scanner captures only a single path token and defers to the shell for
+		// anything else (redirects, extra args, shell expansion), so it never
+		// absorbs shell syntax like `cd /tmp 2>/dev/null && ...`. Keeping missing
+		// or non-directory targets in the command lets the shell evaluate `&&`,
+		// `||`, `;`, and later lines natively. `;` hoists only host directories;
+		// `&&` also hoists internal URLs that stat as directories.
 		// The target is a shell path: `/` is the filesystem root.
-		let cwd: string | undefined;
 		const cd = extractLeadingCdTarget(command);
-		const virtualTarget = cd !== null && InternalUrlRouter.instance().canHandle(cd.path);
-		const semicolonDirectory =
-			cd?.separator === ";" &&
-			!virtualTarget &&
-			(await fs.promises.stat(resolveShellDirectory(cd.path, this.session.cwd)).catch(() => null))?.isDirectory();
-		if (cd && (cd.separator === "&&" || semicolonDirectory === true)) {
-			cwd = cd.path;
-			command = cd.rest;
-			if (cd.separator === ";") ran.cdSeparator = ";";
-		}
 		const sanitizeOutput = ctx?.toolSecrets?.sanitizeText;
 		const name = blankToUndefined(rawName);
 		const maxTimeout = cfgToolsMaxTimeout.get(this.session.settings);
@@ -2080,12 +2070,61 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const interception = bashInterception(
 			this.session.settings,
 			rawCommand,
-			command,
+			cd?.rest ?? command,
 			name,
 			ctx?.toolNames ?? [],
 			toolCommands,
 		);
 		if (interception) throw new ToolError(interception);
+
+		// URL paths resolve through the embedded shell's filesystem, within the
+		// tier this command was approved at. A URL cwd stays a URL: only that
+		// filesystem can enter it, so a service's or pty command's shell process
+		// starts on the host and enters it.
+		const approval = this.approval({ command: rawCommand }, undefined, { prompts: false });
+		const approvalTier = typeof approval === "string" ? approval : approval.tier;
+		const router = InternalUrlRouter.instance();
+		let cwd: string | undefined;
+		let virtualCwd: string | undefined;
+		let commandCwd = this.session.cwd;
+		if (cd) {
+			if (router.canHandle(cd.path)) {
+				if (cd.separator === "&&") {
+					const normalized = router.normalize(cd.path);
+					const cwdStat = await this.#urlFilesystem(signal, { tier: approvalTier })
+						.stat(normalized)
+						.catch((err: unknown) => {
+							if (
+								err instanceof UrlFsError &&
+								(err.code === "ENOENT" ||
+									err.code === "ENOTDIR" ||
+									err.code === "ENAMETOOLONG" ||
+									err.code === "EINVAL")
+							) {
+								return null;
+							}
+							throw new ToolError(
+								`Working directory ${normalized} is unavailable: ${err instanceof Error ? err.message : String(err)}`,
+							);
+						});
+					if (cwdStat?.type === "directory" && cwdStat.absent !== true) {
+						cwd = cd.path;
+						virtualCwd = normalized;
+						commandCwd = normalized;
+						command = cd.rest;
+					}
+				}
+			} else {
+				const targetCwd = resolveShellDirectory(cd.path, this.session.cwd);
+				const isDirectory = (await fs.promises.stat(targetCwd).catch(() => null))?.isDirectory();
+				if (isDirectory === true) {
+					cwd = cd.path;
+					commandCwd = targetCwd;
+					command = cd.rest;
+					if (cd.separator === ";") ran.cdSeparator = ";";
+				}
+			}
+		}
 		// Tool commands and `o2ctl` exist only in the embedded shell: a line naming one never leaves it,
 		// and neither a pty's terminal nor a service's own shell process can run it.
 		const invokedCommand = invokedToolCommand(command, new Set([...toolCommands, O2CTL_COMMAND]));
@@ -2133,32 +2172,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// instead of the cached pre-mutation snapshot.
 		invalidateGithubCacheForBashCommand(command);
 
-		// URL paths resolve through the embedded shell's filesystem, within the
-		// tier this command was approved at. A URL cwd stays a URL: only that
-		// filesystem can enter it, so a service's or pty command's shell process
-		// starts on the host and enters it.
-		const approval = this.approval({ command: rawCommand }, undefined, { prompts: false });
-		const approvalTier = typeof approval === "string" ? approval : approval.tier;
-		const router = InternalUrlRouter.instance();
-		const virtualCwd = cwd && router.canHandle(cwd) ? router.normalize(cwd) : undefined;
-		const commandCwd = virtualCwd ?? (cwd ? resolveShellDirectory(cwd, this.session.cwd) : this.session.cwd);
-		if (cwd) ran.cwd = commandCwd;
-		// Where a process for this command starts: a URL directory has none of its own.
-		const hostCwd = virtualCwd === undefined ? commandCwd : this.session.cwd;
-		if (virtualCwd !== undefined) {
-			const cwdStat = await this.#urlFilesystem(signal, { tier: approvalTier })
-				.stat(virtualCwd)
-				.catch((err: unknown) => {
-					if (err instanceof UrlFsError && err.code === "ENOENT") {
-						throw new ToolError(`Working directory does not exist: ${virtualCwd}`);
-					}
-					throw new ToolError(
-						`Working directory ${virtualCwd} is unavailable: ${err instanceof Error ? err.message : String(err)}`,
-					);
-				});
-			if (cwdStat.type !== "directory") {
-				throw new ToolError(`Working directory is not a directory: ${virtualCwd}`);
-			}
+		if (cwd) {
+			ran.cwd = commandCwd;
 		} else {
 			let cwdStat: fs.Stats;
 			try {
@@ -2173,6 +2188,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				throw new ToolError(`Working directory is not a directory: ${commandCwd}`);
 			}
 		}
+		// Where a process for this command starts: a URL directory has none of its own.
+		const hostCwd = virtualCwd === undefined ? commandCwd : this.session.cwd;
 
 		if (name !== undefined) {
 			// The service is the session's shell as a process of its own: it starts from this

@@ -306,7 +306,7 @@ Choose the setting by the desired outcome:
 - Input validation:
   - An explicitly unbounded unnamed command in a strict worker scope is refused before execution unless a positive administrator cap supplies a deadline.
   - invalid `notify` regex -> `ToolError("Invalid notify regex: ...")`; a session that cannot take the notices (advisors, SDK tool sessions without `openAsyncNotify` for jobs or `queueServiceNotify` for services) -> `ToolError("notify is unavailable in this session.")`. Neither starts the command.
-  - missing/bad hoisted `cd` directory -> `ToolError("Working directory does not exist: ...")` or `ToolError("Working directory is not a directory: ...")`.
+  - missing/bad session cwd -> `ToolError("Working directory does not exist: ...")` or `ToolError("Working directory is not a directory: ...")`.
 - Interceptor:
   - matched command -> `ToolError` with `Blocked: <rule.message>` and the original command.
   - invalid interceptor regexes are silently skipped by `compileRules()`.

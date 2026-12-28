@@ -1604,6 +1604,37 @@ describe("Coding Agent Tools", () => {
 			expect(getTextOutput(result)).toContain("still-executed");
 			expect(result.details?.cwd).toBeUndefined();
 		});
+
+		it("hoists a leading `cd <dir> &&` into cwd only when the target is an existing directory", async () => {
+			put("existing-dir/");
+			put("plain-file.txt", "not a directory\n");
+			const executeBash = vi.spyOn(bashExecutor, "executeBash");
+
+			const hoistedResult = await bashTool.execute("bash", { command: "cd existing-dir && pwd" });
+			const [hoisted, options] = executeBash.mock.calls[0]!;
+			expect(hoisted).toBe("pwd");
+			expect(options?.cwd).toBe(path.join(testDir, "existing-dir"));
+			expect(hoistedResult.details?.cwd).toBe(path.join(testDir, "existing-dir"));
+			expect(hoistedResult.details?.cdSeparator).toBeUndefined();
+
+			const unhoistedCases = [
+				{ command: "cd does-not-exist && echo ok || echo fallback", expected: "fallback", absent: "ok" },
+				{ command: "cd does-not-exist && echo ok; echo after", expected: "after", absent: "ok" },
+				{ command: "cd does-not-exist && echo ok\necho next-line", expected: "next-line", absent: "ok" },
+				{ command: "cd plain-file.txt && echo ok || echo fallback", expected: "fallback", absent: "ok" },
+				{ command: "cd skill://does-not-exist && echo ok || echo fallback", expected: "fallback", absent: "ok" },
+			];
+			for (let i = 0; i < unhoistedCases.length; i++) {
+				const { command, expected, absent } = unhoistedCases[i]!;
+				const result = await bashTool.execute("bash", { command });
+				expect(executeBash.mock.calls[i + 1]![0]).toBe(command);
+				expect(result.isError).toBeUndefined();
+				expect(result.details?.cwd).toBeUndefined();
+				const stdout = getTextOutput(result);
+				expect(stdout).toContain(expected);
+				expect(stdout).not.toMatch(new RegExp(`^${absent}$`, "m"));
+			}
+		});
 	});
 
 	describe("search tool", () => {

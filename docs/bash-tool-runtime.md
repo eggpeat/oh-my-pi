@@ -85,7 +85,7 @@ Named-service calls omit the rules whose suggested tool is `bash`, so service co
 
 ## 3) CWD validation and timeout resolution
 
-A hoisted host `cd` target is resolved relative to session cwd and validated via filesystem `stat`. A recognized internal-URL target is normalized and validated through `InternalUrlFilesystem`; the embedded shell enters it, and a service's or pty command's shell process starts in the session cwd and enters it from there.
+A leading `cd <path>` is hoisted only when it resolves to an existing directory (`;` for host paths only; `&&` for host paths and internal URLs that stat as directories). Missing or non-directory targets stay in the shell so `&&`, `||`, `;`, and later lines evaluate natively. A recognized internal-URL target is normalized and validated through `InternalUrlFilesystem`; the embedded shell enters it, and a service's or pty command's shell process starts in the session cwd and enters it from there. When no `cd` is hoisted, session cwd is validated via filesystem `stat`.
 
 - missing path -> `ToolError("Working directory does not exist: ...")`
 - non-directory -> `ToolError("Working directory is not a directory: ...")`
