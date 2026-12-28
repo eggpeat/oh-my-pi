@@ -9,6 +9,7 @@ import {
 	findInstalledPackageDir,
 	isBareSpecifier,
 	isLocalPathSpecifier,
+	type PackageModuleKind,
 	resolveInstalledPackageModule,
 } from "@oh-my-pi/pi-utils/package-resolution";
 import { collectModuleSourceSpecifiers, stripTypeScriptSyntax } from "./rewrite-imports";
@@ -41,6 +42,7 @@ export class LocalModuleLoader {
 	#linkChain: Promise<void> = Promise.resolve();
 
 	constructor(sessionId: string) {
+		installCompiledPackageResolver();
 		this.#context = vm.createContext(globalThis);
 		this.#sessionTag = Bun.hash(sessionId).toString(16);
 	}
@@ -421,24 +423,75 @@ function resolveImportSpecifier(baseDir: string, source: string, packageRoot: st
 	throw projectError;
 }
 
-function resolveBareSpecifierWithinProject(source: string, baseDir: string): string {
-	let resolved: string;
-	try {
-		resolved = Bun.resolveSync(source, baseDir);
-	} catch (error) {
-		const installed = findInstalledPackageDir(source, baseDir);
-		if (!installed || !String(error).includes("Cannot find package")) throw error;
-		// Bun caches node_modules listings per process: a package installed after this worker
-		// first looked there stays invisible to it until the worker restarts.
-		throw new Error(
-			`${error instanceof Error ? error.message : String(error)}\n${installed} exists on disk but was installed after this JS worker first resolved packages there; rerun the cell with reset: true to load it.`,
-			{ cause: error },
-		);
+let compiledPackageResolverInstalled = false;
+
+/** Directory of a real-filesystem importer, or `undefined` for bundled/virtual importers. */
+function importerBaseDir(importer: string): string | undefined {
+	let filename = importer;
+	if (filename.startsWith("file:")) {
+		try {
+			filename = fileURLToPath(filename);
+		} catch {
+			return undefined;
+		}
 	}
+	const query = filename.indexOf("?");
+	if (query !== -1) filename = filename.slice(0, query);
+	const clean = stripWindowsExtendedLengthPathPrefix(filename);
+	if (!path.isAbsolute(clean) || clean.includes("$bunfs")) return undefined;
+	return path.dirname(clean);
+}
+
+/**
+ * In a compiled binary Bun's resolver only finds `<pkg>/index.js` for bare
+ * specifiers imported from the real filesystem and ignores `exports`/`main`
+ * (Bun #1763). Register one runtime hook per realm so transitive `import` and
+ * `require` calls from real filesystem importers inside external packages also
+ * resolve from the requesting file's installed manifests.
+ */
+function installCompiledPackageResolver(): void {
+	if (compiledPackageResolverInstalled || !isCompiledBinary()) return;
+	compiledPackageResolverInstalled = true;
+	Bun.plugin({
+		name: "omp:eval-js-package-entry",
+		setup(build) {
+			build.onResolve({ filter: /^[^./\\]/ }, args => {
+				if (!isBareSpecifier(args.path)) return undefined;
+				const baseDir = importerBaseDir(args.importer);
+				if (!baseDir) return undefined;
+				const kind: PackageModuleKind =
+					args.kind === "require-call" || args.kind === "require-resolve" ? "require" : "import";
+				const resolved = resolveInstalledPackageModule(args.path, baseDir, kind);
+				return resolved ? { path: resolved } : undefined;
+			});
+		},
+	});
+}
+
+function resolveBareSpecifierWithinProject(source: string, baseDir: string): string {
 	// A compiled binary's resolver only finds `<pkg>/index.js` for bare specifiers on the real
-	// filesystem (Bun #1763): prefer the entry the installed manifest declares.
-	if (isCompiledBinary()) {
-		resolved = resolveInstalledPackageModule(source, baseDir, "import") ?? resolved;
+	// filesystem (Bun #1763): consult the installed manifest before Bun's resolver.
+	const compiled = isCompiledBinary();
+	let resolved: string | undefined = compiled ? resolveInstalledPackageModule(source, baseDir, "import") : undefined;
+	if (resolved === undefined) {
+		try {
+			resolved = Bun.resolveSync(source, baseDir);
+		} catch (error) {
+			// Source runs retry the manifest after Bun's cached node_modules listing misses;
+			// compiled runs already consulted the manifest and gain nothing from a reset.
+			const missingPackage = String(error).includes("Cannot find package");
+			if (!compiled && missingPackage) resolved = resolveInstalledPackageModule(source, baseDir, "import");
+			if (resolved === undefined) {
+				const installed = !compiled && missingPackage ? findInstalledPackageDir(source, baseDir) : undefined;
+				if (!installed) throw error;
+				// Bun caches node_modules listings per process: a package installed after this worker
+				// first looked there stays invisible to it until the worker restarts.
+				throw new Error(
+					`${error instanceof Error ? error.message : String(error)}\n${installed} exists on disk but was installed after this JS worker first resolved packages there; rerun the cell with reset: true to load it.`,
+					{ cause: error },
+				);
+			}
+		}
 	}
 	if (!path.isAbsolute(resolved)) {
 		throw new Error(
