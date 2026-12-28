@@ -127,7 +127,9 @@ natives_pkg_backup="$WORK_DIR/natives-package.json.orig"
 cp "$ROOT_DIR/packages/natives/package.json" "$natives_pkg_backup"
 core_rc=0
 {
-   bun -e 'import { prepareNativeCorePackage } from "./scripts/ci-release-publish.ts"; await prepareNativeCorePackage("packages/natives", true);' &&
+   # buildWasm: false keeps this topology smoke fast; release builds the wasm
+   # artifact itself (ci-release-publish.ts) and the pack guard checks it.
+   bun -e 'import { prepareNativeCorePackage } from "./scripts/ci-release-publish.ts"; await prepareNativeCorePackage("packages/natives", true, { buildWasm: false });' &&
       (cd "$ROOT_DIR/packages/natives" && bun pm pack --destination "$TARBALL_DIR" --quiet >/dev/null)
 } || core_rc=$?
 cp "$natives_pkg_backup" "$ROOT_DIR/packages/natives/package.json"
