@@ -213,6 +213,40 @@ describe("AgentSession prompt-cache status", () => {
 		expectStatus(sentAt + SHORT_TTL_MS, expired(sentAt + SHORT_TTL_MS));
 	});
 
+	it("counts a side turn that settles after the live branch advances past its initiating leaf", () => {
+		session.setCacheWarmingMode("off");
+		const replyId = append(usage({ cacheWrite: 50_000 }));
+		vi.advanceTimersByTime(200_000);
+		// The side turn started from the cached reply; a tool result then advanced the leaf.
+		const sm = session.sessionManager;
+		const owner = { sessionId: sm.getSessionId(), parentId: replyId };
+		const toolResultId = sm.appendMessage({
+			role: "toolResult",
+			toolCallId: "call-1",
+			toolName: "read",
+			content: [{ type: "text", text: "ok" }],
+			isError: false,
+			timestamp: Date.now(),
+		});
+		// It settles as a sibling of the tool result, not on the active branch.
+		const readAt = Date.now();
+		sm.appendModelUsage(
+			{
+				purpose: "recap",
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage: usage({ cacheRead: 50_000 }),
+				stopReason: "stop",
+				conversationReadAt: readAt,
+			},
+			owner,
+		);
+		expect(sm.getLeafId()).toBe(toolResultId);
+		expectStatus(readAt + SHORT_TTL_MS - 1, { state: "warm", touchedAt: readAt });
+		expectStatus(readAt + SHORT_TTL_MS, expired(readAt + SHORT_TTL_MS));
+	});
+
 	describe("for a request this process sent", () => {
 		const opus = () => getBundledModel("anthropic", "claude-opus-4-5") as Model;
 		// Tool specs reach the wire only when a head is committed.
