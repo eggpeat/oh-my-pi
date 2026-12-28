@@ -581,9 +581,11 @@ export interface AntigravityCliModelManagerConfig {
  * to those advertised efforts.
  */
 export function mapAntigravityCliRoster(advertised: readonly string[]): ModelSpec<"antigravity-acp">[] {
-	const bundledChat = getBundledModels("antigravity-cli").filter(
-		model => model.api === "antigravity-acp" && modelKind(model) === "chat",
+	const bundled = getBundledModels("antigravity-cli").filter(
+		model => model.api === "antigravity-acp",
 	) as Model<"antigravity-acp">[];
+	const bundledChat = bundled.filter(model => modelKind(model) === "chat");
+	const bundledNonChat = bundled.filter(model => modelKind(model) !== "chat");
 	const byId = new Map<string, Model<"antigravity-acp">>(bundledChat.map(model => [model.id, model]));
 	const bareIds = new Set<string>();
 	const advertisedEfforts = new Map<string, Set<Effort>>();
@@ -625,7 +627,50 @@ export function mapAntigravityCliRoster(advertised: readonly string[]): ModelSpe
 		}
 		specs.push(spec);
 	}
+	// Keep non-chat rows (e.g. image generation) in the resolved catalog so a
+	// checked empty chat roster stays non-empty and is cached as authoritative
+	// instead of reverting to bundled chat models on the next lookup.
+	for (const model of bundledNonChat) specs.push(toModelSpec(model));
 	return specs;
+}
+
+/**
+ * Union per-account Antigravity CLI catalogs, preserving `accountAccess` tags
+ * and combining effort ladders when accounts expose different effort variants
+ * of the same model.
+ */
+function unionAntigravityCliCatalogs(
+	catalogs: readonly (readonly ModelSpec<"antigravity-acp">[])[],
+): ModelSpec<"antigravity-acp">[] {
+	const merged = unionAccountCatalogs(catalogs);
+	if (catalogs.length <= 1) return merged;
+	const bundledById = new Map(getBundledModels("antigravity-cli").map(model => [model.id, model]));
+	const effortsById = new Map<string, Set<Effort>>();
+	for (const catalog of catalogs) {
+		for (const model of catalog) {
+			if (!model.thinking?.efforts.length) continue;
+			let efforts = effortsById.get(model.id);
+			if (!efforts) {
+				efforts = new Set();
+				effortsById.set(model.id, efforts);
+			}
+			for (const effort of model.thinking.efforts) efforts.add(effort);
+		}
+	}
+	return merged.map(model => {
+		const efforts = effortsById.get(model.id);
+		if (!model.thinking || !efforts || efforts.size === model.thinking.efforts.length) return model;
+		const bundled = bundledById.get(model.id)?.thinking;
+		const ordered = bundled
+			? [
+					...bundled.efforts.filter(effort => efforts.has(effort)),
+					...[...efforts].filter(effort => !bundled.efforts.includes(effort)),
+				]
+			: [...efforts];
+		const defaultLevel =
+			bundled?.defaultLevel && ordered.includes(bundled.defaultLevel) ? bundled.defaultLevel : ordered[0];
+		return { ...model, thinking: { ...model.thinking, efforts: ordered, defaultLevel } };
+	});
 }
 
 export function antigravityCliModelManagerOptions(
@@ -655,11 +700,15 @@ export function antigravityCliModelManagerOptions(
 							const accountKey = accounts[i].accountKey;
 							catalogs.push(
 								tagAccess && accountKey !== undefined
-									? models.map(model => ({ ...model, accountAccess: { [accountKey]: {} } }))
+									? models.map(model =>
+											modelKind(model) === "chat"
+												? { ...model, accountAccess: { [accountKey]: {} } }
+												: model,
+										)
 									: models,
 							);
 						}
-						return unionAccountCatalogs(catalogs);
+						return unionAntigravityCliCatalogs(catalogs);
 					},
 				}
 			: apiKey && listModels
