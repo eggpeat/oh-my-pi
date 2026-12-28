@@ -16,7 +16,7 @@ import { TOOL_TIMEOUTS } from "../../tools/tool-timeouts";
 /** Daemon unit kind and `call` module name. */
 export const LSP_MODULE_KIND = "lsp";
 /** `lsp` module protocol version advertised in the daemon's caps. */
-export const LSP_MODULE_VERSION = 1;
+export const LSP_MODULE_VERSION = 2;
 
 /** Hard ceiling for a cold LSP handshake, including callers with no deadline. */
 export const LSP_STARTUP_MAX_MS = TOOL_TIMEOUTS.lsp.max * 1_000;
@@ -84,8 +84,10 @@ export interface LspServerParams {
 	command: string;
 	/** Arguments passed verbatim to the executable. */
 	args: string[];
-	/** Workspace root the server runs in; part of the server identity key. */
+	/** Workspace root announced to the server; part of the server identity key. */
 	cwd: string;
+	/** Process directory when it differs from `cwd`; part of the server identity key. */
+	spawnCwd?: string;
 	/** Environment overlay the client applies on top of its own env for the spawn. */
 	env?: Record<string, string>;
 	/**
@@ -115,7 +117,7 @@ export interface LspAcquireResult {
 }
 
 /** Identity inputs besides `command`; {@link LspIdentitySplit} names those that differ. */
-export type LspIdentityField = "args" | "cwd" | "env" | "initializationOptions";
+export type LspIdentityField = "args" | "cwd" | "spawnCwd" | "env" | "initializationOptions";
 
 /**
  * Why a server got a new identity while units of the same command already run in
@@ -137,6 +139,7 @@ export function diffServerIdentity(a: LspServerParams, b: LspServerParams): Pick
 	const keys: string[] = [];
 	if (stableStringifyJson(a.args) !== stableStringifyJson(b.args)) fields.push("args");
 	if (a.cwd !== b.cwd) fields.push("cwd");
+	if ((a.spawnCwd ?? a.cwd) !== (b.spawnCwd ?? b.cwd)) fields.push("spawnCwd");
 	for (const field of ["env", "initializationOptions"] as const) {
 		const before = keys.length;
 		diffKeyPaths(a[field] ?? {}, b[field] ?? {}, field, keys);
@@ -169,8 +172,9 @@ export function lspInstanceKey(identity: string, index: number): string {
  * Server identity key.
  *
  * Every input that changes what the spawned process actually *is* belongs in
- * this key: the module spawns `[command, ...args]` in `cwd` with the client's
- * env plus `env`, so two clients that agree on command and cwd but differ in
+ * this key: the module spawns `[command, ...args]` in `spawnCwd ?? cwd` (announcing
+ * `cwd` as the workspace root) with the client's env plus `env`, so two clients
+ * that agree on command and workspace root but launch elsewhere or differ in
  * args or env are not interchangeable. Keying on command and cwd alone let
  * an idle server started with one argument set be handed to a client that
  * asked for another, silently serving the wrong configuration from a process
@@ -194,6 +198,7 @@ export function muxServerKey(params: LspServerParams): string {
 		params.command,
 		params.args,
 		params.cwd,
+		params.spawnCwd ?? params.cwd,
 		params.env ?? {},
 		params.initializationOptions ?? {},
 	]);

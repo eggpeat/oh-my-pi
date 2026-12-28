@@ -7,7 +7,7 @@
 import * as path from "node:path";
 import { grep, type GrepMatch } from "@oh-my-pi/pi-natives";
 import { formatPathRelativeToCwd } from "../tools/path-utils";
-import { foreignCheckout, realPathOf } from "./client";
+import { clientRoot, foreignCheckout, realPathOf } from "./client";
 import type { Location, LspClient } from "./types";
 import { uriToFile } from "./uri";
 import { readLocationContext } from "./utils";
@@ -37,7 +37,7 @@ export async function missingOccurrencesNote(
 	const ext = path.extname(filePath);
 	if (!ext || !/^[\w$]+$/.test(name)) return undefined;
 	const checkout = await foreignCheckout(client, filePath);
-	const root = checkout ?? client.cwd;
+	const root = checkout ?? clientRoot(client);
 	let matches: GrepMatch[];
 	try {
 		const result = await grep({
