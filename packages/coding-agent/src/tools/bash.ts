@@ -849,6 +849,56 @@ class ToolCommandRecorder {
 }
 
 /**
+ * Whether the remainder after a leading `cd <path> &&` is a plain single-line
+ * `&&` chain (no unquoted `||`, `;`, line break, or standalone `&`).
+ */
+function isPlainAndChain(rest: string): boolean {
+	if (rest.length === 0) return false;
+	let inSingle = false;
+	let inDouble = false;
+	for (let i = 0; i < rest.length; i++) {
+		const ch = rest[i];
+		if (inSingle) {
+			if (ch === "'") inSingle = false;
+			continue;
+		}
+		if (inDouble) {
+			if (ch === "\\" && i + 1 < rest.length) {
+				i++;
+				continue;
+			}
+			if (ch === '"') inDouble = false;
+			continue;
+		}
+		if (ch === "'") {
+			inSingle = true;
+			continue;
+		}
+		if (ch === '"') {
+			inDouble = true;
+			continue;
+		}
+		if (ch === "\\") {
+			// A line continuation crosses a line break; keep base hoisting.
+			if (i + 1 >= rest.length || rest[i + 1] === "\n" || rest[i + 1] === "\r") return false;
+			i++;
+			continue;
+		}
+		if (ch === "\n" || ch === "\r" || ch === ";") return false;
+		if (ch === "|" && rest[i + 1] === "|") return false;
+		if (ch === "&") {
+			if (rest[i + 1] === "&") {
+				i++;
+				continue;
+			}
+			const isRedirect = rest[i - 1] === ">" || rest[i - 1] === "<" || rest[i - 1] === "|" || rest[i + 1] === ">";
+			if (!isRedirect) return false;
+		}
+	}
+	return !inSingle && !inDouble;
+}
+
+/**
  * Bash tool implementation.
  *
  * Executes bash commands with optional timeout and working directory.
@@ -2020,21 +2070,24 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// Extract a leading `cd <path> && ...` / `cd <path>; ...` into the working
 		// directory. The scanner captures only a single path token and defers to the
 		// shell for anything else (redirects, extra args, shell expansion), so it
-		// never absorbs shell syntax like `cd /tmp 2>/dev/null && ...`. Hoist a host
-		// target only when it already is a directory: `cd missing && cmd` does not end
-		// the whole shell input when a `||` fallback, `;`, or later line follows, so
-		// an unusable target must stay with the shell instead of failing before it
-		// runs. An internal-URL target of `&&` still hoists so the URL filesystem validates
-		// it; `;` cannot short-circuit the rest, so those stay with the shell too.
+		// never absorbs shell syntax like `cd /tmp 2>/dev/null && ...`. A plain
+		// single-line host `&&` chain hoists only when the target already is a
+		// directory, so a missing or non-directory path returns the shell's error
+		// result instead of throwing before execution. `;` runs the rest even when
+		// `cd` fails, so it likewise hoists only onto an existing host directory.
+		// Internal-URL `&&` targets still hoist so the URL filesystem validates
+		// them, and `&&` inputs carrying list separators or line breaks keep
+		// hoisting (including when the line breaks just after `&&`).
 		// The target is a shell path: `/` is the filesystem root.
 		let cwd: string | undefined;
 		const cd = extractLeadingCdTarget(command);
 		const virtualTarget = cd !== null && InternalUrlRouter.instance().canHandle(cd.path);
-		const hostStat =
-			cd !== null && !virtualTarget
-				? await fs.promises.stat(resolveShellDirectory(cd.path, this.session.cwd)).catch(() => null)
-				: null;
-		if (cd && (hostStat?.isDirectory() === true || (virtualTarget && cd.separator === "&&"))) {
+		const checkHostDirectory = cd !== null && !virtualTarget && (cd.separator === ";" || isPlainAndChain(cd.rest));
+		const hostDirectory =
+			checkHostDirectory &&
+			(await fs.promises.stat(resolveShellDirectory(cd.path, this.session.cwd)).catch(() => null))?.isDirectory() ===
+				true;
+		if (cd && (checkHostDirectory ? hostDirectory : cd.separator === "&&")) {
 			cwd = cd.path;
 			command = cd.rest;
 			if (cd.separator === ";") ran.cdSeparator = ";";
