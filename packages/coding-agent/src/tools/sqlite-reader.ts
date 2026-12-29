@@ -83,9 +83,10 @@ function sanitizeCell(value: string): string {
 	return replaceTabs(value).replaceAll(/\r?\n/g, "\\n");
 }
 
-/** Tabs expanded and truncated to the render width. */
-function fitLine(line: string): string {
-	return truncateToWidth(replaceTabs(line), MAX_RENDER_WIDTH);
+/** Tabs expanded, and truncated to the render width unless `raw` is set. */
+function fitLine(line: string, raw = false): string {
+	const expanded = replaceTabs(line);
+	return raw ? expanded : truncateToWidth(expanded, MAX_RENDER_WIDTH);
 }
 
 function stringifySqliteValue(value: unknown): string {
@@ -101,18 +102,19 @@ function stringifySqliteValue(value: unknown): string {
 	}
 }
 
-/** Display width of `text` as a cell, clamped to the column bounds. */
+/** Display width of `text` as a cell, clamped to the column bounds so padding and dividers stay bounded. */
 function cellWidth(text: string): number {
 	return Math.max(MIN_COLUMN_WIDTH, Math.min(MAX_COLUMN_WIDTH, Bun.stringWidth(sanitizeCell(text))));
 }
 
-function padCell(value: string, width: number): string {
-	const truncated = truncateToWidth(sanitizeCell(value), width);
-	return `${truncated}${" ".repeat(Math.max(0, width - Bun.stringWidth(truncated)))}`;
+function padCell(value: string, width: number, raw = false): string {
+	const sanitized = sanitizeCell(value);
+	const text = raw ? sanitized : truncateToWidth(sanitized, width);
+	return `${text}${" ".repeat(Math.max(0, width - Bun.stringWidth(text)))}`;
 }
 
 /** Vertical fallback for too-wide tables, like `psql`'s expanded mode: aligned `column: value` lines per row. */
-function buildVerticalBlocks(columns: string[], rows: SqliteRow[]): string {
+function buildVerticalBlocks(columns: string[], rows: SqliteRow[], raw = false): string {
 	if (rows.length === 0) return "(no rows)";
 	const nameWidth = Math.max(...columns.map(cellWidth));
 	return rows
@@ -120,40 +122,42 @@ function buildVerticalBlocks(columns: string[], rows: SqliteRow[]): string {
 			[
 				`── Row ${index + 1} ──`,
 				...columns.map(column =>
-					fitLine(`${padCell(column, nameWidth)}: ${sanitizeCell(stringifySqliteValue(row[column]))}`),
+					fitLine(`${padCell(column, nameWidth, raw)}: ${sanitizeCell(stringifySqliteValue(row[column]))}`, raw),
 				),
 			].join("\n"),
 		)
 		.join("\n\n");
 }
 
-function buildAsciiTable(columns: string[], rows: SqliteRow[]): string {
+function buildAsciiTable(columns: string[], rows: SqliteRow[], raw = false): string {
 	if (columns.length === 0) {
 		return rows.length === 0 ? "(no rows)" : "(rows returned without named columns)";
 	}
 	const overhead = columns.length * COLUMN_SEPARATOR_WIDTH + TABLE_FRAME_WIDTH;
 	// At the floor width the header cannot fit; every cell would collapse to an ellipsis (#3107).
 	if (MIN_COLUMN_WIDTH * columns.length + overhead > MAX_RENDER_WIDTH) {
-		return buildVerticalBlocks(columns, rows);
+		return buildVerticalBlocks(columns, rows, raw);
 	}
 
 	const widths = columns.map(column =>
 		rows.reduce((width, row) => Math.max(width, cellWidth(stringifySqliteValue(row[column]))), cellWidth(column)),
 	);
-	// Shrink the widest column one cell at a time until the row fits.
-	for (let total = widths.reduce((sum, width) => sum + width, overhead); total > MAX_RENDER_WIDTH; total--) {
-		const widest = Math.max(...widths);
-		widths[widths.indexOf(widest)] = widest - 1;
+	if (!raw) {
+		// Shrink the widest column one cell at a time until the row fits.
+		for (let total = widths.reduce((sum, width) => sum + width, overhead); total > MAX_RENDER_WIDTH; total--) {
+			const widest = Math.max(...widths);
+			widths[widths.indexOf(widest)] = widest - 1;
+		}
 	}
 
 	const formatRow = (cells: string[]) =>
-		`| ${cells.map((cell, index) => padCell(cell, widths[index]!)).join(" | ")} |`;
+		`| ${cells.map((cell, index) => padCell(cell, widths[index]!, raw)).join(" | ")} |`;
 	const lines = [formatRow(columns), `| ${widths.map(width => "-".repeat(width)).join(" | ")} |`];
 	if (rows.length === 0) lines.push("(no rows)");
 	for (const row of rows) {
 		lines.push(formatRow(columns.map(column => stringifySqliteValue(row[column]))));
 	}
-	return lines.map(fitLine).join("\n");
+	return lines.map(line => fitLine(line, raw)).join("\n");
 }
 
 function parsePage(params: URLSearchParams): { limit: number; offset: number } {
@@ -631,13 +635,14 @@ export function formatRemainingRows(count: TableRowCount, shown: number): string
 	return `${remaining}${marker} more rows`;
 }
 
-export function renderTableList(tables: SqliteTableSummary[]): string {
+export function renderTableList(tables: SqliteTableSummary[], options: { raw?: boolean } = {}): string {
+	const raw = options.raw === true;
 	if (tables.length === 0) return "(no tables)";
 	return tables
 		.map(({ name, count }) => {
 			const rows =
 				count.kind === "estimate" ? `~${count.rows}` : count.kind === "atLeast" ? `${count.rows}+` : count.rows;
-			return fitLine(`${name} (${rows} rows)`);
+			return fitLine(`${name} (${rows} rows)`, raw);
 		})
 		.join("\n");
 }
@@ -645,15 +650,21 @@ export function renderTableList(tables: SqliteTableSummary[]): string {
 export function renderSchema(
 	createSql: string,
 	sampleRows: { columns: string[]; rows: Record<string, unknown>[] },
+	options: { raw?: boolean } = {},
 ): string {
-	const schema = createSql.split("\n").map(fitLine).join("\n");
-	return [schema, "", "Sample rows:", buildAsciiTable(sampleRows.columns, sampleRows.rows)].join("\n");
+	const raw = options.raw === true;
+	const schema = createSql
+		.split("\n")
+		.map(line => fitLine(line, raw))
+		.join("\n");
+	return [schema, "", "Sample rows:", buildAsciiTable(sampleRows.columns, sampleRows.rows, raw)].join("\n");
 }
 
-export function renderRow(row: Record<string, unknown>): string {
+export function renderRow(row: Record<string, unknown>, options: { raw?: boolean } = {}): string {
+	const raw = options.raw === true;
 	const entries = Object.entries(row);
 	if (entries.length === 0) return "(no columns)";
-	return entries.map(([column, value]) => fitLine(`${column}: ${stringifySqliteValue(value)}`)).join("\n");
+	return entries.map(([column, value]) => fitLine(`${column}: ${stringifySqliteValue(value)}`, raw)).join("\n");
 }
 
 export function renderTable(
@@ -667,9 +678,10 @@ export function renderTable(
 		dbPath: string;
 		where?: string;
 		order?: string;
+		raw?: boolean;
 	},
 ): string {
-	const table = buildAsciiTable(columns, rows);
+	const table = buildAsciiTable(columns, rows, meta.raw === true);
 	const nextOffset = meta.offset + rows.length;
 	const remaining = formatRemainingRows(meta.totalCount, nextOffset);
 	if (remaining === null) return table;
