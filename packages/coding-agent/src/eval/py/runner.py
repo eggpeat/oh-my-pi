@@ -218,6 +218,7 @@ class _RunnerState:
         # Bindings installed by the core prelude and active capability preludes;
         # `%reset` clears user variables while keeping these live.
         self.core_prelude_ns: dict[str, Any] = {}
+        self.core_prelude_annotations: dict[str, Any] | None = None
         self.has_tool_registry: bool = False
         self.capability_prelude_ns: dict[str, Any] = {}
         self.last_install_marker: int = 0
@@ -1058,6 +1059,8 @@ def _magic_reset(_args: str) -> None:
         {"__name__": "__main__", "__doc__": None, "__builtins__": builtins}
     )
     _STATE.user_ns.update(_STATE.core_prelude_ns)
+    if _STATE.core_prelude_annotations is not None:
+        _STATE.user_ns["__annotations__"] = dict(_STATE.core_prelude_annotations)
     if _STATE.has_tool_registry:
         _STATE.user_ns["__omp_tools__"] = {}
     _STATE.user_ns.update(_STATE.capability_prelude_ns)
@@ -1896,7 +1899,14 @@ def _current_run_id() -> str | None:
 
 
 _NON_PRELUDE_KEYS = frozenset(
-    {"__name__", "__doc__", "__builtins__", "__omp_run_id__", "__omp_tools__"}
+    {
+        "__name__",
+        "__doc__",
+        "__builtins__",
+        "__annotations__",
+        "__omp_run_id__",
+        "__omp_tools__",
+    }
 )
 
 
@@ -1909,6 +1919,10 @@ def _apply_prelude_sync(spec: dict) -> None:
             for name, value in _STATE.user_ns.items()
             if name not in _NON_PRELUDE_KEYS
         }
+        annotations = _STATE.user_ns.get("__annotations__")
+        _STATE.core_prelude_annotations = (
+            dict(annotations) if isinstance(annotations, dict) else None
+        )
         _STATE.has_tool_registry = "__omp_tools__" in _STATE.user_ns
         return
     if kind == "capabilities":
