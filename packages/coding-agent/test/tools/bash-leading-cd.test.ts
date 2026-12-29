@@ -6,6 +6,13 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { toolSession } from "../helpers/ucodingagen7";
 
+function textOf(result: { content: ReadonlyArray<{ type: string; text?: string }> }): string {
+	return result.content
+		.filter(entry => entry.type === "text")
+		.map(entry => entry.text ?? "")
+		.join("\n");
+}
+
 describe("bash leading cd && with an unusable host target", () => {
 	let workspace = "";
 
@@ -18,12 +25,8 @@ describe("bash leading cd && with an unusable host target", () => {
 		workspace = "";
 	});
 
-	it.each([
-		["a missing directory", false, "cd target && pwd"],
-		["a file target", true, "cd target && pwd"],
-	] as const)("returns the shell error result for a plain host chain with %s", async (_name, fileTarget, command) => {
-		if (fileTarget) await Bun.write(path.join(workspace, "target"), "not a directory\n");
-		const tool = new BashTool(
+	const makeTool = () =>
+		new BashTool(
 			toolSession(workspace, {
 				settings: Settings.isolated({
 					"bash.direnv": "off",
@@ -32,7 +35,27 @@ describe("bash leading cd && with an unusable host target", () => {
 			}),
 		);
 
-		const result = await tool.execute("leading-cd", { command });
+	it.each([
+		["an || fallback", false, "cd target && echo ok || echo fallback", "fallback"],
+		["a following ; statement", false, "cd target && echo ok; echo after", "after"],
+		["a following line", false, "cd target && echo ok\necho after", "after"],
+		["a file target with an || fallback", true, "cd target && echo ok || echo fallback", "fallback"],
+	] as const)("leaves the command to the shell with %s", async (_name, fileTarget, command, expected) => {
+		if (fileTarget) await Bun.write(path.join(workspace, "target"), "not a directory\n");
+
+		const result = await makeTool().execute("leading-cd", { command });
+
+		expect(result.isError).toBeUndefined();
+		expect(textOf(result)).toContain(expected);
+	});
+
+	it.each([
+		["a missing directory", false],
+		["a file target", true],
+	] as const)("returns the shell error result for a plain host chain with %s", async (_name, fileTarget) => {
+		if (fileTarget) await Bun.write(path.join(workspace, "target"), "not a directory\n");
+
+		const result = await makeTool().execute("leading-cd", { command: "cd target && pwd" });
 
 		expect(result.isError).toBe(true);
 		expect(result.details?.exitCode).toBe(1);
