@@ -4,6 +4,7 @@
  * `crates/shell` `exit_and_errexit_keep_session_state`).
  */
 import { afterEach, beforeEach, expect, it } from "bun:test";
+import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { AsyncJobManager } from "../src/async";
 import { Settings } from "../src/config/settings";
@@ -85,6 +86,14 @@ posixIt("keeps variables and functions set by one call for the next call", async
 	const tool = bashTool();
 	await run(tool, "PI_STATE_VAR=kept; pi_state_fn() { printf 'called %s' \"$1\"; }");
 	expect((await run(tool, 'printf "%s " "$PI_STATE_VAR"; pi_state_fn twice')).text).toBe("kept called twice");
+});
+
+posixIt("updates $_ after foreground commands across chained segments and calls", async () => {
+	const tool = bashTool();
+	expect((await run(tool, 'true first-token last-token && printf "%s" "$_"')).text).toBe("last-token");
+	expect((await run(tool, 'printf "%s" "$_"')).text).toBe("last-token");
+	const moved = await run(tool, "mkdir -p created-dir && cd $_ && pwd");
+	expect(moved.text).toContain(path.join(cwd, "created-dir"));
 });
 
 posixIt("keeps state and options after a call that exits non-zero", async () => {

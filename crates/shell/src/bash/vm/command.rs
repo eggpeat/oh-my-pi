@@ -488,6 +488,7 @@ fn assignment_statement(
 			return Some(Flow::Discard(1));
 		}
 	}
+	bash_last_arg(k, vp, cx, BString::default());
 	vp.status = 0;
 	vp.pipestatus.clear();
 	vp.pipestatus.push(0);
@@ -625,6 +626,7 @@ fn plain_statement(
 	};
 	if let (Ok(outcome), Ok(())) = (&res, written) {
 		state::drop_scope(&mut k.root, cx.store, vp);
+		bash_last_arg(k, vp, cx, argv.last().cloned().unwrap_or_default());
 		vp.status = outcome.status;
 		vp.pipestatus.clear();
 		vp.pipestatus.push(outcome.status);
@@ -1402,6 +1404,20 @@ fn zsh_last_arg(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) {
 		vp,
 		KeyBuf::Misc(MiscKey::LastArg),
 		last.map(Record::Misc),
+	);
+}
+
+/// bash: `$_` after a foreground simple command is its last expanded word
+/// (`""` for an assignment-only one), an ordinary non-exported variable
+/// that lands in the innermost scope binding it.
+fn bash_last_arg(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, last: BString) {
+	state::store_var(
+		&mut k.root,
+		cx.store,
+		vp,
+		b"_",
+		Some(Var::scalar(last, Attrs::NONE)),
+		Level::Dynamic,
 	);
 }
 
@@ -4813,6 +4829,7 @@ fn finish(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op) -> Flow {
 	let e = st(vp);
 	let (status, t0, control) = (e.status, e.t0, e.control);
 	let in_shell = matches!(e.target, Some(Target::Function(_) | Target::Intrinsic(_)));
+	let last_arg = e.argv.last().cloned().unwrap_or_default();
 	vp.status = status;
 	vp.pipestatus.clear();
 	vp.pipestatus.push(status);
@@ -4830,6 +4847,9 @@ fn finish(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op) -> Flow {
 		.and_then(|f| f.scratch.take())
 		.expect("exec scratch");
 	exec::drop_scratch(&mut k.root, cx.store, vp, sc);
+	if vp.mode.dialect() == crate::bash::ids::Dialect::Bash {
+		bash_last_arg(k, vp, cx, last_arg);
+	}
 	if k.mask.bits() != 0 {
 		vp.fds.set_command_tag(None);
 	}
@@ -5390,6 +5410,18 @@ fn build_env(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> Result<EnvView, StoreEr
 				pairs.push((name.clone(), v.clone()));
 			}
 		}
+	}
+	// bash exports `_` to each external command as the command's pathname.
+	if vp.mode.dialect() == crate::bash::ids::Dialect::Bash
+		&& let Some(e) = vp
+			.frames
+			.last()
+			.and_then(|f| f.scratch.as_ref())
+			.and_then(|s| s.exec.as_ref())
+		&& let Some(Target::External(path) | Target::Interp(path)) = &e.target
+	{
+		pairs.retain(|(n, _)| n.as_slice() != b"_");
+		pairs.push((BString::from("_"), path.clone()));
 	}
 	Ok(EnvView::new(pairs))
 }

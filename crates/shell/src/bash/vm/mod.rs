@@ -1560,7 +1560,7 @@ pub fn startup_values(
 	} else {
 		BString::default()
 	};
-	let defaults: [(&'static [u8], BString); 17] = [
+	let defaults: [(&'static [u8], BString); 18] = [
 		(b"IFS", BString::from(" \t\n")),
 		(b"PS2", BString::from("> ")),
 		(b"PS4", BString::from("+ ")),
@@ -1568,6 +1568,7 @@ pub fn startup_values(
 		(b"OPTERR", BString::from("1")),
 		(b"BASH_VERSION", BString::from(BASH_VERSION)),
 		(b"BASH", BString::from(argv0)),
+		(b"_", BString::from(argv0)),
 		(b"HOSTNAME", cx.host.hostname()),
 		(b"PPID", BString::from(ppid.to_string())),
 		(b"UID", BString::from(user.uid.to_string())),
@@ -1590,13 +1591,13 @@ pub fn startup_values(
 			continue;
 		}
 		// `PPID` and `EUID` (and `UID` when not imported) are readonly
-		// integers; `PPID` is always the parent's.
+		// integers; `PPID` is always the parent's and `_` starts at `argv0`.
 		let attrs = if matches!(name, b"PPID" | b"UID" | b"EUID") {
 			Attrs::READONLY.with(Attrs::INTEGER)
 		} else {
 			Attrs::NONE
 		};
-		out.push((name, Var::scalar(value, attrs), name == b"PPID"));
+		out.push((name, Var::scalar(value, attrs), matches!(name, b"PPID" | b"_")));
 	}
 	let versinfo = ["5", "3", "0", "1", "release", std::env::consts::ARCH];
 	out.push((
