@@ -15,12 +15,16 @@ import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import type { EvalTableColumn } from "../../../tools/details/eval";
 import { type EvalDisplayOutput, evalImageMetadata } from "../../types";
 import { indexPreludeSnippets, samePreludeSnippet } from "../../prelude-sync";
-import type { EvalPreludeSource } from "../worker-protocol";
+import {
+	RUN_GONE_MESSAGE,
+	RUN_INTERRUPTED_MESSAGE,
+	type EvalPreludeSource,
+	type RunTouchLog,
+} from "../worker-protocol";
 import { createHelpers, type HelperBundle } from "./helpers";
 import { awaitMaybePromise, indirectEval } from "./indirect-eval";
 import { LocalModuleLoader } from "./local-module-loader";
 import { JAVASCRIPT_PRELUDE_SOURCE } from "./prelude";
-import type { RunTouchLog } from "../worker-protocol";
 import { trackedBuiltin } from "./file-tracking";
 import { diagnoseCellSyntaxError, wrapCode } from "./rewrite-imports";
 import type { JsStatusEvent } from "./types";
@@ -273,11 +277,12 @@ export class JsRuntime {
 					try {
 						await hooks.callTool("__write__", { path: filePath, content: text });
 					} catch (error) {
-						// The run ended (or was interrupted) before the bridge answered; write in place
-						// instead of losing the write, mirroring the Python prelude.
+						// The host answers a call that arrives after its cell ended (or was interrupted)
+						// with an error instead of writing; write in place rather than lose the write,
+						// mirroring the Python prelude.
 						if (
 							error instanceof Error &&
-							(error.message.includes("Run no longer active") || error.message.includes("Run was interrupted"))
+							(error.message.includes(RUN_GONE_MESSAGE) || error.message.includes(RUN_INTERRUPTED_MESSAGE))
 						) {
 							await Bun.write(filePath, text);
 						} else {
@@ -293,8 +298,7 @@ export class JsRuntime {
 
 	/** The touch log of the run whose code is executing now; undefined outside a run or when it keeps none. */
 	touchLog(): RunTouchLog | undefined {
-		const run = this.#als.getStore();
-		return !this.#disposed && run?.active ? run.touchLog : undefined;
+		return this.#als.getStore()?.touchLog;
 	}
 
 	get cwd(): string {
@@ -513,8 +517,9 @@ export class JsRuntime {
 	}
 
 	#activeHooks(action: string): RuntimeHooks | undefined {
-		const run = this.#als.getStore();
-		const hooks = !this.#disposed && run?.active ? run.hooks : undefined;
+		// The host decides when a run is over: it keeps a cell open until its last tool call ends,
+		// so hooks stay live for work that outlives the cell's own code.
+		const hooks = this.#als.getStore()?.hooks;
 		if (!hooks) {
 			logger.warn("js runtime helper called outside an active run", { action });
 		}
@@ -566,10 +571,7 @@ export class JsRuntime {
 			__omp_helpers__: this.helpers,
 			__omp_call_tool__: async (name: string, args: unknown, options?: { signal?: AbortSignal }) => {
 				const hooks = this.#activeHooks("tool");
-				if (!hooks)
-					throw new Error(
-						`${name}() ran outside an executing cell: helper and tool calls must settle inside the cell that started them (a task left running after its cell cannot call tools)`,
-					);
+				if (!hooks) return undefined;
 				const signal = options?.signal instanceof AbortSignal ? options.signal : undefined;
 				// Every embedder of this runtime gets the pre-aborted guarantee, even those whose hooks drop `signal`.
 				signal?.throwIfAborted();
@@ -577,10 +579,7 @@ export class JsRuntime {
 			},
 			__omp_prelude__: async (name: string, parameters: unknown) => {
 				const hooks = this.#activeHooks("prelude");
-				if (!hooks)
-					throw new Error(
-						`${name}() ran outside an executing cell: helper and tool calls must settle inside the cell that started them (a task left running after its cell cannot call tools)`,
-					);
+				if (!hooks) return undefined;
 				const payload = { name, parameters };
 				return surfaceBridgedToolImages(await hooks.callTool("__prelude__", payload), hooks);
 			},
