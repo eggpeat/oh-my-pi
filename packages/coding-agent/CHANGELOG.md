@@ -37,7 +37,6 @@
 
 ### Fixed
 
-- A missing or non-directory target in a plain leading `cd … &&` command now runs in the shell and returns its error result instead of failing before the shell runs ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 - A credential setting with a value of the wrong type (such as an unquoted number) no longer has that value written to the log.
 - An omp command run from a `bash` call no longer makes the shared daemon's speech, LSP and MCP servers look like background processes that session left running. The agent was told to clean them up, and they were killed when the session ended, even while other sessions used them
 - Resuming in Tern no longer crashes when an automatic chart is skipped and an inline image redraws ([#24901](https://github.com/can1357/oh-my-pi/issues/24901)).
