@@ -2020,19 +2020,21 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// Extract a leading `cd <path> && ...` / `cd <path>; ...` into the working
 		// directory. The scanner captures only a single path token and defers to the
 		// shell for anything else (redirects, extra args, shell expansion), so it
-		// never absorbs shell syntax like `cd /tmp 2>/dev/null && ...`. `&&` always
-		// hoists: a missing directory fails early, as the shell would short-circuit.
-		// `;` runs the rest even when `cd` fails, so it hoists only onto an existing
-		// host directory; anything else (URL targets included) stays with the shell.
+		// never absorbs shell syntax like `cd /tmp 2>/dev/null && ...`. Hoist a host
+		// target only when it already is a directory: `cd missing && cmd` does not end
+		// the whole shell input when a `||` fallback, `;`, or later line follows, so
+		// an unusable target must stay with the shell instead of failing before it
+		// runs. An internal-URL target of `&&` still hoists so the URL filesystem validates
+		// it; `;` cannot short-circuit the rest, so those stay with the shell too.
 		// The target is a shell path: `/` is the filesystem root.
 		let cwd: string | undefined;
 		const cd = extractLeadingCdTarget(command);
 		const virtualTarget = cd !== null && InternalUrlRouter.instance().canHandle(cd.path);
-		const semicolonDirectory =
-			cd?.separator === ";" &&
-			!virtualTarget &&
-			(await fs.promises.stat(resolveShellDirectory(cd.path, this.session.cwd)).catch(() => null))?.isDirectory();
-		if (cd && (cd.separator === "&&" || semicolonDirectory === true)) {
+		const hostStat =
+			cd !== null && !virtualTarget
+				? await fs.promises.stat(resolveShellDirectory(cd.path, this.session.cwd)).catch(() => null)
+				: null;
+		if (cd && (hostStat?.isDirectory() === true || (virtualTarget && cd.separator === "&&"))) {
 			cwd = cd.path;
 			command = cd.rest;
 			if (cd.separator === ";") ran.cdSeparator = ";";

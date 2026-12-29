@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "bun:test";
+import * as path from "node:path";
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { BashInterceptorRule } from "@oh-my-pi/pi-coding-agent/exec/settings";
@@ -9,8 +10,11 @@ import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { checkBashInterception } from "@oh-my-pi/pi-coding-agent/tools/bash-interceptor";
 
+const PACKAGE_ROOT = path.resolve(import.meta.dir, "../..");
+
 function createBashTool(rules: BashInterceptorRule[]): BashTool {
 	const session = {
+		cwd: PACKAGE_ROOT,
 		settings: Settings.isolated({
 			"bashInterceptor.enabled": true,
 			"bashInterceptor.patterns": rules,
@@ -32,7 +36,7 @@ describe("BashTool interception", () => {
 		]);
 
 		await expect(
-			tool.execute("tool-call", { command: "cd packages/coding-agent && echo ok" }, undefined, undefined, {
+			tool.execute("tool-call", { command: "cd src && echo ok" }, undefined, undefined, {
 				toolNames: ["bash"],
 			} as AgentToolContext),
 		).rejects.toThrow("Do not hide directory changes");
@@ -47,7 +51,7 @@ describe("BashTool interception", () => {
 			},
 		]);
 
-		const command = "cd packages/coding-agent && cat package.json";
+		const command = "cd src && cat cli.ts";
 		await expect(
 			tool.execute("tool-call", { command }, undefined, undefined, {
 				toolNames: ["read"],
