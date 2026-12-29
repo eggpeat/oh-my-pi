@@ -10,6 +10,10 @@
 
 - `structuredPatchHunks()` and `DiffStream` are much faster past 5,120 added plus removed lines; files with moved or repeated blocks can show more changed lines there ([#24896](https://github.com/can1357/oh-my-pi/pull/24896) by [@Xytronix](https://github.com/Xytronix)).
 
+### Fixed
+
+- Bash-mode `Shell` sessions now initialize and update `$_` after foreground commands and pass the command path as `_` to external commands ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+
 ## [19.8.16] - 2026-12-29
 
 ### Added

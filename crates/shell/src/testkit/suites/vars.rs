@@ -822,3 +822,117 @@ fn extdebug_sets_errtrace_and_functrace() {
 	let (out, _) = run("shopt -s extdebug; echo $-; shopt -u extdebug; echo $-");
 	assert_eq!(out, "hBETc\nhBc\n");
 }
+
+/// bash's `$_`: set at startup to `argv0`, then after every foreground
+/// simple command to its last expanded word (`""` for assignment-only),
+/// unaffected by subshells or pipelines (`execute_cmd`).
+#[test]
+fn underscore_tracks_last_argument_of_foreground_simple_commands() {
+	let src = concat!(
+		"printf 'start:<%s>\\n' \"$_\"\n",
+		"true first-token last-token\n",
+		"printf 'builtin:<%s>\\n' \"$_\"\n",
+		"FOO=1 true staged-a staged-b\n",
+		"printf 'staged:<%s>\\n' \"$_\"\n",
+		"set -u\n",
+		"true alpha beta\n",
+		"printf 'nounset:<%s>\\n' \"$_\"\n",
+		"saved=$_\n",
+		"printf 'saved:<%s> under:<%s>\\n' \"$saved\" \"${_-UNSET}\"\n",
+		"FOO=bar\n",
+		"printf 'assign:<%s>\\n' \"${_-UNSET}\"\n",
+		"_=val\n",
+		"printf 'underscore-assign:<%s>\\n' \"${_-UNSET}\"\n",
+		"f() { printf 'f-entry:<%s>\\n' \"$_\"; true inner; }\n",
+		"f fa1 fa2\n",
+		"printf 'after-f:<%s>\\n' \"$_\"\n",
+		"(true sub1 sub-last)\n",
+		"printf 'after-subshell:<%s>\\n' \"$_\"\n",
+		"true pipe-prev\n",
+		"true p1 p2 | :\n",
+		"printf 'after-pipe:<%s>\\n' \"$_\"\n",
+	);
+	let out = run_script(FakeHost::new(), src.as_bytes(), &[], Fault::None);
+	assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+	assert_eq!(out.status, 0);
+	assert_eq!(
+		String::from_utf8_lossy(&out.stdout),
+		concat!(
+			"start:<bash>\n",
+			"builtin:<last-token>\n",
+			"staged:<staged-b>\n",
+			"nounset:<beta>\n",
+			"saved:<beta> under:<>\n",
+			"assign:<>\n",
+			"underscore-assign:<>\n",
+			"f-entry:<>\n",
+			"after-f:<fa2>\n",
+			"after-subshell:<fa2>\n",
+			"after-pipe:<pipe-prev>\n",
+		)
+	);
+}
+
+/// bash exports `_` to an external command as its resolved pathname, even
+/// when `_` was imported or given a prefix assignment.
+#[test]
+fn external_child_environment_gets_command_path_in_underscore() {
+	use std::{
+		io,
+		sync::Arc,
+		task::{Context, Poll},
+	};
+
+	use bstr::{BStr, BString};
+	use parking_lot::Mutex;
+
+	use crate::bash::{ExitStatus, ExtProc, Signal, SpawnSpec};
+
+	struct Exited;
+	impl ExtProc for Exited {
+		fn pid(&self) -> u32 {
+			42
+		}
+
+		fn poll_wait(&mut self, _cx: &mut Context<'_>) -> Poll<ExitStatus> {
+			Poll::Ready(ExitStatus::Exited(0))
+		}
+
+		fn signal(&mut self, _sig: Signal) -> io::Result<()> {
+			Ok(())
+		}
+
+		fn stop(&mut self) -> io::Result<()> {
+			Ok(())
+		}
+
+		fn cont(&mut self) -> io::Result<()> {
+			Ok(())
+		}
+	}
+
+	let fs = MemFs::new();
+	fs.add_file("/bin/tool", b"", 0o755);
+	let seen: Arc<Mutex<Vec<(BString, Option<BString>)>>> = Arc::default();
+	let log = Arc::clone(&seen);
+	let host = FakeHost::new()
+		.with_fs(fs)
+		.with_spawner(Box::new(move |spec: SpawnSpec<'_>| {
+			log.lock()
+				.push((BString::from(spec.path), spec.env.get(b"_").map(BStr::to_owned)));
+			Ok(Box::new(Exited))
+		}));
+	let out = run_script(
+		host,
+		b"_=prefix-underscore tool arg-a last-arg\nprintf 'after:<%s>\\n' \"$_\"\n",
+		&[],
+		Fault::None,
+	);
+	assert_eq!(String::from_utf8_lossy(&out.stdout), "after:<last-arg>\n");
+	assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+	assert_eq!(out.status, 0);
+	let entries = seen.lock();
+	assert_eq!(entries.len(), 1);
+	assert_eq!(entries[0].0, BString::from("/bin/tool"));
+	assert_eq!(entries[0].1, Some(BString::from("/bin/tool")));
+}

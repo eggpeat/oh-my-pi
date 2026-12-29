@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Bash commands now update `$_` to the last argument of each foreground command, so `mkdir -p dir && cd $_` enters the new directory instead of `$HOME` ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 - The `perl` builtin runs loops, array access, sub calls and method calls several times faster
 - The `perl` builtin keeps `$1` and the other match variables after an `if` or `unless` whose condition matched, and restores them after a postfix `for`
 - The `perl` builtin runs programs that call `fork`, or that `use threads` or `use B`, on the system `perl`; where it cannot, `fork` dies instead of returning undef

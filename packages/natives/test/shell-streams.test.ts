@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Shell, type ShellRunOptions } from "../native/index.js";
 import { useTempDirs } from "./helpers/tnatives1";
@@ -32,6 +33,53 @@ describe("Shell.runStreams", () => {
 		expect(stdout.toString()).toBe("ACE");
 		expect(stderr.toString()).toBe("BD");
 	});
+
+	it.skipIf(process.platform === "win32")(
+		"updates $_ after foreground simple commands so cd $_ enters the created directory",
+		async () => {
+			const root = tempDir();
+			const fakeHome = path.join(root, "fake-home");
+			const work = path.join(root, "work");
+			await fs.mkdir(fakeHome, { recursive: true });
+			await fs.mkdir(work, { recursive: true });
+
+			const shell = new Shell({ sessionEnv: { HOME: fakeHome, _: "/stale/host/last-arg" } });
+			const { result, stdout, stderr } = await capture(shell, {
+				cwd: work,
+				timeoutMs: 5000,
+				command: [
+					'printf "start-set:%s\\n" "${_+yes}"',
+					"set -u",
+					'printf "nounset-set:%s\\n" "${_+yes}"',
+					"set +u",
+					"unset _",
+					"true first-token last-token",
+					'printf "builtin:%s\\n" "${_-UNSET}"',
+					"FOO=1 true staged-a staged-b",
+					'printf "staged:%s\\n" "${_-UNSET}"',
+					"FOO=bar",
+					'printf "assign-only:[%s]\\n" "${_-UNSET}"',
+					"mkdir -p created-dir && cd $_",
+					'printf "pwd:%s\\n" "$PWD"',
+					`${JSON.stringify(process.execPath)} -e 'console.log("child-underscore-stale:" + (process.env._ === "/stale/host/last-arg" || process.env._ === undefined))'`,
+				].join("\n"),
+			});
+			expect(result.exitCode).toBe(0);
+			expect(stderr.toString()).toBe("");
+			expect(stdout.toString()).toBe(
+				[
+					"start-set:yes",
+					"nounset-set:yes",
+					"builtin:last-token",
+					"staged:staged-b",
+					"assign-only:[]",
+					`pwd:${path.join(work, "created-dir")}`,
+					"child-underscore-stale:false",
+					"",
+				].join("\n"),
+			);
+		},
+	);
 
 	it("delivers raw bytes before a multibyte character is complete", async () => {
 		const cwd = tempDir();
