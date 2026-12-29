@@ -1329,6 +1329,7 @@ describe("Mistral reasoning_effort ladders (#19265)", () => {
 		["zai-glm-5-3-flash", [Effort.Low, Effort.High, Effort.Max]],
 		["mistral-large-4", [Effort.Low, Effort.Medium, Effort.High]],
 		["mistral-large-4-0", [Effort.Low, Effort.Medium, Effort.High]],
+		["mistral-large-latest", [Effort.Low, Effort.Medium, Effort.High]],
 	] as const)("offers %s only documented efforts and sends them on the wire", async (id, efforts) => {
 		const model = getBundledModel<"openai-completions">("mistral", id);
 		expect(getSupportedEfforts(model)).toEqual([...efforts]);

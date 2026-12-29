@@ -6,6 +6,10 @@
 
 - The omp pass lists fal's image, speech, and video models as `stencil/fal/…`
 
+### Fixed
+
+- `mistral-large-latest` now only offers `low`, `medium`, and `high` thinking efforts, matching Mistral Large 4, instead of also offering `minimal` and `xhigh`, which Mistral rejects ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat)).
+
 ## [19.8.16] - 2026-12-29
 
 ### Added

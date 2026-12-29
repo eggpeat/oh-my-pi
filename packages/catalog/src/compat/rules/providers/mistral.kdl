@@ -39,7 +39,7 @@ provider "mistral" {
 	mistral-reasoning-content-parts #true
 	// Large 4 accepts only low/medium/high; minimal, xhigh and max are rejected,
 	// not aliased (docs.mistral.ai/inference/conversations/reasoning).
-	models "mistral-large-4" "mistral-large-4-*" {
+	models "mistral-large-4" "mistral-large-4-*" "mistral-large-latest" {
 		thinking-efforts "low" "medium" "high"
 	}
 	// Mistral 5 controls temperature via reasoning_effort and rejects explicit non-default values (#23711).
