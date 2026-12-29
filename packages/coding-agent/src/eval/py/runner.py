@@ -215,6 +215,11 @@ class _RunnerState:
             "__doc__": None,
             "__builtins__": builtins,
         }
+        # Bindings installed by the core prelude and active capability preludes;
+        # `%reset` clears user variables while keeping these live.
+        self.core_prelude_ns: dict[str, Any] = {}
+        self.has_tool_registry: bool = False
+        self.capability_prelude_ns: dict[str, Any] = {}
         self.last_install_marker: int = 0
         self.loop: asyncio.AbstractEventLoop | None = None
         self.active_executions: int = 0
@@ -1052,6 +1057,10 @@ def _magic_reset(_args: str) -> None:
     _STATE.user_ns.update(
         {"__name__": "__main__", "__doc__": None, "__builtins__": builtins}
     )
+    _STATE.user_ns.update(_STATE.core_prelude_ns)
+    if _STATE.has_tool_registry:
+        _STATE.user_ns["__omp_tools__"] = {}
+    _STATE.user_ns.update(_STATE.capability_prelude_ns)
     _install_builtins(_STATE.user_ns)
     _emit_status("reset")
 
@@ -1884,6 +1893,34 @@ def _current_run_id() -> str | None:
     if rid is None:
         return _STATE.capture_rid
     return rid if rid in _STATE.executing_tasks or rid in _TOOL_CALLS else None
+
+
+_NON_PRELUDE_KEYS = frozenset(
+    {"__name__", "__doc__", "__builtins__", "__omp_run_id__", "__omp_tools__"}
+)
+
+
+def _apply_prelude_sync(spec: dict) -> None:
+    """Record core or capability prelude bindings so `%reset` restores them."""
+    kind = spec.get("kind")
+    if kind == "core":
+        _STATE.core_prelude_ns = {
+            name: value
+            for name, value in _STATE.user_ns.items()
+            if name not in _NON_PRELUDE_KEYS
+        }
+        _STATE.has_tool_registry = "__omp_tools__" in _STATE.user_ns
+        return
+    if kind == "capabilities":
+        for name in spec.get("removed") or ():
+            if isinstance(name, str):
+                _STATE.capability_prelude_ns.pop(name, None)
+        for name in spec.get("added") or ():
+            if isinstance(name, str):
+                if name in _STATE.user_ns:
+                    _STATE.capability_prelude_ns[name] = _STATE.user_ns[name]
+                else:
+                    _STATE.capability_prelude_ns.pop(name, None)
 
 
 def _install_builtins(ns: dict) -> None:
@@ -2942,6 +2979,9 @@ async def _handle_request_async(req: dict) -> None:
                 filename=filename,
                 linecache_source=source,
             )
+            prelude_sync = req.get("preludeSync")
+            if isinstance(prelude_sync, dict):
+                _apply_prelude_sync(prelude_sync)
         except KeyboardInterrupt:
             cancelled = True
             status = "error"

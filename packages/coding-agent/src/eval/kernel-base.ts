@@ -746,6 +746,7 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 		signal: AbortSignal | undefined,
 		timeoutMs: number,
 		label: string,
+		options?: Partial<TExecuteOptions>,
 	): Promise<void> {
 		const controller = new AbortController();
 		const cleanups: Array<() => void> = [];
@@ -766,6 +767,7 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 		try {
 			throwIfAborted(controller.signal, label);
 			const result = await this.execute(code, {
+				...options,
 				signal: controller.signal,
 				silent: true,
 				storeHistory: false,

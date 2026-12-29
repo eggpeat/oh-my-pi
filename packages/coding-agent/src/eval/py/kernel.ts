@@ -248,6 +248,13 @@ function parseMemoryReply(reply: unknown): PythonKernelMemory | undefined {
 	return memory;
 }
 
+type PythonPreludeSyncDirective = { kind: "core" } | { kind: "capabilities"; removed: string[]; added: string[] };
+
+interface PythonKernelExecuteOptions extends KernelExecuteOptions {
+	/** Internal runner directive: record or update prelude bindings restored by `%reset`. */
+	preludeSync?: PythonPreludeSyncDirective;
+}
+
 /** {@link PythonKernel.start} options. */
 export interface PythonKernelStartOptions extends KernelStartOptions {
 	/** Agent session the kernel process is listed under on the daemon board. */
@@ -256,7 +263,7 @@ export interface PythonKernelStartOptions extends KernelStartOptions {
 	settings?: Settings;
 }
 
-export class PythonKernel extends BaseKernel {
+export class PythonKernel extends BaseKernel<PythonKernelExecuteOptions> {
 	#installedPreludes = new Map<string, PythonPreludeSource>();
 	#uses = 0;
 	/** Cells submitted via {@link execute} that have not settled; see {@link invokeTool} for why Windows needs it. */
@@ -287,6 +294,7 @@ export class PythonKernel extends BaseKernel {
 					env: opts?.env,
 					silent: opts?.silent ?? false,
 					storeHistory: opts?.storeHistory ?? !(opts?.silent ?? false),
+					...(opts?.preludeSync ? { preludeSync: opts.preludeSync } : {}),
 				}),
 		});
 	}
@@ -296,7 +304,7 @@ export class PythonKernel extends BaseKernel {
 		return this.#uses;
 	}
 
-	override async execute(code: string, options?: KernelExecuteOptions): Promise<KernelExecuteResult> {
+	override async execute(code: string, options?: PythonKernelExecuteOptions): Promise<KernelExecuteResult> {
 		this.#uses++;
 		this.#runningCells++;
 		try {
@@ -390,7 +398,13 @@ export class PythonKernel extends BaseKernel {
 			);
 		}
 		for (const prelude of changed) source.push(prelude.source);
-		await this.executeWithBudget(source.join("\n"), signal, timeoutMs, "Python eval prelude sync");
+		await this.executeWithBudget(source.join("\n"), signal, timeoutMs, "Python eval prelude sync", {
+			preludeSync: {
+				kind: "capabilities",
+				removed: removedExports,
+				added: changed.flatMap(prelude => prelude.exports),
+			},
+		});
 
 		this.#installedPreludes.clear();
 		for (const [name, prelude] of desired) {
@@ -491,7 +505,9 @@ export class PythonKernel extends BaseKernel {
 		try {
 			const initScript = buildInitScript(options.cwd, options.env);
 			await kernel.executeWithBudget(initScript, startup.signal, startupBudget, "Python kernel init");
-			await kernel.executeWithBudget(PYTHON_PRELUDE, startup.signal, startupBudget, "Python kernel prelude");
+			await kernel.executeWithBudget(PYTHON_PRELUDE, startup.signal, startupBudget, "Python kernel prelude", {
+				preludeSync: { kind: "core" },
+			});
 			return kernel;
 		} catch (err) {
 			await kernel.shutdown({ timeoutMs: SHUTDOWN_GRACE_MS }).catch(() => {});
@@ -505,9 +521,9 @@ function buildInitScript(cwd: string, env?: Record<string, string | undefined>):
 	const envPayload = Object.fromEntries(envEntries);
 	return [
 		"import os, sys",
+		...(envEntries.length > 0 ? [`os.environ.update(${JSON.stringify(envPayload)})`] : []),
 		`__omp_cwd = ${JSON.stringify(cwd)}`,
-		`__omp_env = ${JSON.stringify(envPayload)}`,
-		"for __omp_key, __omp_val in __omp_env.items():\n    os.environ[__omp_key] = __omp_val",
 		"if __omp_cwd not in sys.path:\n    sys.path.insert(0, __omp_cwd)",
+		"del __omp_cwd",
 	].join("\n");
 }
