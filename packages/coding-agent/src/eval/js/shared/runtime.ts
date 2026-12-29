@@ -269,8 +269,22 @@ export class JsRuntime {
 				const hooks = this.#activeHooks("write");
 				// Outside a run there is no host session to journal it under; write in place.
 				// `__write__`: host handler in `eval/write-bridge.ts`.
-				if (hooks) await hooks.callTool("__write__", { path: filePath, content: text });
-				else await Bun.write(filePath, text);
+				if (hooks) {
+					try {
+						await hooks.callTool("__write__", { path: filePath, content: text });
+					} catch (error) {
+						// The run ended (or was interrupted) before the bridge answered; write in place
+						// instead of losing the write, mirroring the Python prelude.
+						if (
+							error instanceof Error &&
+							(error.message.includes("Run no longer active") || error.message.includes("Run was interrupted"))
+						) {
+							await Bun.write(filePath, text);
+						} else {
+							throw error;
+						}
+					}
+				} else await Bun.write(filePath, text);
 			},
 			emitStatus: event => this.#activeHooks("emitStatus")?.onDisplay({ type: "status", event }),
 		});
@@ -279,7 +293,8 @@ export class JsRuntime {
 
 	/** The touch log of the run whose code is executing now; undefined outside a run or when it keeps none. */
 	touchLog(): RunTouchLog | undefined {
-		return this.#als.getStore()?.touchLog;
+		const run = this.#als.getStore();
+		return !this.#disposed && run?.active ? run.touchLog : undefined;
 	}
 
 	get cwd(): string {
@@ -498,7 +513,8 @@ export class JsRuntime {
 	}
 
 	#activeHooks(action: string): RuntimeHooks | undefined {
-		const hooks = this.#als.getStore()?.hooks;
+		const run = this.#als.getStore();
+		const hooks = !this.#disposed && run?.active ? run.hooks : undefined;
 		if (!hooks) {
 			logger.warn("js runtime helper called outside an active run", { action });
 		}
@@ -550,7 +566,10 @@ export class JsRuntime {
 			__omp_helpers__: this.helpers,
 			__omp_call_tool__: async (name: string, args: unknown, options?: { signal?: AbortSignal }) => {
 				const hooks = this.#activeHooks("tool");
-				if (!hooks) return undefined;
+				if (!hooks)
+					throw new Error(
+						`${name}() ran outside an executing cell: helper and tool calls must settle inside the cell that started them (a task left running after its cell cannot call tools)`,
+					);
 				const signal = options?.signal instanceof AbortSignal ? options.signal : undefined;
 				// Every embedder of this runtime gets the pre-aborted guarantee, even those whose hooks drop `signal`.
 				signal?.throwIfAborted();
@@ -558,7 +577,10 @@ export class JsRuntime {
 			},
 			__omp_prelude__: async (name: string, parameters: unknown) => {
 				const hooks = this.#activeHooks("prelude");
-				if (!hooks) return undefined;
+				if (!hooks)
+					throw new Error(
+						`${name}() ran outside an executing cell: helper and tool calls must settle inside the cell that started them (a task left running after its cell cannot call tools)`,
+					);
 				const payload = { name, parameters };
 				return surfaceBridgedToolImages(await hooks.callTool("__prelude__", payload), hooks);
 			},
