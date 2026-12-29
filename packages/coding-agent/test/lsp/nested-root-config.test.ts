@@ -51,7 +51,7 @@ describe("nested project roots", () => {
 
 	async function project(): Promise<string> {
 		tempDir = TempDir.createSync("omp-lsp-nested-root-");
-		const root = tempDir.path();
+		const root = await fs.realpath(tempDir.path());
 		await Bun.write(path.join(root, ".omp", "lsp.json"), JSON.stringify({ servers: { "xyz-ls": SERVER } }));
 		await Bun.write(path.join(root, "apps", "web", "xyz.project"), "");
 		await Bun.write(path.join(root, "apps", "web", "src", "main.xyz"), "");
@@ -100,7 +100,7 @@ describe("nested project roots", () => {
 
 	test("starts a server in the project root above the session cwd", async () => {
 		tempDir = TempDir.createSync("omp-lsp-ancestor-root-");
-		const projectRoot = tempDir.path();
+		const projectRoot = await fs.realpath(tempDir.path());
 		const cwd = path.join(projectRoot, "pkg");
 		await Bun.write(path.join(projectRoot, "pyproject.toml"), "");
 		await Bun.write(path.join(projectRoot, ".venv", "pyvenv.cfg"), "");
@@ -133,7 +133,7 @@ describe("nested project roots", () => {
 
 	test("honors lsp.localBinaries for a parent-only virtualenv and isolates clients by policy", async () => {
 		tempDir = TempDir.createSync("omp-lsp-ancestor-venv-policy-");
-		const projectRoot = tempDir.path();
+		const projectRoot = await fs.realpath(tempDir.path());
 		const cwd = path.join(projectRoot, "pkg");
 		await Bun.write(path.join(projectRoot, "pyproject.toml"), "");
 		await Bun.write(path.join(projectRoot, ".venv", "pyvenv.cfg"), "");
@@ -171,7 +171,7 @@ describe("nested project roots", () => {
 
 	test("starts files outside the session folder in their own project roots", async () => {
 		tempDir = TempDir.createSync("omp-lsp-outside-roots-");
-		const root = tempDir.path();
+		const root = await fs.realpath(tempDir.path());
 		const rpc = path.join(root, "rpc");
 		const cwd = path.join(rpc, "src", "o");
 		const agent = path.join(root, "agent");
@@ -218,7 +218,7 @@ describe("nested project roots", () => {
 
 	test("does not load startup code from an outside project", async () => {
 		tempDir = TempDir.createSync("omp-lsp-outside-startup-");
-		const root = tempDir.path();
+		const root = await fs.realpath(tempDir.path());
 		const cwd = path.join(root, "session");
 		const agent = path.join(root, "agent");
 		const file = path.join(agent, "agent.py");
@@ -252,7 +252,7 @@ describe("nested project roots", () => {
 
 	test.skipIf(process.platform === "win32")("uses cwd for an untrusted parent", async () => {
 		tempDir = TempDir.createSync("omp-lsp-untrusted-parent-");
-		const projectRoot = tempDir.path();
+		const projectRoot = await fs.realpath(tempDir.path());
 		const cwd = path.join(projectRoot, "pkg");
 		const file = path.join(cwd, "example.py");
 		await Bun.write(path.join(projectRoot, "pyproject.toml"), "");
@@ -289,7 +289,7 @@ describe("nested project roots", () => {
 
 	test("serves a file outside the cwd once its project gains the server's marker", async () => {
 		tempDir = TempDir.createSync("omp-lsp-external-later-");
-		const root = tempDir.path();
+		const root = await fs.realpath(tempDir.path());
 		const other = { command: process.execPath, fileTypes: [".abc"], rootMarkers: ["abc.project"] };
 		await Bun.write(
 			path.join(root, "session", ".omp", "lsp.json"),
@@ -307,7 +307,7 @@ describe("nested project roots", () => {
 
 	test("finds the marker above a file outside the cwd but never runs that project's local binary", async () => {
 		tempDir = TempDir.createSync("omp-lsp-external-root-");
-		const root = tempDir.path();
+		const root = await fs.realpath(tempDir.path());
 		const server = { command: "xyz-ls", fileTypes: [".xyz"], rootMarkers: ["pyproject.toml"] };
 		await Bun.write(
 			path.join(root, "session", ".omp", "lsp.json"),
@@ -327,7 +327,7 @@ describe("nested project roots", () => {
 
 	test("uses an outside package's own root even when the server matched the session cwd at startup", async () => {
 		tempDir = TempDir.createSync("omp-lsp-startup-outside-");
-		const root = tempDir.path();
+		const root = await fs.realpath(tempDir.path());
 		const cwd = path.join(root, "packages", "coding-agent");
 		const utils = path.join(root, "packages", "utils");
 		const utilsFile = path.join(utils, "src", "index.xyz");
@@ -369,7 +369,7 @@ describe("nested project roots", () => {
 
 	test("delivers watched changes, checkout checks, and rust-analyzer reload against the announced root", async () => {
 		tempDir = TempDir.createSync("omp-lsp-announced-root-ops-");
-		const root = tempDir.path();
+		const root = await fs.realpath(tempDir.path());
 		const projectRoot = path.join(root, "crates", "natives");
 		const cwd = path.join(projectRoot, "src");
 		const siblingManifest = path.join(projectRoot, "Cargo.toml");
@@ -427,7 +427,7 @@ describe("nested project roots", () => {
 
 	test("keeps a shared trusted parent's local server for sibling files outside cwd", async () => {
 		tempDir = TempDir.createSync("omp-lsp-shared-parent-local-");
-		const projectRoot = tempDir.path();
+		const projectRoot = await fs.realpath(tempDir.path());
 		const cwd = path.join(projectRoot, "scripts", "session-stats");
 		const insideFile = path.join(cwd, "audit.xyz");
 		const siblingFile = path.join(projectRoot, "scripts", "setup.xyz");
@@ -482,7 +482,7 @@ describe("nested project roots", () => {
 		"runs TypeScript version checks in cwd for untrusted outside projects and in trusted parents",
 		async () => {
 			tempDir = TempDir.createSync("omp-lsp-tsc-version-cwd-");
-			const root = tempDir.path();
+			const root = await fs.realpath(tempDir.path());
 			const repo = path.join(root, "repo");
 			const cwd = path.join(repo, "packages", "coding-agent");
 			const outside = path.join(repo, "packages", "utils");
@@ -522,7 +522,7 @@ describe("nested project roots", () => {
 
 	test("only falls back to session servers for missing markers in a related checkout", async () => {
 		tempDir = TempDir.createSync("omp-lsp-missing-marker-scope-");
-		const root = tempDir.path();
+		const root = await fs.realpath(tempDir.path());
 		const main = path.join(root, "main");
 		const rpc = path.join(main, "sdk", "python", "omp-rpc");
 		const cwd = path.join(rpc, "src", "omp_rpc");

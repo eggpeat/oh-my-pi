@@ -1807,7 +1807,11 @@ export function clearInitializationFailure(config: ServerConfig, cwd: string): v
 const RELATIVE_PATH_ARG = /^\.\.?[\\/]/;
 const RELATIVE_FLAG_VALUE_ARG = /^(--?[^=]+)=(\.\.?[\\/].*)$/;
 
-/** Resolve relative script/path tokens in `args` against `cwd` so spawning from `rootDir` runs the same files. */
+/**
+ * Resolve relative script/path tokens in `args` against `cwd` so spawning from `rootDir` runs the same
+ * files. A token that names a file in `cwd` counts even without a directory prefix (`bun run server.ts`),
+ * so moving the process keeps finding it; every other argument is left alone.
+ */
 async function resolveRelativeArgs(args: readonly string[], cwd: string): Promise<string[]> {
 	const resolved: string[] = [];
 	for (const arg of args) {
@@ -1820,12 +1824,7 @@ async function resolveRelativeArgs(args: readonly string[], cwd: string): Promis
 			resolved.push(`${flagMatch[1]}=${path.resolve(cwd, flagMatch[2]!)}`);
 			continue;
 		}
-		if (
-			!arg.startsWith("-") &&
-			!arg.includes("://") &&
-			!path.isAbsolute(arg) &&
-			(arg.includes("/") || arg.includes("\\"))
-		) {
+		if (!arg.startsWith("-") && !arg.includes("://") && !path.isAbsolute(arg)) {
 			const candidate = path.resolve(cwd, arg);
 			try {
 				if ((await fs.stat(candidate)).isFile()) {
