@@ -715,7 +715,13 @@ impl Interp<'_> {
 	fn apply_restore(&mut self, restore: Restore) {
 			match restore {
 				Restore::Scalar(g, old) => { g.scalar.replace(old); }
-				Restore::Array(g, old) => { g.array.replace(old); }
+				Restore::Array(g, old) => {
+					g.array.replace(old);
+					if g.name.as_ref() == "ISA" {
+						self.mark_package_changed(&g.pkg);
+						self.enroll_destructible();
+					}
+				}
 				Restore::Hash(g, old) => { g.hash.replace(old); }
 				Restore::Code(g, old) => { g.code.replace(old); self.code_changed(&g); }
 				Restore::Glob(name, old) => {
@@ -725,9 +731,11 @@ impl Interp<'_> {
 						self.set_selected(original);
 					}
 					let key = hash_key(&old.name);
+					let enroll = matches!(old.name.as_ref(), "DESTROY" | "AUTOLOAD" | "ISA");
 					self.stash(&old.pkg).entries_mut().insert(key, new_sv(Value::Glob(old.clone())));
 					self.symbols.insert(name, old);
 					self.symbols_changed();
+					if enroll { self.enroll_destructible(); }
 				}
 				Restore::ArrayElem(a, i, old, old_len) => {
 					let mut elems = a.elems_mut();
@@ -1089,7 +1097,14 @@ impl Interp<'_> {
 					match bound {
 						Slot::Scalar(sv) if name.as_ref() == "_" => return self.with_topic_async(sv, f).await,
 						Slot::Scalar(sv) => { let old = gv.scalar.replace(sv); self.add_restore(Restore::Scalar(gv, old)); }
-						Slot::Array(av) => { let old = gv.array.replace(av); self.add_restore(Restore::Array(gv, old)); }
+						Slot::Array(av) => {
+							let old = gv.array.replace(av);
+							if gv.name.as_ref() == "ISA" {
+								self.mark_package_changed(&gv.pkg);
+								self.enroll_destructible();
+							}
+							self.add_restore(Restore::Array(gv, old));
+						}
 						Slot::Hash(hv) => { let old = gv.hash.replace(hv); self.add_restore(Restore::Hash(gv, old)); }
 						Slot::Code(cv) => { let old = gv.code.replace(Some(cv)); self.code_changed(&gv); self.add_restore(Restore::Code(gv, old)); }
 						_ => return Err(self.die_msg("Can't modify reference constructor in foreach loop")),
@@ -2118,6 +2133,10 @@ impl Interp<'_> {
 				}
 				Sigil::Glob => {
 					let new = new_gv(g.pkg.clone(), g.name.clone());
+					if g.name.as_ref() == "ISA" {
+						self.isa_globs.retain(|w| w.strong_count() > 0);
+						self.isa_globs.push(Rc::downgrade(&new));
+					}
 					// The default output handle is this glob's (perl keeps the GV and swaps its GP): output goes to
 					// the fresh, unopened slot until the glob is restored.
 					let selected = self.selected();
@@ -2315,7 +2334,13 @@ impl Interp<'_> {
 	fn assign_glob(&mut self, g: &Gv, value: Value) -> PResult<()> {
 		match value {
 			Value::Ref(Ref::Scalar(s)) => { g.scalar.replace(s); }
-			Value::Ref(Ref::Array(a)) => { g.array.replace(a); if g.name.as_ref() == "ISA" { self.mark_package_changed(&g.pkg); } }
+			Value::Ref(Ref::Array(a)) => {
+				g.array.replace(a);
+				if g.name.as_ref() == "ISA" {
+					self.mark_package_changed(&g.pkg);
+					self.enroll_destructible();
+				}
+			}
 			Value::Ref(Ref::Hash(h)) => { g.hash.replace(h); }
 			Value::Ref(Ref::Code(c)) => {
 				let old = g.code.borrow().clone();
@@ -2359,6 +2384,8 @@ impl Interp<'_> {
 						Some(io)
 					} else { io };
 					g.io.replace(io);
+					self.code_changed(g);
+					if g.name.as_ref() == "ISA" { self.enroll_destructible(); }
 				}
 			}
 			// A plain scalar names the glob to alias (`*x = "y"`, `*x = 1` is `*main::1`).
@@ -2699,6 +2726,7 @@ impl Interp<'_> {
 				}
 				Target::Glob(g) => {
 					g.scalar.replace(new_sv(Value::Undef)); g.array.replace(new_av(Vec::new())); g.hash.replace(new_hv()); g.code.replace(None); g.io.replace(None);
+					self.code_changed(&g);
 				}
 				t => { self.write_target(t, Value::Undef)?; }
 			}

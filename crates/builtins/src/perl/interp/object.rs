@@ -329,7 +329,7 @@ impl Interp<'_> {
 	}
 
 	/// Enroll the live objects of classes that had no destructor when the objects were blessed, but have one now.
-	pub(super) fn enroll_destructible(&mut self) {
+	pub(in crate::perl) fn enroll_destructible(&mut self) {
 		if self.undestroyed.is_empty() { return; }
 		let gained: Vec<_> = self.undestroyed.iter().filter(|class| self.destructible(class)).cloned().collect();
 		if gained.is_empty() { return; }
