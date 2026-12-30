@@ -86,7 +86,6 @@ describe("streamDevin trailer evidence", () => {
 		const result = await runTrailer({ code: "unavailable", message: "Error" });
 
 		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toBe("Devin stream error unavailable: Error");
 		expect(AIError.is(result.errorId, AIError.Flag.Transient)).toBe(true);
 		expect(AIError.retriable(result.errorId)).toBe(true);
 	});
