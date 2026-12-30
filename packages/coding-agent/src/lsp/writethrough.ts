@@ -221,14 +221,16 @@ export async function flushLspWritethroughBatch(
 	id: string,
 	cwd: string,
 	signal?: AbortSignal,
+	getDeferred?: (dst: string) => WritethroughDeferredHandle | undefined,
 ): Promise<FileDiagnosticsResult | undefined> {
 	const state = writethroughBatches.get(id);
 	if (!state) {
 		return undefined;
 	}
 	writethroughBatches.delete(id);
-	return (await flushWritethroughBatch(Array.from(state.entries.values()), "", cwd, state.options, signal))
-		.diagnostics;
+	return (
+		await flushWritethroughBatch(Array.from(state.entries.values()), "", cwd, state.options, signal, getDeferred)
+	).diagnostics;
 }
 
 function mergeDiagnostics(
