@@ -330,6 +330,14 @@ interface RequireResolution {
 }
 
 /**
+ * True while this module answers a `require.resolve` call that chose its own
+ * search folders. Bun reports such a call to the resolve hook without those
+ * folders, so the hook cannot honor them; it must let Bun answer for exactly
+ * the folders the caller picked instead of resolving from the calling file.
+ */
+let honoringExplicitPaths = false;
+
+/**
  * Resolve a bare specifier for `require`, consulting the installed package's
  * manifest when the Bun resolver cannot (or, in a compiled binary, might find
  * its root `index.js` instead of the declared entry).
@@ -341,10 +349,20 @@ function resolveBareForRequire(
 	options?: { paths?: string[] },
 ): RequireResolution {
 	if (isCompiledBinary()) {
-		const searchDirs = options?.paths?.length ? options.paths : [baseDir];
-		for (const dir of searchDirs) {
+		const explicitPaths = Boolean(options?.paths?.length);
+		// Explicit `paths` choose the folders to search, so each one is tried before Bun.
+		for (const dir of options?.paths?.length ? options.paths : [baseDir]) {
 			const manifestResolved = resolveInstalledPackageModule(id, dir, "require");
 			if (manifestResolved) return { resolved: manifestResolved, direct: true };
+		}
+		if (explicitPaths) {
+			// The chosen folders hold no such package: let Bun answer for exactly them.
+			honoringExplicitPaths = true;
+			try {
+				return { resolved: req.resolve(id, options), direct: false };
+			} finally {
+				honoringExplicitPaths = false;
+			}
 		}
 	}
 	return { resolved: req.resolve(id, options), direct: false };
@@ -425,21 +443,19 @@ function resolveImportSpecifier(baseDir: string, source: string, packageRoot: st
 
 let compiledPackageResolverInstalled = false;
 
-/** Directory of a real-filesystem importer, or `undefined` for bundled/virtual importers. */
-function importerBaseDir(importer: string): string | undefined {
-	let filename = importer;
-	if (filename.startsWith("file:")) {
-		try {
-			filename = fileURLToPath(filename);
-		} catch {
-			return undefined;
-		}
-	}
-	const query = filename.indexOf("?");
-	if (query !== -1) filename = filename.slice(0, query);
-	const clean = stripWindowsExtendedLengthPathPrefix(filename);
+/**
+ * Directory a bare specifier is resolved from, or `undefined` for bundled and
+ * virtual importers. Bun reports the caller's directory in `resolveDir`: the
+ * folder itself when the caller is a folder (such as `Bun.resolveSync` given a
+ * directory) and the file's own folder when it is a file. Taking the parent of
+ * `importer` instead climbed past a package's own `node_modules` and picked the
+ * project's copy of a dependency over the nested one.
+ */
+function resolutionBaseDir(resolveDir: string): string | undefined {
+	const query = resolveDir.indexOf("?");
+	const clean = stripWindowsExtendedLengthPathPrefix(query === -1 ? resolveDir : resolveDir.slice(0, query));
 	if (!path.isAbsolute(clean) || clean.includes("$bunfs")) return undefined;
-	return path.dirname(clean);
+	return clean;
 }
 
 /**
@@ -457,7 +473,12 @@ function installCompiledPackageResolver(): void {
 		setup(build) {
 			build.onResolve({ filter: /^[^./\\]/ }, args => {
 				if (!isBareSpecifier(args.path)) return undefined;
-				const baseDir = importerBaseDir(args.importer);
+				// `require.resolve` searches the folders its caller passes in `paths`, which Bun
+				// never reports here, so resolving from the calling file could return a package
+				// the caller excluded. The loader marks the calls it answers itself; every other
+				// `require.resolve` (package code locating its own dependency) resolves here.
+				if (args.kind === "require-resolve" && honoringExplicitPaths) return undefined;
+				const baseDir = resolutionBaseDir(args.resolveDir);
 				if (!baseDir) return undefined;
 				const kind: PackageModuleKind =
 					args.kind === "require-call" || args.kind === "require-resolve" ? "require" : "import";
