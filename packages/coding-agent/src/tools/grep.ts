@@ -636,6 +636,8 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				// content path, internal URLs by their URL, and ordinary files by their resolved path.
 				const router = InternalUrlRouter.instance();
 				const missing = new Set(missingPaths);
+				/** Specs that registered a filter — skipped entries are deliberately absent. */
+				const appliedRangeSpecs: GrepPathSpec[] = [];
 				for (let idx = 0; idx < pathSpecs.length; idx++) {
 					const spec = pathSpecs[idx];
 					if (!spec.ranges) continue;
@@ -644,6 +646,9 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					// Scope resolution already reported this entry missing; do not let
 					// read-path filename variants reinterpret it during range validation.
 					if (missing.has(router.normalize(normalizePathLikeInput(resolved)))) continue;
+					// Every spec from here on merges its ranges exactly once; a skipped
+					// entry must not widen the native fetch budget for the surviving files.
+					appliedRangeSpecs.push(spec);
 					const urlFile = scope.urlFiles.get(spec.clean);
 					if (urlFile) {
 						mergeRangesInto(rangesByAbsPath, urlFile, spec.ranges);
@@ -694,10 +699,12 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				// matches consume fetch budget. Widen the per-file budget just enough
 				// that filtering can still yield `perFileMatchCap` in-range hits, and
 				// scale the global safety ceiling by the same amplification so ranged
-				// searches keep the baseline file coverage while staying finite.
-				const hasLineRangeFilters = pathSpecs.some(spec => spec.ranges);
+				// searches keep the baseline file coverage while staying finite. Only
+				// ranges that actually applied count: an entry scope resolution skipped
+				// contributes no filter, so it must leave the surviving files' limits alone.
+				const hasLineRangeFilters = appliedRangeSpecs.length > 0;
 				const nativeMaxCountPerFile = hasLineRangeFilters
-					? Math.max(perFileMatchCap + 1, lineRangeFetchCap(pathSpecs, perFileMatchCap + 1))
+					? Math.max(perFileMatchCap + 1, lineRangeFetchCap(appliedRangeSpecs, perFileMatchCap + 1))
 					: perFileMatchCap + 1;
 				const nativeMaxCount = hasLineRangeFilters
 					? Math.ceil(INTERNAL_TOTAL_CAP / (perFileMatchCap + 1)) * nativeMaxCountPerFile
