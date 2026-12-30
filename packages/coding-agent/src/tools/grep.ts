@@ -641,6 +641,8 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					if (!spec.ranges) continue;
 					const resolved = resolvedPaths[idx];
 					if (!resolved) continue;
+					// Scope resolution already reported this entry missing; do not let
+					// read-path filename variants reinterpret it during range validation.
 					if (missing.has(router.normalize(normalizePathLikeInput(resolved)))) continue;
 					const urlFile = scope.urlFiles.get(spec.clean);
 					if (urlFile) {
