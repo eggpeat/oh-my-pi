@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- In `bash`, an EXIT or signal trap now finishes its foreground cleanup before orphaned work is ended ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Added
