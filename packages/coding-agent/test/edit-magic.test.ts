@@ -593,6 +593,60 @@ describe("edit tool in magic mode", () => {
 		expect(textOf(result.content)).toContain("[first.ts] not applied");
 	});
 
+	it("keeps sibling edits when a file times out during retry backoff", async () => {
+		const cwd = await dirWith({ "first.ts": SOURCE, "second.ts": "export const limit = 1;\n" });
+		const timeout = new AbortController();
+		const firstDone = Promise.withResolvers<void>();
+		const secondFailed = Promise.withResolvers<void>();
+		const first = once(replace("return sum;", "return sum + 1;"));
+		vi.spyOn(AbortSignal, "timeout").mockReturnValue(timeout.signal);
+		vi.useFakeTimers();
+		try {
+			const { tool } = magicTool(cwd, messages => {
+				if (textOf(messages[0]!.content).includes("first.ts")) {
+					const reply = first(messages);
+					if (reply === DONE) firstDone.resolve();
+					return reply;
+				}
+				secondFailed.resolve();
+				return {
+					...createAssistantMessage(""),
+					stopReason: "error",
+					errorMessage: "503 Service Unavailable",
+					errorStatus: 503,
+				};
+			});
+			const pending = tool.execute("call", {
+				input: "# first.ts\n- Make total return sum + 1.\n# second.ts\n- Set limit to 2.",
+			});
+			await Promise.all([firstDone.promise, secondFailed.promise]);
+			await vi.advanceTimersByTimeAsync(1);
+			timeout.abort(new DOMException("The operation timed out.", "TimeoutError"));
+			const result = await pending;
+			expect(result.isError).toBeUndefined();
+			expect(await Bun.file(path.join(cwd, "first.ts")).text()).toBe(
+				SOURCE.replace("return sum;", "return sum + 1;"),
+			);
+			expect(await Bun.file(path.join(cwd, "second.ts")).text()).toBe("export const limit = 1;\n");
+			expect(result.details?.editedPaths).toEqual(["first.ts"]);
+			expect(result.details?.diff).toContain("return sum + 1;");
+			expect(result.details?.perFileResults).toMatchObject([
+				{ path: expect.stringContaining("first.ts") },
+				{
+					path: "second.ts",
+					diff: "",
+					isError: true,
+					errorText: "The edit timed out after 120s waiting on llama.cpp/apply-model; the file is unchanged.",
+				},
+			]);
+			expect(textOf(result.content)).toContain(
+				"[second.ts] not applied: The edit timed out after 120s waiting on llama.cpp/apply-model; the file is unchanged.",
+			);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it("keeps each file in its own provider session and releases both sessions when finished", async () => {
 		const cwd = await dirWith({ "first.ts": SOURCE, "second.ts": "export const limit = 1;\n" });
 		const codexApplyModel = {

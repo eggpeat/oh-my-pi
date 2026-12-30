@@ -396,51 +396,58 @@ async function resolveApplier(session: ToolSession, signal?: AbortSignal): Promi
 	const timeout = AbortSignal.timeout(APPLY_TIMEOUT_MS);
 	const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
 	const ceiling = Math.min(model.maxTokens ?? COMPLETION_MAX_TOKENS, COMPLETION_MAX_TOKENS);
+	const abortError = () =>
+		new ToolError(
+			timeout.aborted
+				? `The edit timed out after ${APPLY_TIMEOUT_MS / 1000}s waiting on ${name}; the file is unchanged.`
+				: "The edit was aborted; the file is unchanged.",
+		);
 	const complete = async (messages: Message[], tools: Tool[], section: SectionSession): Promise<AssistantMessage> => {
 		const journal = journalCompletion(session.sessionManager, {
 			purpose: "magic-edit",
 			role: selector ? undefined : "smol",
 			usageOnly: true,
 		});
-		const response = await retryTransientCompletion(
-			async () => {
-				session.costGate?.admit();
-				const attempt = await completeSimple(
-					model,
-					{
-						systemPrompt: [APPLY_SYSTEM_PROMPT],
-						messages,
-						tools,
-					},
-					{
-						// The credential stays sticky to the calling conversation.
-						apiKey: registry.resolver(model, sessionId),
-						sessionId: section.sessionId,
-						providerSessionState: section.providerSessionState,
-						preferWebsockets: resolveWebsocketPreference(session.settings, model),
-						maxTokens: ceiling,
-						reasoning,
-						disableReasoning: reasoning === undefined,
-						signal: combined,
-					},
-				);
-				session.costGate?.record(attempt.usage.cost.total);
-				journal?.(attempt);
-				return attempt;
-			},
-			{ signal: combined, provider: model.provider },
-		);
+		let response: AssistantMessage;
+		try {
+			response = await retryTransientCompletion(
+				async () => {
+					session.costGate?.admit();
+					const attempt = await completeSimple(
+						model,
+						{
+							systemPrompt: [APPLY_SYSTEM_PROMPT],
+							messages,
+							tools,
+						},
+						{
+							// The credential stays sticky to the calling conversation.
+							apiKey: registry.resolver(model, sessionId),
+							sessionId: section.sessionId,
+							providerSessionState: section.providerSessionState,
+							preferWebsockets: resolveWebsocketPreference(session.settings, model),
+							maxTokens: ceiling,
+							reasoning,
+							disableReasoning: reasoning === undefined,
+							signal: combined,
+						},
+					);
+					session.costGate?.record(attempt.usage.cost.total);
+					journal?.(attempt);
+					return attempt;
+				},
+				{ signal: combined, provider: model.provider },
+			);
+		} catch (error) {
+			// An abort during retry backoff rejects with the abort reason instead of resolving with stopReason: "aborted".
+			if (combined.aborted) throw abortError();
+			throw error;
+		}
 		if (response.stopReason === "error") {
 			throw new ToolError(`${name} failed while writing the edit: ${response.errorMessage ?? "unknown error"}`);
 		}
 		// An abort resolves with empty content rather than rejecting.
-		if (response.stopReason === "aborted") {
-			throw new ToolError(
-				timeout.aborted
-					? `The edit timed out after ${APPLY_TIMEOUT_MS / 1000}s waiting on ${name}; the file is unchanged.`
-					: "The edit was aborted; the file is unchanged.",
-			);
-		}
+		if (response.stopReason === "aborted") throw abortError();
 		return response;
 	};
 	return { model, complete };
