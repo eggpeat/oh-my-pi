@@ -47,7 +47,13 @@ provider "stencil" {
 
 	// Served by our own SGLang, which enforces `x-grammar`. The hosts DeepSeek falls
 	// back to on OpenRouter (DeepInfra, Fireworks) accept the keyword and ignore it.
-	models "deepseek/deepseek-v4.1-flash" "meta/muse-glimmer-1.5" {
+	models "deepseek/deepseek-v4.1-flash" {
+		// The Chat Completions route rejects more than eight images even when their
+		// encoded bytes fit Cloud's request-body limit.
+		image-count-budget 8
+		supports-argument-grammars #true
+	}
+	models "meta/muse-glimmer-1.5" {
 		supports-argument-grammars #true
 	}
 

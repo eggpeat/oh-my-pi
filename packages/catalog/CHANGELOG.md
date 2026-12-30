@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Stencil now caps DeepSeek V4.1 Flash requests at eight images, preventing rejected turns when nine small tool-result images are present ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+
 ## [19.9.0] - 2026-12-29
 
 ### Added
