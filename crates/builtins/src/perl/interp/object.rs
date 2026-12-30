@@ -33,7 +33,7 @@ fn next_method_sub(interp: &mut Interp<'_>, args: Vec<Sv>, cx: Cx) -> PResult<Re
 fn next_can_sub(interp: &mut Interp<'_>, args: Vec<Sv>, cx: Cx) -> PResult<Ret> { interp.next_method_call(args, "next::can", cx) }
 fn maybe_next_method_sub(interp: &mut Interp<'_>, args: Vec<Sv>, cx: Cx) -> PResult<Ret> { interp.next_method_call(args, "maybe::next::method", cx) }
 
-fn count_ref(r: &Ref) -> usize {
+pub(super) fn count_ref(r: &Ref) -> usize {
 	match r {
 		Ref::Scalar(v) => Rc::strong_count(v), Ref::Array(v) => Rc::strong_count(v), Ref::Hash(v) => Rc::strong_count(v),
 		Ref::Code(v) => Rc::strong_count(v), Ref::Glob(v) => Rc::strong_count(v), Ref::Regexp(v) => Rc::strong_count(v),
@@ -347,6 +347,33 @@ impl Interp<'_> {
 			Ret::Many(values) => for v in values { if let Value::Ref(r) = v { self.track_object(r); } },
 			_ => {}
 		}
+	}
+
+	/// Note a value an explicit write displaced, so its destructor still runs before a block's `local`
+	/// restores (statement temporaries are freed after them, at the next statement boundary).
+	pub(super) fn note_released(&mut self, value: &Value) {
+		if let Value::Ref(r) = value && r.blessed().is_some() { self.released.insert(r.addr()); }
+	}
+
+	/// Forget released objects that are gone or still owned: only a pending one may run before a restore.
+	pub(super) fn prune_released(&mut self) {
+		if self.released.is_empty() { return; }
+		if self.objects.is_empty() { self.released.clear(); return; }
+		let objects = &self.objects;
+		self.released.retain(|addr| objects.get(addr).is_some_and(|r| count_ref(r) == 1));
+	}
+
+	/// Run destructors for the objects explicit writes and scope releases dropped, before a `local` restore
+	/// puts back an earlier method or `@ISA`. Statement temporaries stay for the next statement boundary,
+	/// which comes after every restore, so an extra owner keeps them out of this drain.
+	pub(super) fn drain_released(&mut self) -> PResult<()> {
+		if self.destroy_draining || self.vanished || self.is_cancelled() { return Ok(()); }
+		let released = std::mem::take(&mut self.released);
+		if released.is_empty() || self.objects.is_empty() { return Ok(()); }
+		let held: Vec<Ref> = self.objects.iter().filter(|(addr, _)| !released.contains(*addr)).map(|(_, r)| r.clone()).collect();
+		let result = self.drain_destructors(false);
+		drop(held);
+		result
 	}
 
 	pub(super) fn object_owners(&self, r: &Ref) -> usize {

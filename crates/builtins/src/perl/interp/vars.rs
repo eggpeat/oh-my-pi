@@ -666,11 +666,31 @@ impl Interp<'_> {
 		let first = std::mem::replace(&mut self.scope_base, outer);
 		if let Some(base) = self.scopes.get(first) { self.lexicals.unwind(base.lexical_mark); }
 		self.lexicals.frame -= 1;
+		let before = self.pending_addrs();
 		for scope in &mut self.scopes[first..] {
 			scope.clear_bindings();
 			scope.undo.clear();
 		}
+		self.note_released_since(before);
 		self.scopes.depth = first;
+	}
+
+	/// Addresses of the objects whose registry entry is their only owner, before a release; `None` when no
+	/// object is tracked at all.
+	pub(super) fn pending_addrs(&self) -> Option<FxHashSet<usize>> {
+		(!self.objects.is_empty()).then(|| self.objects.iter()
+			.filter(|(_, r)| super::object::count_ref(r) == 1).map(|(addr, _)| *addr).collect())
+	}
+
+	/// Remember the objects a scope release just dropped, so their destructors run before a block's `local`
+	/// restores. Statement temporaries stay out of it: perl frees them at the next statement boundary.
+	pub(super) fn note_released_since(&mut self, before: Option<FxHashSet<usize>>) {
+		let Some(before) = before else { return };
+		if self.objects.is_empty() { return; }
+		let fresh: Vec<usize> = self.objects.iter()
+			.filter(|(addr, r)| !before.contains(*addr) && super::object::count_ref(r) == 1)
+			.map(|(addr, _)| *addr).collect();
+		self.released.extend(fresh);
 	}
 
 	pub(super) fn push_scope(&mut self) {
@@ -707,18 +727,20 @@ impl Interp<'_> {
 		}
 		let mut enrolled = false;
 		while let Some(undo) = scope.undo.pop() {
-			// Release lexicals declared after this `local` in reverse order before
-			// restoring it, and drain objects freed under the active method/@ISA.
+			// Release lexicals declared after this `local` in reverse order before restoring it, and run
+			// destructors for what that release dropped under the active method/@ISA. The temporaries of the
+			// block's last statement stay pending: perl frees them at the next statement boundary, past these.
+			let before = self.pending_addrs();
 			while scope.declarations.len() > undo.declarations { scope.declarations.pop(); }
 			while scope.pad.len() > undo.pad { scope.pad.pop(); }
-			if !self.objects.is_empty() && restores_method_or_isa(&undo.restore)
-				&& let Err(flow) = self.drain_destructors(false) {
-				self.defer(flow);
-			}
+			self.note_released_since(before);
+			if restores_method_or_isa(&undo.restore) && let Err(flow) = self.drain_released() { self.defer(flow); }
 			enrolled |= self.apply_restore(undo.restore);
 		}
+		let before = self.pending_addrs();
 		while scope.declarations.pop().is_some() {}
 		while scope.pad.pop().is_some() {}
+		self.note_released_since(before);
 		enrolled
 	}
 
@@ -732,10 +754,7 @@ impl Interp<'_> {
 		if scope.undo.len() <= mark { return; }
 		let restores = scope.undo.split_off(mark);
 		for undo in restores.into_iter().rev() {
-			if !self.objects.is_empty() && restores_method_or_isa(&undo.restore)
-				&& let Err(flow) = self.drain_destructors(false) {
-				self.defer(flow);
-			}
+			if restores_method_or_isa(&undo.restore) && let Err(flow) = self.drain_released() { self.defer(flow); }
 			self.apply_restore(undo.restore);
 		}
 	}
@@ -1224,6 +1243,15 @@ impl Interp<'_> {
 	pub fn is_readonly_sv(&self, sv: &Sv) -> bool { sv.readonly() }
 
 	pub(super) fn store_sv(&mut self, sv: &Sv, value: Value) -> PResult<Option<Value>> {
+		// An explicit write frees the value it displaced at once, so its destructor runs before any `local`
+		// restore the enclosing block makes (statement temporaries run after them).
+		let old = (!self.objects.is_empty()).then(|| sv.get());
+		let result = self.store_sv_into(sv, value);
+		if let Some(old) = old { self.note_released(&old); }
+		result
+	}
+
+	fn store_sv_into(&mut self, sv: &Sv, value: Value) -> PResult<Option<Value>> {
 		if !sv.registered() && !sv.has_read_magic() {
 			value::track_cell(sv, &value);
 			sv.set(value);
@@ -2431,6 +2459,13 @@ impl Interp<'_> {
 	}
 
 	pub(super) async fn fill_hash_async(&mut self, h: &Hv, values: impl IntoIterator<Item = Value>) -> PResult<()> {
+		let before = self.pending_addrs();
+		let result = self.fill_hash_into(h, values).await;
+		self.note_released_since(before);
+		result
+	}
+
+	async fn fill_hash_into(&mut self, h: &Hv, values: impl IntoIterator<Item = Value>) -> PResult<()> {
 		let mut values = values.into_iter();
 		if let Some(obj) = self.tied_hash(h) {
 			self.call_method(obj.clone(), "CLEAR", Vec::new(), Cx::Void)?;
@@ -2466,6 +2501,13 @@ impl Interp<'_> {
 	}
 
 	async fn assign_array(&mut self, array: &Av, values: impl IntoIterator<Item = Value>) -> PResult<()> {
+		let before = self.pending_addrs();
+		let result = self.assign_array_into(array, values).await;
+		self.note_released_since(before);
+		result
+	}
+
+	async fn assign_array_into(&mut self, array: &Av, values: impl IntoIterator<Item = Value>) -> PResult<()> {
 		if Rc::weak_count(array) != 0 {
 			// Both readonly marks and `each` cursors hold a Weak.
 			if modules::readonly_array(self, array) { return Err(self.die_msg("Modification of a read-only value attempted")); }
@@ -2840,7 +2882,7 @@ impl Interp<'_> {
 	async fn delete_elem(&mut self, el: Element, local: bool) -> PResult<Sv> {
 		if local { return Box::pin(self.local_elem(el, true)).await; }
 		if let Some((object, key)) = self.tied_element(&el)? { return self.call_method(object, "DELETE", vec![key], Cx::Scalar).map(|r| new_sv(r.scalar())); }
-		Ok(match el {
+		let removed = match el {
 			Element::Hash(h, k) => {
 				modules::check_hash_access(self, &h, &k, modules::HashAccess::Delete)?;
 				let removed = h.entries_mut().shift_remove_full(&k);
@@ -2868,7 +2910,11 @@ impl Interp<'_> {
 				}
 				old.map_or_else(|| new_sv(Value::Undef), |s| if Rc::ptr_eq(&s, &self.hole) { new_sv(Value::Undef) } else { s })
 			}
-		})
+		};
+		// `delete` hands the removed element back for the statement to drop: its destructor belongs to this
+		// write, so it runs before any `local` restore the enclosing block makes.
+		self.note_released(&removed.get());
+		Ok(removed)
 	}
 
 	/// Alias leaves for which neither evaluation nor lvalue resolution can call Perl.

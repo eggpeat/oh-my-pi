@@ -187,6 +187,13 @@ impl Interp<'_> {
 	}
 
 	pub(super) fn resize_array(&mut self, a: &Av, len: i64) -> PResult<()> {
+		let before = self.pending_addrs();
+		let result = self.resize_array_into(a, len);
+		self.note_released_since(before);
+		result
+	}
+
+	fn resize_array_into(&mut self, a: &Av, len: i64) -> PResult<()> {
 		if let Some(object) = self.tied_array(a) {
 			self.call_method(object, "STORESIZE", vec![Value::Int(len)], Cx::Void)?;
 			return Ok(());

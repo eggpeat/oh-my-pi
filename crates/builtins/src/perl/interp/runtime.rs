@@ -81,7 +81,7 @@ impl<'h> Interp<'h> {
 			tail_args: None, eval_serial: 0, in_given: 0, die_misc_warnings: false, given_value: None, given_cx: Cx::Void, in_when: 0,
 			hole: new_sv(Value::Undef), programs: Vec::new(), forks: false, pending: None, depth: 0, stack_floor: super::direct::stack_floor(), compile_depth: 0, compile_failure: None, compile_interrupted: false, compile_status: 255,
 			in_die: false, in_warn: false, in_sigpipe: false, vanished: false, overloads: FxHashMap::default(), in_overload: 0, in_constant: false,
-			objects: Default::default(), destroying: Default::default(), destroy_draining: false,
+			objects: Default::default(), released: FxHashSet::default(), destroying: Default::default(), destroy_draining: false,
 			loading: FxHashSet::default(), unitchecks: Vec::new(), checks: Vec::new(), inits: Vec::new(), ends: Vec::new(), exit_hooks: Vec::new(),
 		};
 		// The names (and their insertion order) are visible in %main:: before any user code runs.
@@ -512,7 +512,7 @@ impl<'h> Interp<'h> {
 		if let Some(flow) = self.take_pending() { return Err(flow); }
 		if self.is_cancelled() { return Err(Flow::Cancelled); }
 		if self.alarm.is_some() { self.poll_alarm()?; }
-		if self.objects.is_empty() && self.tied_handles.is_empty() { Ok(()) } else { self.drain_destructors(false) }
+		if self.objects.is_empty() && self.tied_handles.is_empty() { Ok(()) } else { self.prune_released(); self.drain_destructors(false) }
 	}
 
 	/// Deliver a due alarm; return true if an alarm handler ran or ignored it.

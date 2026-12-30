@@ -400,6 +400,9 @@ pub(in crate::perl) struct Interp<'h> {
 	objects: indexmap::IndexMap<usize, Ref, rustc_hash::FxBuildHasher>,
 	/// Classes blessed into that have no destructor.
 	undestroyed: FxHashSet<Rc<str>>,
+	/// Objects an explicit write or scope release dropped: their destructors run before a block's `local`
+	/// restores, unlike statement temporaries, which perl frees at the next statement boundary.
+	released: FxHashSet<usize>,
 	destroying: FxHashSet<usize>,
 	destroy_draining: bool,
 	in_overload: usize,

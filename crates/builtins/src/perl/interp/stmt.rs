@@ -254,9 +254,13 @@ impl Interp<'_> {
 		// A run the shell cancelled ends as a killed process does.
 		if self.is_cancelled() { self.vanish(); }
 		self.pop_scope();
+		// Leaving the file scope can run a destructor before a restore (`exit` in DESTROY): its flow sits in
+		// `pending`, so take it now or END blocks would abort at their first poll and the status would be lost.
+		let exited = self.take_pending();
 		let cleanup = self.drain_destructors(false);
 		let finish = func::sys::finish_argv(self);
-		let status = main.and(cleanup).and(finish).err().map_or(0, |flow| self.flow_status(flow));
+		let flow = main.and(cleanup).and(finish).err().or(exited);
+		let status = flow.map_or(0, |flow| self.flow_status(flow));
 		self.finish_main(status).await
 	}
 
