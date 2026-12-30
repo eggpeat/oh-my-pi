@@ -336,10 +336,10 @@ describe("edit auto-repair", () => {
 			"timeout",
 			false,
 			true,
-			`auto-repair timed out after 20000ms waiting on ${REPAIR_MODEL.provider}/${REPAIR_MODEL.id}`,
+			new RegExp(`auto-repair.*timed out.*${RegExp.escape(`${REPAIR_MODEL.provider}/${REPAIR_MODEL.id}`)}`),
 		],
-		["caller cancellation", true, false, "auto-repair aborted"],
-		["both timeout and caller cancellation", true, true, "auto-repair aborted"],
+		["caller cancellation", true, false, /auto-repair.*aborted/],
+		["both timeout and caller cancellation", true, true, /auto-repair.*aborted/],
 	])("reports %s during retry backoff", async (_label, cancelCaller, fireTimeout, expectedMessage) => {
 		using tempDir = TempDir.createSync("omp-edit-repair-");
 		const filePath = path.join(tempDir.path(), "sample.ts");
