@@ -1825,6 +1825,69 @@ async function virtualEnvOverlay(dir: string): Promise<Record<string, string> | 
 	return undefined;
 }
 
+function resolveStartupTimeoutMs(initTimeoutMs?: number, signal?: AbortSignal): number {
+	const defaultStartupMs = signal ? LSP_STARTUP_MAX_MS : DEFAULT_REQUEST_TIMEOUT_MS;
+	return Math.min(initTimeoutMs ?? defaultStartupMs, LSP_STARTUP_MAX_MS);
+}
+
+function callerAbortError(config: ServerConfig, signal: AbortSignal): Error {
+	const err = abortReason(signal);
+	if (!isTimeoutError(signal.reason)) return err;
+	const command = config.resolvedCommand ?? config.command;
+	return new ToolError(`Failed to initialize LSP server ${command}: ${err.message}`);
+}
+
+function waitForPendingClient(
+	pending: PendingClient,
+	config: ServerConfig,
+	initTimeoutMs?: number,
+	signal?: AbortSignal,
+): Promise<LspClient> {
+	if (signal?.aborted) {
+		void pending.promise.catch(() => {});
+		return Promise.reject(callerAbortError(config, signal));
+	}
+	const timeoutMs = resolveStartupTimeoutMs(initTimeoutMs, signal);
+	const { promise, resolve, reject } = Promise.withResolvers<LspClient>();
+	let settled = false;
+	let timer: NodeJS.Timeout | undefined;
+	const cleanup = () => {
+		if (timer !== undefined) {
+			clearTimeout(timer);
+			timer = undefined;
+		}
+		signal?.removeEventListener("abort", onAbort);
+	};
+	const fail = (err: unknown) => {
+		if (settled) return;
+		settled = true;
+		cleanup();
+		reject(err);
+	};
+	const onAbort = () => {
+		if (signal) fail(callerAbortError(config, signal));
+	};
+
+	signal?.addEventListener("abort", onAbort, { once: true });
+	timer = setTimeout(() => {
+		const cause = new LspRequestTimeoutError("initialize", timeoutMs);
+		const command = config.resolvedCommand ?? config.command;
+		fail(new Error(`Failed to initialize LSP server ${command}: ${cause.message}`, { cause }));
+	}, timeoutMs);
+
+	void pending.promise.then(
+		client => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			resolve(client);
+		},
+		err => fail(err),
+	);
+
+	return promise;
+}
+
 /**
  * Get or create an LSP client for the given server configuration and working directory.
  * @param config - Server configuration
@@ -1850,7 +1913,7 @@ export async function getOrCreateClient(
 	// Check if another coroutine is already creating this client
 	const existingLock = clientLocks.get(key);
 	if (existingLock) {
-		return existingLock.promise;
+		return waitForPendingClient(existingLock, config, initTimeoutMs, signal);
 	}
 	if (invalidatedClientKeys.has(key)) {
 		throw new Error(`LSP configuration was superseded during reload: ${config.command}`);
@@ -1872,7 +1935,7 @@ export async function getOrCreateClient(
 			return clientAfterReload;
 		}
 		const lockAfterReload = clientLocks.get(key);
-		if (lockAfterReload) return lockAfterReload.promise;
+		if (lockAfterReload) return waitForPendingClient(lockAfterReload, config, initTimeoutMs, signal);
 		if (invalidatedClientKeys.has(key)) {
 			throw new Error(`LSP configuration was superseded during reload: ${config.command}`);
 		}
@@ -1976,8 +2039,7 @@ export async function getOrCreateClient(
 		// in the process, so its reader's records name none of them.
 		logger.withoutContext(() => startMessageReader(client));
 
-		const defaultStartupMs = signal ? LSP_STARTUP_MAX_MS : DEFAULT_REQUEST_TIMEOUT_MS;
-		const startupMs = Math.min(initTimeoutMs ?? defaultStartupMs, LSP_STARTUP_MAX_MS);
+		const startupMs = resolveStartupTimeoutMs(initTimeoutMs, signal);
 		const startup = new AbortController();
 		const startupTimer = setTimeout(
 			() => startup.abort(new LspRequestTimeoutError("initialize", startupMs)),

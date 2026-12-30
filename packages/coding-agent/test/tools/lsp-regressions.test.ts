@@ -49,7 +49,7 @@ import {
 import { fileToUri, uriToFile } from "@oh-my-pi/pi-coding-agent/lsp/uri";
 import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import type { FileChangeReport, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
+import { ToolAbortError, ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { clampTimeout } from "@oh-my-pi/pi-coding-agent/tools/tool-timeouts";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { getPluginsDir, sanitizeText, TempDir } from "@oh-my-pi/pi-utils";
@@ -4576,6 +4576,112 @@ describe("lsp regressions", () => {
 
 			const probe = lspClient.getOrCreateClient(FAKE_TS, cwd, undefined, AbortSignal.abort(new Error("probe")));
 			await expect(probe).rejects.not.toThrow("failed to initialize recently");
+		});
+
+		it("bounds concurrent callers joining an in-flight startup by their own signal and initTimeoutMs", async () => {
+			const unhandled = trackUnhandled();
+			const server = fakeServer({}, message => message.method === "initialize");
+			const firstController = new AbortController();
+			const first = lspClient.getOrCreateClient(FAKE_TS, cwd, undefined, firstController.signal);
+			const toOutcome = (promise: Promise<LspClient>) =>
+				promise.then(
+					() => "resolved" as const,
+					(err: unknown) => ({ err }),
+				);
+			const racePending = (outcome: Promise<"resolved" | { err: unknown }>) =>
+				Promise.race([outcome, flush(10).then(() => "pending" as const)]);
+			try {
+				const initialize = await server.waitFor("initialize");
+
+				const preAbortedReason = new Error("already cancelled");
+				const preAborted = await racePending(
+					toOutcome(lspClient.getOrCreateClient(FAKE_TS, cwd, 5_000, AbortSignal.abort(preAbortedReason))),
+				);
+				expect(preAborted).toEqual({ err: preAbortedReason });
+
+				const timeoutReason = new DOMException("The operation timed out.", "TimeoutError");
+				const preTimedOut = await racePending(
+					toOutcome(lspClient.getOrCreateClient(FAKE_TS, cwd, 5_000, AbortSignal.abort(timeoutReason))),
+				);
+				expect(preTimedOut).not.toBe("pending");
+				expect(preTimedOut).not.toBe("resolved");
+				if (typeof preTimedOut !== "string") {
+					expect(preTimedOut.err).toBeInstanceOf(ToolError);
+					expect((preTimedOut.err as Error).message).toContain(FAKE_TS.command);
+				}
+
+				const liveController = new AbortController();
+				const liveReason = new Error("second caller aborted");
+				const liveJoin = toOutcome(lspClient.getOrCreateClient(FAKE_TS, cwd, 5_000, liveController.signal));
+				liveController.abort(liveReason);
+				expect(await racePending(liveJoin)).toEqual({ err: liveReason });
+
+				vi.useFakeTimers();
+				try {
+					const shortJoin = toOutcome(lspClient.getOrCreateClient(FAKE_TS, cwd, 5_000, undefined));
+					await elapse(5_000, 10);
+					const shortOutcome = await racePending(shortJoin);
+					expect(shortOutcome).not.toBe("pending");
+					expect(shortOutcome).not.toBe("resolved");
+					if (typeof shortOutcome !== "string") {
+						expect(shortOutcome.err).toBeInstanceOf(Error);
+						expect((shortOutcome.err as Error).message).toContain(FAKE_TS.command);
+						expect((shortOutcome.err as Error).cause).toBeInstanceOf(lspClient.LspRequestTimeoutError);
+						expect(((shortOutcome.err as Error).cause as lspClient.LspRequestTimeoutError).timeoutMs).toBe(5_000);
+					}
+				} finally {
+					vi.useRealTimers();
+				}
+
+				expect(server.killed).toBe(false);
+				server.reply(initialize, { capabilities: {} });
+				const client = await first;
+				expect(client.status).toBe("ready");
+
+				const probe = await lspClient.getOrCreateClient(FAKE_TS, cwd, 5_000);
+				expect(probe).toBe(client);
+			} finally {
+				firstController.abort(new Error("cleanup"));
+				await first.catch(() => {});
+				expect(unhandled.release()).toEqual([]);
+			}
+		});
+
+		it("bounds concurrent callers joining a pending startup after a reload barrier", async () => {
+			const unhandled = trackUnhandled();
+			const oldServer = fakeServer();
+			await startClient({ args: ["old"] });
+			const newServer = fakeServer({}, message => message.method === "initialize");
+			const fresh = { ...FAKE_TS, args: ["new"] };
+			useServers({ "fake-lsp": fresh });
+
+			const reload = runLsp({ action: "reload", file: "*" });
+			const shutdown = await oldServer.waitFor("shutdown");
+			const freshOwnerController = new AbortController();
+			const freshOwner = lspClient.getOrCreateClient(fresh, cwd, undefined, freshOwnerController.signal);
+			const joinerController = new AbortController();
+			const joiner = lspClient.getOrCreateClient(fresh, cwd, 5_000, joinerController.signal).then(
+				() => "resolved" as const,
+				(err: unknown) => ({ err }),
+			);
+			try {
+				oldServer.reply(shutdown, null);
+				const initialize = await newServer.waitFor("initialize");
+				const joinerReason = new Error("joiner cancelled after reload");
+				joinerController.abort(joinerReason);
+				const joinerOutcome = await Promise.race([joiner, flush(10).then(() => "pending" as const)]);
+				expect(joinerOutcome).toEqual({ err: joinerReason });
+				expect(newServer.killed).toBe(false);
+
+				newServer.reply(initialize, { capabilities: {} });
+				expect((await freshOwner).status).toBe("ready");
+				expect(await reload).toContain("Reloaded fake-lsp");
+			} finally {
+				freshOwnerController.abort(new Error("cleanup"));
+				await freshOwner.catch(() => {});
+				await reload.catch(() => {});
+				expect(unhandled.release()).toEqual([]);
+			}
 		});
 
 		it("does not tear down when a caller aborts before its queued write reaches flush", async () => {
