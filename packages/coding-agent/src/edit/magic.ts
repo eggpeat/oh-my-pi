@@ -397,12 +397,6 @@ async function resolveApplier(session: ToolSession, signal?: AbortSignal): Promi
 	const timeout = AbortSignal.timeout(APPLY_TIMEOUT_MS);
 	const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
 	const ceiling = Math.min(model.maxTokens ?? COMPLETION_MAX_TOKENS, COMPLETION_MAX_TOKENS);
-	const abortError = () =>
-		new ToolError(
-			timeout.aborted && !signal?.aborted
-				? `The edit timed out after ${APPLY_TIMEOUT_MS / 1000}s waiting on ${name}; the file is unchanged.`
-				: "The edit was aborted; the file is unchanged.",
-		);
 	const complete = async (messages: Message[], tools: Tool[], section: SectionSession): Promise<AssistantMessage> => {
 		const journal = journalCompletion(session.sessionManager, {
 			purpose: "magic-edit",
@@ -442,12 +436,13 @@ async function resolveApplier(session: ToolSession, signal?: AbortSignal): Promi
 		} catch (error) {
 			// `retryTransientCompletion` rejects with the signal reason when aborted mid-backoff.
 			if (
-				combined.aborted &&
-				(error === combined.reason ||
+				signal?.aborted &&
+				(error === signal.reason ||
+					error === combined.reason ||
 					(error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")) ||
 					AIError.is(AIError.classify(error), AIError.Flag.Abort))
 			) {
-				throw abortError();
+				throw new ToolError("The edit was aborted; the file is unchanged.");
 			}
 			throw error;
 		}
@@ -456,7 +451,11 @@ async function resolveApplier(session: ToolSession, signal?: AbortSignal): Promi
 		}
 		// An abort during a completion resolves with empty content rather than rejecting.
 		if (response.stopReason === "aborted") {
-			throw abortError();
+			throw new ToolError(
+				timeout.aborted && !signal?.aborted
+					? `The edit timed out after ${APPLY_TIMEOUT_MS / 1000}s waiting on ${name}; the file is unchanged.`
+					: "The edit was aborted; the file is unchanged.",
+			);
 		}
 		return response;
 	};

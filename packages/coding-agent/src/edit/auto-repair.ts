@@ -441,6 +441,7 @@ export async function attemptEditAutoRepair(options: {
 			if (
 				signal.aborted &&
 				(error === signal.reason ||
+					error === options.signal?.reason ||
 					(error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")) ||
 					AIError.is(AIError.classify(error), AIError.Flag.Abort))
 			) {
