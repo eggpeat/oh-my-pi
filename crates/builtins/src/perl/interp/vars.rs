@@ -217,6 +217,14 @@ fn name_key(name: &str) -> (usize, usize) {
 	(key, name.len())
 }
 
+fn restores_method_or_isa(restore: &Restore) -> bool {
+	match restore {
+		Restore::Code(g, _) | Restore::Glob(_, g) => matches!(g.name.as_ref(), "DESTROY" | "AUTOLOAD" | "ISA"),
+		Restore::Array(g, _) => g.name.as_ref() == "ISA",
+		_ => false,
+	}
+}
+
 /// Whether a symbol name contains a package separator.
 pub(super) fn has_separator(name: &str) -> bool { name.as_bytes().windows(2).any(|w| w == b"::") }
 
@@ -410,9 +418,9 @@ impl Interp<'_> {
 	}
 
 	/// Call after installing or removing a glob's sub.
-	pub(in crate::perl) fn code_changed(&mut self, g: &Gv) {
+	pub(in crate::perl) fn code_changed(&mut self, g: &Gv) -> bool {
 		self.mark_package_changed(&g.pkg);
-		if matches!(g.name.as_ref(), "DESTROY" | "AUTOLOAD") { self.enroll_destructible(); }
+		matches!(g.name.as_ref(), "DESTROY" | "AUTOLOAD") && self.enroll_destructible()
 	}
 
 	/// Call after modifying an array: when it is some package's @ISA, invalidates method resolution and dies
@@ -673,8 +681,8 @@ impl Interp<'_> {
 	}
 
 	#[inline]
-	pub(super) fn pop_scope(&mut self) {
-		if self.scopes.len() == self.scope_base { return; }
+	pub(super) fn pop_scope(&mut self) -> bool {
+		if self.scopes.len() == self.scope_base { return false; }
 		self.scopes.depth -= 1;
 		let index = self.scopes.depth;
 		let scope = &mut self.scopes.slots[index];
@@ -683,21 +691,35 @@ impl Interp<'_> {
 		// cleanup callback may enter this same depth, so detach its record first.
 		if scope.undo.is_empty() && self.objects.is_empty() && self.pending.is_none() && self.tied_handles.is_empty() {
 			scope.clear_bindings();
-			return;
+			return false;
 		}
 		let scope = std::mem::take(scope);
-		self.restore_scope(scope);
+		self.restore_scope(scope)
 	}
 
 	#[cold]
-	fn restore_scope(&mut self, mut scope: Scope) {
+	fn restore_scope(&mut self, mut scope: Scope) -> bool {
 		// An empty capture pad normally needs no scope record. Materialize it
 		// before cleanup can call Perl, so a restore/destructor cannot publish
 		// bindings into the suspended caller's last scope.
 		if self.scopes.len() == self.scope_base && self.lexicals.frame != 0 {
 			self.push_scope();
 		}
-		while let Some(restore) = scope.undo.pop() { self.apply_restore(restore); }
+		let mut enrolled = false;
+		while let Some(undo) = scope.undo.pop() {
+			// Release lexicals declared after this `local` in reverse order before
+			// restoring it, and drain objects freed under the active method/@ISA.
+			while scope.declarations.len() > undo.declarations { scope.declarations.pop(); }
+			while scope.pad.len() > undo.pad { scope.pad.pop(); }
+			if !self.objects.is_empty() && restores_method_or_isa(&undo.restore)
+				&& let Err(flow) = self.drain_destructors(false) {
+				self.defer(flow);
+			}
+			enrolled |= self.apply_restore(undo.restore);
+		}
+		while scope.declarations.pop().is_some() {}
+		while scope.pad.pop().is_some() {}
+		enrolled
 	}
 
 	/// Number of `local` restores pending in the innermost scope (a mark for `unwind_locals`).
@@ -709,21 +731,27 @@ impl Interp<'_> {
 		let Some(scope) = self.scopes.last_mut() else { return };
 		if scope.undo.len() <= mark { return; }
 		let restores = scope.undo.split_off(mark);
-		for restore in restores.into_iter().rev() { self.apply_restore(restore); }
+		for undo in restores.into_iter().rev() {
+			if !self.objects.is_empty() && restores_method_or_isa(&undo.restore)
+				&& let Err(flow) = self.drain_destructors(false) {
+				self.defer(flow);
+			}
+			self.apply_restore(undo.restore);
+		}
 	}
 
-	fn apply_restore(&mut self, restore: Restore) {
+	fn apply_restore(&mut self, restore: Restore) -> bool {
 			match restore {
 				Restore::Scalar(g, old) => { g.scalar.replace(old); }
 				Restore::Array(g, old) => {
 					g.array.replace(old);
 					if g.name.as_ref() == "ISA" {
 						self.mark_package_changed(&g.pkg);
-						self.enroll_destructible();
+						return self.enroll_destructible();
 					}
 				}
 				Restore::Hash(g, old) => { g.hash.replace(old); }
-				Restore::Code(g, old) => { g.code.replace(old); self.code_changed(&g); }
+				Restore::Code(g, old) => { g.code.replace(old); return self.code_changed(&g); }
 				Restore::Glob(name, old) => {
 					let current = self.symbols.get(&name).and_then(|g| g.io.borrow().clone());
 					if let (Some(current), Some(original)) = (current, old.io.borrow().clone())
@@ -735,7 +763,7 @@ impl Interp<'_> {
 					self.stash(&old.pkg).entries_mut().insert(key, new_sv(Value::Glob(old.clone())));
 					self.symbols.insert(name, old);
 					self.symbols_changed();
-					if enroll { self.enroll_destructible(); }
+					return enroll && self.enroll_destructible();
 				}
 				Restore::ArrayElem(a, i, old, old_len) => {
 					let mut elems = a.elems_mut();
@@ -770,10 +798,13 @@ impl Interp<'_> {
 					if let Err(flow) = result { self.defer(flow); }
 				}
 			}
+			false
 	}
 
 	fn add_restore(&mut self, restore: Restore) {
-		if let Some(scope) = self.scopes.last_mut() { scope.undo.push(restore); }
+		if let Some(scope) = self.scopes.last_mut() {
+			scope.undo.push(Undo { pad: scope.pad.len(), declarations: scope.declarations.len(), restore });
+		}
 	}
 
 	#[inline(always)]

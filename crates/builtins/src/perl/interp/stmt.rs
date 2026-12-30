@@ -300,7 +300,7 @@ impl Interp<'_> {
 	}
 
 	pub async fn run_block_async(&mut self, b: &Block, cx: Cx) -> PResult<Ret> {
-		self.nested(async move |this| this.scoped_async(async move |this| this.run_statements_async(b, cx).await).await).await
+		self.nested(async move |this| this.scoped_ret_async(async move |this| this.run_statements_async(b, cx).await).await).await
 	}
 
 	/// Run `f` in a scope of its own that also restores the match variables, as every Perl block does.
@@ -311,9 +311,23 @@ impl Interp<'_> {
 		result
 	}
 
+	pub(super) fn scoped_ret(&mut self, f: impl FnOnce(&mut Self) -> PResult<Ret>) -> PResult<Ret> {
+		let saved_match = self.last_match.clone();
+		let result = self.scope_slots_ret(f);
+		self.last_match = saved_match;
+		result
+	}
+
 	pub(super) async fn scoped_async<T>(&mut self, f: impl AsyncFnOnce(&mut Self) -> PResult<T>) -> PResult<T> {
 		let saved_match = self.last_match.clone();
 		let result = self.scope_slots_async(f).await;
+		self.last_match = saved_match;
+		result
+	}
+
+	pub(super) async fn scoped_ret_async(&mut self, f: impl AsyncFnOnce(&mut Self) -> PResult<Ret>) -> PResult<Ret> {
+		let saved_match = self.last_match.clone();
+		let result = self.scope_slots_ret_async(f).await;
 		self.last_match = saved_match;
 		result
 	}
@@ -331,6 +345,18 @@ impl Interp<'_> {
 		self.finish_scope(result)
 	}
 
+	pub(super) fn scope_slots_ret(&mut self, f: impl FnOnce(&mut Self) -> PResult<Ret>) -> PResult<Ret> {
+		let package = self.package.clone();
+		let hints = self.active_hints.clone();
+		self.push_scope();
+		let result = f(self);
+		let enrolled = self.pop_scope();
+		self.package = package;
+		self.active_hints = hints;
+		if enrolled && let Ok(ret) = &result { self.track_ret(ret); }
+		self.finish_scope(result)
+	}
+
 	async fn scope_slots_async<T>(&mut self, f: impl AsyncFnOnce(&mut Self) -> PResult<T>) -> PResult<T> {
 		let package = self.package.clone();
 		let hints = self.active_hints.clone();
@@ -339,6 +365,18 @@ impl Interp<'_> {
 		self.pop_scope();
 		self.package = package;
 		self.active_hints = hints;
+		self.finish_scope(result)
+	}
+
+	async fn scope_slots_ret_async(&mut self, f: impl AsyncFnOnce(&mut Self) -> PResult<Ret>) -> PResult<Ret> {
+		let package = self.package.clone();
+		let hints = self.active_hints.clone();
+		self.push_scope();
+		let result = f(self).await;
+		let enrolled = self.pop_scope();
+		self.package = package;
+		self.active_hints = hints;
+		if enrolled && let Ok(ret) = &result { self.track_ret(ret); }
 		self.finish_scope(result)
 	}
 
@@ -533,7 +571,7 @@ impl Interp<'_> {
 		match &stmt.kind {
 			StmtKind::Empty => Ok(Ret::no_value(cx)),
 			StmtKind::Expr(e) => self.eval_async(e, cx).await,
-			StmtKind::Block(body, continue_) => self.scoped_async(async move |this| { 
+			StmtKind::Block(body, continue_) => self.scoped_ret_async(async move |this| { 
 				match this.run_iteration(body, continue_.as_ref(), label, cx).await? {
 					Loop::Value(v) => Ok(v), _ => Ok(Ret::no_value(cx)),
 				}
@@ -610,7 +648,7 @@ impl Interp<'_> {
 			StmtKind::Sub(sub) => { self.install_runtime_sub(sub)?; Ok(Ret::no_value(cx)) }
 			StmtKind::Package(package) => {
 				if let Some(block) = &package.block {
-					self.scoped_async(async move |this| { 
+					self.scoped_ret_async(async move |this| { 
 						this.set_package(package).await?;
 						this.run_statements_async(block, cx).await
 					 }).await
@@ -657,15 +695,18 @@ impl Interp<'_> {
 				this.when_exit(out)
 			 }).await,
 			StmtKind::Try(body, exception, catch) => match self.run_block_async(body, cx).await {
-				Err(Flow::Die(v)) => self.scoped_async(async move |this| { 
-					if let ExprKind::Variable(Sigil::Scalar, name) = &ungroup(exception).kind {
-						this.put_pad(Sigil::Scalar, name.clone(), Slot::Scalar(new_sv(v)));
-					} else {
-						let s = this.eval_lvalue_async(exception).await?;
-						this.write_sv(&s, v)?;
-					}
-					this.run_statements_async(catch, cx).await
-				 }).await,
+				Err(Flow::Die(v)) => {
+					if let Value::Ref(r) = &v { self.track_object(r); }
+					self.scoped_ret_async(async move |this| { 
+						if let ExprKind::Variable(Sigil::Scalar, name) = &ungroup(exception).kind {
+							this.put_pad(Sigil::Scalar, name.clone(), Slot::Scalar(new_sv(v)));
+						} else {
+							let s = this.eval_lvalue_async(exception).await?;
+							this.write_sv(&s, v)?;
+						}
+						this.run_statements_async(catch, cx).await
+					 }).await
+				}
 				out => out,
 			},
 		}

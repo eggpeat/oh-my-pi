@@ -315,7 +315,7 @@ impl Interp<'_> {
 
 	/// Enroll an object whose class has a destructor. The registry is scanned at every statement, so
 	/// the others stay out of it until `enroll_destructible` finds that their class gained one.
-	fn track_object(&mut self, r: &Ref) {
+	pub(super) fn track_object(&mut self, r: &Ref) {
 		let Some(class) = r.blessed() else { return; };
 		if self.undestroyed.contains(&class) { return; }
 		let addr = r.addr();
@@ -329,14 +329,16 @@ impl Interp<'_> {
 	}
 
 	/// Enroll the live objects of classes that had no destructor when the objects were blessed, but have one now.
-	pub(in crate::perl) fn enroll_destructible(&mut self) {
-		if self.undestroyed.is_empty() { return; }
+	/// Returns whether any class became destructible (callers holding an unstored block result must track it too).
+	pub(in crate::perl) fn enroll_destructible(&mut self) -> bool {
+		if self.undestroyed.is_empty() { return false; }
 		let gained: Vec<_> = self.undestroyed.iter().filter(|class| self.destructible(class)).cloned().collect();
-		if gained.is_empty() { return; }
+		if gained.is_empty() { return false; }
 		for class in &gained { self.undestroyed.remove(class); }
 		for r in value::tracked_references() {
 			if r.blessed().is_some_and(|class| gained.contains(&class)) { self.track_object(&r); }
 		}
+		true
 	}
 
 	pub(super) fn track_ret(&mut self, r: &Ret) {

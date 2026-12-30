@@ -235,12 +235,18 @@ impl CallFrame {
 	}
 }
 
+struct Undo {
+	pad: usize,
+	declarations: usize,
+	restore: Restore,
+}
+
 #[derive(Default)]
 struct Scope {
 	lexical_mark: usize,
 	pad: Pad,
 	declarations: Pad,
-	undo: Vec<Restore>,
+	undo: Vec<Undo>,
 	spare_number: Option<Sv>,
 }
 

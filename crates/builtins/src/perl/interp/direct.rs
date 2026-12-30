@@ -974,7 +974,7 @@ impl Interp<'_> {
 			match &stmt.kind {
 				StmtKind::Empty => return Ok(Ret::no_value(cx)),
 				StmtKind::Expr(e) => return self.direct(e, cx),
-				StmtKind::Block(body, cont) => return self.nested_sync(|this| this.scoped(|this| {
+				StmtKind::Block(body, cont) => return self.nested_sync(|this| this.scoped_ret(|this| {
 					Ok(match this.direct_iteration(body, cont.as_ref(), label, cx)? { Loop::Value(value) => value, _ => Ret::no_value(cx) })
 				})),
 				StmtKind::If(branches, otherwise) => {
@@ -1091,9 +1091,14 @@ impl Interp<'_> {
 	#[inline]
 	fn direct_block(&mut self, block: &Block, cx: Cx) -> PResult<Ret> {
 		let saved_match = self.last_match.clone();
-		let result = self.scope_unless(block.scope.body_free.get(), |this| if cx == Cx::Void {
-			this.direct_effects(block).map(|()| Ret::no_value(cx))
-		} else { this.direct_statements(block, cx, 0, Ret::no_value(cx)) });
+		let result = if block.scope.body_free.get() {
+			if cx == Cx::Void { self.direct_effects(block).map(|()| Ret::no_value(cx)) }
+			else { self.direct_statements(block, cx, 0, Ret::no_value(cx)) }
+		} else {
+			self.scope_slots_ret(|this| if cx == Cx::Void {
+				this.direct_effects(block).map(|()| Ret::no_value(cx))
+			} else { this.direct_statements(block, cx, 0, Ret::no_value(cx)) })
+		};
 		self.last_match = saved_match;
 		result
 	}
