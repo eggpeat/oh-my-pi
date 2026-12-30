@@ -493,9 +493,9 @@ impl Interp<'_> {
 				for (test, negate, block) in branches {
 					let value = self.eval_scalar_async(test).await?;
 					self.commit_declarations();
-					if self.truthy(&value)? != *negate { return self.scoped_async(async move |this| Box::pin(this.run_lvalue_body(block, cx)).await).await; }
+					if self.truthy(&value)? != *negate { return self.scoped_ret_async(async move |this| Box::pin(this.run_lvalue_body(block, cx)).await).await; }
 				}
-				if let Some(block) = otherwise { return self.scoped_async(async move |this| Box::pin(this.run_lvalue_body(block, cx)).await).await; }
+				if let Some(block) = otherwise { return self.scoped_ret_async(async move |this| Box::pin(this.run_lvalue_body(block, cx)).await).await; }
 				Err(self.die_msg("Can't return undef from lvalue subroutine"))
 			}
 			_ => Err(self.die_msg("Can't return a temporary from lvalue subroutine")),
@@ -1022,7 +1022,7 @@ impl Interp<'_> {
 		let pad = self.enter_pad(&body.pad);
 		let loc = self.location();
 		let persistent = std::mem::replace(&mut self.persistent, body.persistent.clone());
-		let result = self.scoped(|i| {
+		let result = self.scoped_ret(|i| {
 			i.package = body.package.clone();
 			i.active_hints = body.hints.clone();
 			i.run_statements(&body.block, Cx::Scalar)
@@ -1092,8 +1092,19 @@ impl Interp<'_> {
 			out => out,
 		};
 		match out {
-			Err(Flow::Die(v)) if !require => { error.replace(v); Ok(Ret::no_value(cx)) }
-			Ok(v) | Err(Flow::Return(v)) => { error.replace(Value::bytes(b"")); Ok(v.in_context(cx)) }
+			Err(Flow::Die(v)) if !require => {
+				if let Value::Ref(r) = &v { self.track_object(r); }
+				value::track_cell(&error, &v);
+				error.replace(v);
+				Ok(Ret::no_value(cx))
+			}
+			Ok(v) => { error.replace(Value::bytes(b"")); Ok(v.in_context(cx)) }
+			Err(Flow::Return(v)) => {
+				error.replace(Value::bytes(b""));
+				let v = v.in_context(cx);
+				self.track_ret(&v);
+				Ok(v)
+			}
 			out => out,
 		}
 	}
@@ -1122,8 +1133,19 @@ impl Interp<'_> {
 			out => out,
 		};
 		match out {
-			Err(Flow::Die(v)) if !require => { error.replace(v); Ok(Ret::no_value(cx)) }
-			Ok(v) | Err(Flow::Return(v)) => { error.replace(Value::bytes(b"")); Ok(v.in_context(cx)) }
+			Err(Flow::Die(v)) if !require => {
+				if let Value::Ref(r) = &v { self.track_object(r); }
+				value::track_cell(&error, &v);
+				error.replace(v);
+				Ok(Ret::no_value(cx))
+			}
+			Ok(v) => { error.replace(Value::bytes(b"")); Ok(v.in_context(cx)) }
+			Err(Flow::Return(v)) => {
+				error.replace(Value::bytes(b""));
+				let v = v.in_context(cx);
+				self.track_ret(&v);
+				Ok(v)
+			}
 			out => out,
 		}
 	}

@@ -217,6 +217,14 @@ fn name_key(name: &str) -> (usize, usize) {
 	(key, name.len())
 }
 
+fn restores_method_or_isa(restore: &Restore) -> bool {
+	match restore {
+		Restore::Code(g, _) | Restore::Glob(_, g) => matches!(g.name.as_ref(), "DESTROY" | "AUTOLOAD" | "ISA"),
+		Restore::Array(g, _) => g.name.as_ref() == "ISA",
+		_ => false,
+	}
+}
+
 /// Whether a symbol name contains a package separator.
 pub(super) fn has_separator(name: &str) -> bool { name.as_bytes().windows(2).any(|w| w == b"::") }
 
@@ -410,9 +418,9 @@ impl Interp<'_> {
 	}
 
 	/// Call after installing or removing a glob's sub.
-	pub(in crate::perl) fn code_changed(&mut self, g: &Gv) {
+	pub(in crate::perl) fn code_changed(&mut self, g: &Gv) -> bool {
 		self.mark_package_changed(&g.pkg);
-		if matches!(g.name.as_ref(), "DESTROY" | "AUTOLOAD") { self.enroll_destructible(); }
+		matches!(g.name.as_ref(), "DESTROY" | "AUTOLOAD") && self.enroll_destructible()
 	}
 
 	/// Call after modifying an array: when it is some package's @ISA, invalidates method resolution and dies
@@ -658,11 +666,31 @@ impl Interp<'_> {
 		let first = std::mem::replace(&mut self.scope_base, outer);
 		if let Some(base) = self.scopes.get(first) { self.lexicals.unwind(base.lexical_mark); }
 		self.lexicals.frame -= 1;
+		let before = self.pending_addrs();
 		for scope in &mut self.scopes[first..] {
 			scope.clear_bindings();
 			scope.undo.clear();
 		}
+		self.note_released_since(before);
 		self.scopes.depth = first;
+	}
+
+	/// Addresses of the objects whose registry entry is their only owner, before a release; `None` when no
+	/// object is tracked at all.
+	pub(super) fn pending_addrs(&self) -> Option<FxHashSet<usize>> {
+		(!self.objects.is_empty()).then(|| self.objects.iter()
+			.filter(|(_, r)| super::object::count_ref(r) == 1).map(|(addr, _)| *addr).collect())
+	}
+
+	/// Remember the objects a scope release just dropped, so their destructors run before a block's `local`
+	/// restores. Statement temporaries stay out of it: perl frees them at the next statement boundary.
+	pub(super) fn note_released_since(&mut self, before: Option<FxHashSet<usize>>) {
+		let Some(before) = before else { return };
+		if self.objects.is_empty() { return; }
+		let fresh: Vec<usize> = self.objects.iter()
+			.filter(|(addr, r)| !before.contains(*addr) && super::object::count_ref(r) == 1)
+			.map(|(addr, _)| *addr).collect();
+		self.released.extend(fresh);
 	}
 
 	pub(super) fn push_scope(&mut self) {
@@ -673,8 +701,8 @@ impl Interp<'_> {
 	}
 
 	#[inline]
-	pub(super) fn pop_scope(&mut self) {
-		if self.scopes.len() == self.scope_base { return; }
+	pub(super) fn pop_scope(&mut self) -> bool {
+		if self.scopes.len() == self.scope_base { return false; }
 		self.scopes.depth -= 1;
 		let index = self.scopes.depth;
 		let scope = &mut self.scopes.slots[index];
@@ -683,21 +711,37 @@ impl Interp<'_> {
 		// cleanup callback may enter this same depth, so detach its record first.
 		if scope.undo.is_empty() && self.objects.is_empty() && self.pending.is_none() && self.tied_handles.is_empty() {
 			scope.clear_bindings();
-			return;
+			return false;
 		}
 		let scope = std::mem::take(scope);
-		self.restore_scope(scope);
+		self.restore_scope(scope)
 	}
 
 	#[cold]
-	fn restore_scope(&mut self, mut scope: Scope) {
+	fn restore_scope(&mut self, mut scope: Scope) -> bool {
 		// An empty capture pad normally needs no scope record. Materialize it
 		// before cleanup can call Perl, so a restore/destructor cannot publish
 		// bindings into the suspended caller's last scope.
 		if self.scopes.len() == self.scope_base && self.lexicals.frame != 0 {
 			self.push_scope();
 		}
-		while let Some(restore) = scope.undo.pop() { self.apply_restore(restore); }
+		let mut enrolled = false;
+		while let Some(undo) = scope.undo.pop() {
+			// Release lexicals declared after this `local` in reverse order before restoring it, and run
+			// destructors for what that release dropped under the active method/@ISA. The temporaries of the
+			// block's last statement stay pending: perl frees them at the next statement boundary, past these.
+			let before = self.pending_addrs();
+			while scope.declarations.len() > undo.declarations { scope.declarations.pop(); }
+			while scope.pad.len() > undo.pad { scope.pad.pop(); }
+			self.note_released_since(before);
+			if restores_method_or_isa(&undo.restore) && let Err(flow) = self.drain_released() { self.defer(flow); }
+			enrolled |= self.apply_restore(undo.restore);
+		}
+		let before = self.pending_addrs();
+		while scope.declarations.pop().is_some() {}
+		while scope.pad.pop().is_some() {}
+		self.note_released_since(before);
+		enrolled
 	}
 
 	/// Number of `local` restores pending in the innermost scope (a mark for `unwind_locals`).
@@ -709,15 +753,24 @@ impl Interp<'_> {
 		let Some(scope) = self.scopes.last_mut() else { return };
 		if scope.undo.len() <= mark { return; }
 		let restores = scope.undo.split_off(mark);
-		for restore in restores.into_iter().rev() { self.apply_restore(restore); }
+		for undo in restores.into_iter().rev() {
+			if restores_method_or_isa(&undo.restore) && let Err(flow) = self.drain_released() { self.defer(flow); }
+			self.apply_restore(undo.restore);
+		}
 	}
 
-	fn apply_restore(&mut self, restore: Restore) {
+	fn apply_restore(&mut self, restore: Restore) -> bool {
 			match restore {
 				Restore::Scalar(g, old) => { g.scalar.replace(old); }
-				Restore::Array(g, old) => { g.array.replace(old); }
+				Restore::Array(g, old) => {
+					g.array.replace(old);
+					if g.name.as_ref() == "ISA" {
+						self.mark_package_changed(&g.pkg);
+						return self.enroll_destructible();
+					}
+				}
 				Restore::Hash(g, old) => { g.hash.replace(old); }
-				Restore::Code(g, old) => { g.code.replace(old); self.code_changed(&g); }
+				Restore::Code(g, old) => { g.code.replace(old); return self.code_changed(&g); }
 				Restore::Glob(name, old) => {
 					let current = self.symbols.get(&name).and_then(|g| g.io.borrow().clone());
 					if let (Some(current), Some(original)) = (current, old.io.borrow().clone())
@@ -725,9 +778,11 @@ impl Interp<'_> {
 						self.set_selected(original);
 					}
 					let key = hash_key(&old.name);
+					let enroll = matches!(old.name.as_ref(), "DESTROY" | "AUTOLOAD" | "ISA");
 					self.stash(&old.pkg).entries_mut().insert(key, new_sv(Value::Glob(old.clone())));
 					self.symbols.insert(name, old);
 					self.symbols_changed();
+					return enroll && self.enroll_destructible();
 				}
 				Restore::ArrayElem(a, i, old, old_len) => {
 					let mut elems = a.elems_mut();
@@ -762,10 +817,13 @@ impl Interp<'_> {
 					if let Err(flow) = result { self.defer(flow); }
 				}
 			}
+			false
 	}
 
 	fn add_restore(&mut self, restore: Restore) {
-		if let Some(scope) = self.scopes.last_mut() { scope.undo.push(restore); }
+		if let Some(scope) = self.scopes.last_mut() {
+			scope.undo.push(Undo { pad: scope.pad.len(), declarations: scope.declarations.len(), restore });
+		}
 	}
 
 	#[inline(always)]
@@ -1089,7 +1147,14 @@ impl Interp<'_> {
 					match bound {
 						Slot::Scalar(sv) if name.as_ref() == "_" => return self.with_topic_async(sv, f).await,
 						Slot::Scalar(sv) => { let old = gv.scalar.replace(sv); self.add_restore(Restore::Scalar(gv, old)); }
-						Slot::Array(av) => { let old = gv.array.replace(av); self.add_restore(Restore::Array(gv, old)); }
+						Slot::Array(av) => {
+							let old = gv.array.replace(av);
+							if gv.name.as_ref() == "ISA" {
+								self.mark_package_changed(&gv.pkg);
+								self.enroll_destructible();
+							}
+							self.add_restore(Restore::Array(gv, old));
+						}
 						Slot::Hash(hv) => { let old = gv.hash.replace(hv); self.add_restore(Restore::Hash(gv, old)); }
 						Slot::Code(cv) => { let old = gv.code.replace(Some(cv)); self.code_changed(&gv); self.add_restore(Restore::Code(gv, old)); }
 						_ => return Err(self.die_msg("Can't modify reference constructor in foreach loop")),
@@ -1178,6 +1243,15 @@ impl Interp<'_> {
 	pub fn is_readonly_sv(&self, sv: &Sv) -> bool { sv.readonly() }
 
 	pub(super) fn store_sv(&mut self, sv: &Sv, value: Value) -> PResult<Option<Value>> {
+		// An explicit write frees the value it displaced at once, so its destructor runs before any `local`
+		// restore the enclosing block makes (statement temporaries run after them).
+		let old = (!self.objects.is_empty()).then(|| sv.get());
+		let result = self.store_sv_into(sv, value);
+		if let Some(old) = old { self.note_released(&old); }
+		result
+	}
+
+	fn store_sv_into(&mut self, sv: &Sv, value: Value) -> PResult<Option<Value>> {
 		if !sv.registered() && !sv.has_read_magic() {
 			value::track_cell(sv, &value);
 			sv.set(value);
@@ -2118,6 +2192,10 @@ impl Interp<'_> {
 				}
 				Sigil::Glob => {
 					let new = new_gv(g.pkg.clone(), g.name.clone());
+					if g.name.as_ref() == "ISA" {
+						self.isa_globs.retain(|w| w.strong_count() > 0);
+						self.isa_globs.push(Rc::downgrade(&new));
+					}
 					// The default output handle is this glob's (perl keeps the GV and swaps its GP): output goes to
 					// the fresh, unopened slot until the glob is restored.
 					let selected = self.selected();
@@ -2315,7 +2393,13 @@ impl Interp<'_> {
 	fn assign_glob(&mut self, g: &Gv, value: Value) -> PResult<()> {
 		match value {
 			Value::Ref(Ref::Scalar(s)) => { g.scalar.replace(s); }
-			Value::Ref(Ref::Array(a)) => { g.array.replace(a); if g.name.as_ref() == "ISA" { self.mark_package_changed(&g.pkg); } }
+			Value::Ref(Ref::Array(a)) => {
+				g.array.replace(a);
+				if g.name.as_ref() == "ISA" {
+					self.mark_package_changed(&g.pkg);
+					self.enroll_destructible();
+				}
+			}
 			Value::Ref(Ref::Hash(h)) => { g.hash.replace(h); }
 			Value::Ref(Ref::Code(c)) => {
 				let old = g.code.borrow().clone();
@@ -2359,6 +2443,8 @@ impl Interp<'_> {
 						Some(io)
 					} else { io };
 					g.io.replace(io);
+					self.code_changed(g);
+					if g.name.as_ref() == "ISA" { self.enroll_destructible(); }
 				}
 			}
 			// A plain scalar names the glob to alias (`*x = "y"`, `*x = 1` is `*main::1`).
@@ -2373,6 +2459,13 @@ impl Interp<'_> {
 	}
 
 	pub(super) async fn fill_hash_async(&mut self, h: &Hv, values: impl IntoIterator<Item = Value>) -> PResult<()> {
+		let before = self.pending_addrs();
+		let result = self.fill_hash_into(h, values).await;
+		self.note_released_since(before);
+		result
+	}
+
+	async fn fill_hash_into(&mut self, h: &Hv, values: impl IntoIterator<Item = Value>) -> PResult<()> {
 		let mut values = values.into_iter();
 		if let Some(obj) = self.tied_hash(h) {
 			self.call_method(obj.clone(), "CLEAR", Vec::new(), Cx::Void)?;
@@ -2408,6 +2501,13 @@ impl Interp<'_> {
 	}
 
 	async fn assign_array(&mut self, array: &Av, values: impl IntoIterator<Item = Value>) -> PResult<()> {
+		let before = self.pending_addrs();
+		let result = self.assign_array_into(array, values).await;
+		self.note_released_since(before);
+		result
+	}
+
+	async fn assign_array_into(&mut self, array: &Av, values: impl IntoIterator<Item = Value>) -> PResult<()> {
 		if Rc::weak_count(array) != 0 {
 			// Both readonly marks and `each` cursors hold a Weak.
 			if modules::readonly_array(self, array) { return Err(self.die_msg("Modification of a read-only value attempted")); }
@@ -2699,6 +2799,7 @@ impl Interp<'_> {
 				}
 				Target::Glob(g) => {
 					g.scalar.replace(new_sv(Value::Undef)); g.array.replace(new_av(Vec::new())); g.hash.replace(new_hv()); g.code.replace(None); g.io.replace(None);
+					self.code_changed(&g);
 				}
 				t => { self.write_target(t, Value::Undef)?; }
 			}
@@ -2781,7 +2882,7 @@ impl Interp<'_> {
 	async fn delete_elem(&mut self, el: Element, local: bool) -> PResult<Sv> {
 		if local { return Box::pin(self.local_elem(el, true)).await; }
 		if let Some((object, key)) = self.tied_element(&el)? { return self.call_method(object, "DELETE", vec![key], Cx::Scalar).map(|r| new_sv(r.scalar())); }
-		Ok(match el {
+		let removed = match el {
 			Element::Hash(h, k) => {
 				modules::check_hash_access(self, &h, &k, modules::HashAccess::Delete)?;
 				let removed = h.entries_mut().shift_remove_full(&k);
@@ -2809,7 +2910,11 @@ impl Interp<'_> {
 				}
 				old.map_or_else(|| new_sv(Value::Undef), |s| if Rc::ptr_eq(&s, &self.hole) { new_sv(Value::Undef) } else { s })
 			}
-		})
+		};
+		// `delete` hands the removed element back for the statement to drop: its destructor belongs to this
+		// write, so it runs before any `local` restore the enclosing block makes.
+		self.note_released(&removed.get());
+		Ok(removed)
 	}
 
 	/// Alias leaves for which neither evaluation nor lvalue resolution can call Perl.

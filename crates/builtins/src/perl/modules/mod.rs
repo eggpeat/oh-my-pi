@@ -229,4 +229,5 @@ fn alias(interp: &mut Interp<'_>, from: &str, to: &str, sigil: u8) {
 	if matches!(sigil, b'&' | b'*') { *to.code.borrow_mut() = from.code.borrow().clone(); }
 	if sigil == b'*' { *to.io.borrow_mut() = from.io.borrow().clone(); }
 	if sigil != b'$' { interp.code_changed(&to); }
+	if matches!(sigil, b'@' | b'*') && to.name.as_ref() == "ISA" { interp.enroll_destructible(); }
 }
