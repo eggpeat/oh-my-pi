@@ -19,9 +19,10 @@
 //! that input. Only one in a loop that never tried to read an input that is
 //! over without a byte left is leftover work like any other. A program started
 //! on that input counts as a read, and only the reader's own loops count, not
-//! those of its children. A vproc with a trap due or running is spared until
-//! it is done. Any other reader that loops on after its input, and a trap that
-//! never ends, run on, as in bash.
+//! those of its children. A vproc with a trap due or running, and the
+//! foreground work it waits for, are spared until it is done. Any other reader
+//! that loops on after its input, and a trap that never ends, run on, as in
+//! bash.
 //!
 //! The judgement is derived from the vprocs alone, so nothing of it is
 //! externalized: a restored shell finds its orphans again
@@ -128,6 +129,12 @@ impl Shell {
 			let parent = p.parent?;
 			let process = self.procs.iter().find(|p| p.vpid == parent)?;
 			if process.jobs.by_vpid(vpid).is_some() {
+				return None;
+			}
+			// Background jobs stop at the job check above. Foreground work
+			// belongs to a running trap too; after the trap ends this walk
+			// reaches the orphan again.
+			if in_trap(process) && process.waiting_foreground() {
 				return None;
 			}
 			vpid = parent;
