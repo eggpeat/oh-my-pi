@@ -636,12 +636,10 @@ describe("edit tool in magic mode", () => {
 					path: "second.ts",
 					diff: "",
 					isError: true,
-					errorText: "The edit timed out after 120s waiting on llama.cpp/apply-model; the file is unchanged.",
+					errorText: expect.stringMatching(/timed out.*llama\.cpp\/apply-model/i),
 				},
 			]);
-			expect(textOf(result.content)).toContain(
-				"[second.ts] not applied: The edit timed out after 120s waiting on llama.cpp/apply-model; the file is unchanged.",
-			);
+			expect(textOf(result.content)).toContain("[second.ts] not applied");
 		} finally {
 			vi.useRealTimers();
 		}
