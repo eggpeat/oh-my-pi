@@ -6616,9 +6616,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			invalidateMedia();
 			refreshMediaRoster();
 			cfgMediaEnabled.listen(session, () => refreshMediaRoster());
-			let stencilAuth = peekStencilAuth(authStorage).status;
+			const stencilAuthKey = (): string => {
+				const auth = peekStencilAuth(authStorage);
+				return auth.status === "present" ? `present:${auth.token ?? ""}` : auth.status;
+			};
+			let stencilAuth = stencilAuthKey();
 			unsubscribeMediaCredentials = authStorage.credentials.onGeneration(() => {
-				const status = peekStencilAuth(authStorage).status;
+				const status = stencilAuthKey();
 				const loggedIn = status !== stencilAuth && status !== "missing";
 				stencilAuth = status;
 				invalidateMedia();
