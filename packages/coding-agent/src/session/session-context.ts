@@ -604,6 +604,9 @@ export function buildBranchContext(
 	// 3. Emit messages after compaction
 	const messages: AgentMessage[] = [];
 	const cacheMissExplainedAt: boolean[] = [];
+	// An omitted assistant must take its paired results with it, or replayers
+	// see tool results with no preceding tool call.
+	const omittedToolCallIds = new Set<string>();
 	let pendingReset = false;
 	let currentMode = "none";
 	let lastAssistantModel: string | undefined;
@@ -669,11 +672,21 @@ export function buildBranchContext(
 		if (entry.type === "message") {
 			if (
 				!options?.transcript &&
+				entry.message.role === "toolResult" &&
+				omittedToolCallIds.has(entry.message.toolCallId)
+			) {
+				return;
+			}
+			if (
+				!options?.transcript &&
 				entry.message.role === "assistant" &&
 				(isReplacedAttempt(entry.message) ||
 					isEmptyErrorTurn(entry.message) ||
 					(entry.message.stopReason === "error" && entry.message.errorRequiresCompaction === true))
 			) {
+				for (const block of entry.message.content) {
+					if (block.type === "toolCall") omittedToolCallIds.add(block.id);
+				}
 				return;
 			}
 			pushMessage(entry.message);

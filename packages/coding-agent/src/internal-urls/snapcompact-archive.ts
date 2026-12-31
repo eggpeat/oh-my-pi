@@ -54,10 +54,17 @@ export function* snapcompactArchiveItems({
 	{ entryId: string; call: ToolCall } | { entryId: string; result: ToolResultMessage }
 > {
 	const hiddenCalls = new Set<string>();
+	const replacedCalls = new Set<string>();
 	for (let i = start; i < end; i++) {
 		const entry = branch[i];
-		if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.collapsedAt !== undefined) {
-			hiddenCalls.add(entry.message.toolCallId);
+		if (entry.type !== "message") continue;
+		const message = entry.message;
+		if (message.role === "assistant" && isReplacedAttempt(message)) {
+			for (const block of message.content) {
+				if (block.type === "toolCall") replacedCalls.add(block.id);
+			}
+		} else if (message.role === "toolResult" && message.collapsedAt !== undefined) {
+			hiddenCalls.add(message.toolCallId);
 		}
 	}
 	for (let i = start; i < end; i++) {
@@ -68,7 +75,11 @@ export function* snapcompactArchiveItems({
 			for (const block of message.content) {
 				if (block.type === "toolCall" && !hiddenCalls.has(block.id)) yield { entryId: entry.id, call: block };
 			}
-		} else if (message.role === "toolResult" && message.collapsedAt === undefined) {
+		} else if (
+			message.role === "toolResult" &&
+			message.collapsedAt === undefined &&
+			!replacedCalls.has(message.toolCallId)
+		) {
 			yield { entryId: entry.id, result: message };
 		}
 	}
