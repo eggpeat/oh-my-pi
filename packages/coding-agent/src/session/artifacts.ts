@@ -120,7 +120,9 @@ export class ArtifactManager implements ArtifactManagerApi {
 
 	/** Rebind in place: nested sessions and published RPC handles keep the same manager. */
 	adoptProjectPaths(paths: readonly ProjectPathMove[]): void {
-		this.#dir = remapMovePath(this.#dir, paths);
+		const nextDir = remapMovePath(this.#dir, paths);
+		if (nextDir !== this.#dir) this.#dirCreated = false;
+		this.#dir = nextDir;
 		if (this.#sessionDir) this.#sessionDir = remapMovePath(this.#sessionDir, paths);
 	}
 

@@ -198,6 +198,12 @@ interface SteerTarget {
 	readonly sessionManager: AgentViewSessionManager;
 	/** The subagent's id; undefined for main. */
 	readonly agentId: string | undefined;
+	/** The agent's session id when the target was captured, if fixed (a span). */
+	readonly sessionId?: string;
+	/** Main's session id when the target was captured, if fixed (a span). */
+	readonly mainSessionId?: string;
+	/** Set on a working span once its run ends: a stopped span no longer sends. */
+	readonly ended?: "finished" | "stopped";
 }
 
 /** A message going to the span's agent as typed, and what shows its delivery: its turn, or the card of one that never started. */
@@ -675,11 +681,11 @@ export class BtwController {
 		return span;
 	}
 
-	/** Whether main, or the span's own agent, is on another session than when the span opened. */
-	#spanMoved(span: BtwSpan): boolean {
+	/** Whether main, or the target's own agent, is on another session than when it opened. */
+	#spanMoved(span: SteerTarget): boolean {
 		return (
-			span.mainSessionId !== this.ctx.sessionManager.getSessionId() ||
-			span.sessionId !== span.sessionManager.getSessionId()
+			(span.mainSessionId !== undefined && span.mainSessionId !== this.ctx.sessionManager.getSessionId()) ||
+			(span.sessionId !== undefined && span.sessionId !== span.sessionManager.getSessionId())
 		);
 	}
 
@@ -1229,7 +1235,9 @@ export class BtwController {
 			request.spanMessage &&
 			turnIndex !== undefined &&
 			getBtwLatestTurn(request.record).status === "error" &&
-			!this.#injects.has(getBtwTurnKey(request.record))
+			!this.#injects.has(getBtwTurnKey(request.record)) &&
+			!this.#spanMoved(span) &&
+			span.ended !== "stopped"
 		) {
 			const prev = span.metaByTurn.get(turnIndex) ?? { autoSteer: true };
 			span.metaByTurn.set(turnIndex, { ...prev, handBack: "agent", delivery: "sending" });
@@ -1501,6 +1509,10 @@ export class BtwController {
 		/** The question a side answer's text rewrites, whose magic keywords still apply. */
 		keywordSource?: string,
 	): Promise<void> {
+		if (this.#spanMoved(target)) {
+			cancel();
+			return;
+		}
 		const { session, sessionManager, agentId } = target;
 		if (isLocalAgentSession(session) && session.hasPendingDeferredExtensions) {
 			const generation = this.#generation;
@@ -1514,6 +1526,10 @@ export class BtwController {
 			}
 			if (generation !== this.#generation) return;
 			this.#awaitingExtensions.delete(key);
+			if (this.#spanMoved(target)) {
+				cancel();
+				return;
+			}
 			if (failure !== undefined || this.#transitionCount > 0 || sessionId !== sessionManager.getSessionId()) {
 				settle(false, failure);
 				return;
@@ -1579,6 +1595,10 @@ export class BtwController {
 			if (!admitted && !reclaimed) settle(false);
 		} catch (error) {
 			if (reclaimed) return;
+			if (this.#spanMoved(target) || target.ended === "stopped") {
+				cancel();
+				return;
+			}
 			const message = toError(error).message;
 			// Already in the steer queue or the transcript: it was sent, so keep the mark.
 			if (queued || lastUserMessage() !== userBefore) this.#error(message);
@@ -1612,21 +1632,24 @@ export class BtwController {
 	 */
 	async #closeView(end: boolean): Promise<void> {
 		this.#generation++;
-		// Only a session move ends delivery watches: a same-session history open disposes too while steers are queued.
+		// Only a session move or dispose ends delivery watches: a same-session history open keeps them while steers are queued.
 		const sessionId = this.ctx.sessionManager.getSessionId();
 		for (const [message, delivery] of this.#deliveries) {
-			if (delivery.sessionId !== sessionId) this.#stopWatchingDelivery(message);
+			if (end || delivery.sessionId !== sessionId) this.#stopWatchingDelivery(message);
 		}
 		for (const cancel of this.#awaitingExtensions.values()) cancel();
 		this.#awaitingExtensions.clear();
 		this.#transitionCount++;
 		try {
-			// Main moved to another session mid-run (no `agent_end`): every span ends, its held card goes away.
-			// The first history open closes the view too, within the same session: the spans stay.
-			for (const span of this.#spans.values()) if (this.#spanMoved(span)) this.#endSpan(span, "stopped");
-			if (end) for (const request of this.#btwRequests.values()) this.handleCancel(request);
-			for (const request of this.#spanRequests.values()) {
-				if (request.span && this.#spanMoved(request.span)) this.handleCancel(request);
+			// Dispose ends every span and cancels every running aside; a view change only ends spans whose session moved.
+			if (end) {
+				this.#endAllSpans();
+				for (const request of this.#btwRequests.values()) this.handleCancel(request);
+			} else {
+				for (const span of this.#spans.values()) if (this.#spanMoved(span)) this.#endSpan(span, "stopped");
+				for (const request of this.#spanRequests.values()) {
+					if (request.span && this.#spanMoved(request.span)) this.handleCancel(request);
+				}
 			}
 			// A timeout must stop the caller before it moves/deletes the old path.
 			// Keep the current view/store available until outstanding writes settle.
@@ -1685,6 +1708,16 @@ export class BtwController {
 		);
 	}
 
+	/** Ends every open span and cancels every running aside request; returns whether any may need flushing. */
+	#endAllSpans(): boolean {
+		let changed = this.#spans.size > 0;
+		for (const span of this.#spans.values()) this.#endSpan(span, "stopped");
+		for (const request of this.#spanRequests.values()) {
+			if (this.handleCancel(request)) changed = true;
+		}
+		return changed;
+	}
+
 	async withSessionMove(operation: () => Promise<boolean>): Promise<boolean> {
 		// An aside has no panel to cancel it from: the move stops it (see `dispose`).
 		if (this.#busy() || [...this.#btwRequests.values()].some(request => isRunning(request.record)))
@@ -1692,6 +1725,8 @@ export class BtwController {
 		this.#transitionCount++;
 		try {
 			await this.flush();
+			// Cancel running asides and flush before `operation()` can relocate the artifacts directory.
+			if (this.#endAllSpans()) await this.flush();
 			const moved = await operation();
 			if (moved) await this.dispose();
 			return moved;
@@ -1787,7 +1822,7 @@ export class BtwController {
 			const generation = this.#generation;
 			const stale = (): boolean =>
 				span
-					? this.#spanMoved(span)
+					? span.ended !== undefined || this.#spanMoved(span)
 					: signal?.aborted === true ||
 						generation !== this.#generation ||
 						store !== this.#store ||
@@ -1865,7 +1900,7 @@ export class BtwController {
 				return false;
 			}
 			if (
-				(span ? this.#spanMoved(span) : generation !== this.#generation) ||
+				(span ? span.ended !== undefined || this.#spanMoved(span) : generation !== this.#generation) ||
 				!this.#isActiveRequest(request) ||
 				!isRunning(request.record)
 			)
@@ -2101,7 +2136,12 @@ export class BtwController {
 				card.mainTurnsSinceSettled = 0;
 			}
 			// A failed span turn hands its message to main verbatim (`#spanTurnSettled`): keep the card live until that send finishes.
-			if (patch.status === "error" && !this.#injects.has(getBtwTurnKey(request.record))) {
+			if (
+				patch.status === "error" &&
+				!this.#injects.has(getBtwTurnKey(request.record)) &&
+				!this.#spanMoved(request.span) &&
+				request.span.ended !== "stopped"
+			) {
 				const prev = request.span.metaByTurn.get(request.spanTurnIndex) ?? { autoSteer: true };
 				request.span.metaByTurn.set(request.spanTurnIndex, { ...prev, handBack: "agent", delivery: "sending" });
 			}
