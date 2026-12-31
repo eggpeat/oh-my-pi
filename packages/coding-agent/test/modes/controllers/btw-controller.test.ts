@@ -1762,7 +1762,8 @@ describe("BtwController while working", () => {
 		await until(() => prompt.mock.calls.length === 1);
 		controller.endWorkingSpan("finished");
 		// Opening another view's history closes this one's; the session stays.
-		await controller.dispose();
+		focus(ctx, focusedSession(answering()));
+		await controller.start("");
 		const card = ctx.shell.transcript.blocks().find(block => nodeText(block.node).includes("first question"))!;
 		expect(isSettled(card.node)).toBe(false);
 
