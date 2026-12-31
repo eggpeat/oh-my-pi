@@ -1490,11 +1490,37 @@ export class TurnRecovery {
 		});
 	}
 
-	/** Persist preserved pending retry turns as superseded so reload keeps them across terminal exits. */
-	async #markPreservedPendingRetryErrors(): Promise<RetryErrorUpdate[]> {
+	/**
+	 * Persist preserved pending retry turns that a later turn followed as superseded.
+	 * A turn left as the last assistant entry stays unmarked so its error remains visible
+	 * and manual retry can still resume it.
+	 */
+	async #markPreservedPendingRetryErrors(options?: { droppedTurn?: AssistantMessage }): Promise<RetryErrorUpdate[]> {
 		const preserved = this.#pendingRetryErrors.filter(error => error.preserved);
 		if (preserved.length === 0) return [];
-		return this.#markPendingRetryErrors({ status: "superseded" }, preserved);
+		const branch = this.#host.sessionManager.getBranchView();
+		let lastAssistant = branch.findLast(entry => entry.type === "message" && entry.message.role === "assistant");
+		if (
+			options?.droppedTurn &&
+			lastAssistant?.type === "message" &&
+			lastAssistant.message.role === "assistant" &&
+			this.#isSameAssistantMessage(lastAssistant.message, options.droppedTurn)
+		) {
+			const droppedId = lastAssistant.id;
+			lastAssistant = branch.findLast(
+				entry => entry.id !== droppedId && entry.type === "message" && entry.message.role === "assistant",
+			);
+		}
+		if (!lastAssistant || lastAssistant.type !== "message" || lastAssistant.message.role !== "assistant") {
+			return [];
+		}
+		const lastKey = sessionMessagePersistenceKey(lastAssistant.message);
+		const superseded = preserved.filter(
+			pending =>
+				pending.entryId !== lastAssistant.id && (lastKey === undefined || pending.persistenceKey !== lastKey),
+		);
+		if (superseded.length === 0) return [];
+		return this.#markPendingRetryErrors({ status: "superseded" }, superseded);
 	}
 
 	async #markPendingRetryErrors(
@@ -1632,7 +1658,7 @@ export class TurnRecovery {
 			this.#retryAttempt = 0;
 			let retryErrors: RetryErrorUpdate[] = [];
 			try {
-				retryErrors = await this.#markPreservedPendingRetryErrors();
+				retryErrors = await this.#markPreservedPendingRetryErrors({ droppedTurn: assistantMessage });
 			} finally {
 				try {
 					await this.#host.emitSessionEvent({

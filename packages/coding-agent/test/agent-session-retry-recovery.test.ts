@@ -637,6 +637,69 @@ describe("AgentSession retry recovery", () => {
 		expect(sent[4]).toMatchObject({ role: "toolResult", toolCallId: "call-2" });
 	});
 
+	it("keeps a cancelled preserved retry error visible and manually retryable live and after reload", async () => {
+		const { session, sessionManager, mock, holdRetryContinuation } = start({
+			mock: {
+				responses: [
+					{
+						content: [
+							"Checking foo.ts",
+							{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "foo.ts" } },
+						],
+						stopReason: "error",
+						errorMessage: "websocket closed (1006)",
+						errorId: AIError.create(AIError.Flag.Transient),
+					},
+					{ content: ["Retried live"] },
+				],
+			},
+			retry: { "features.unexpectedStopDetection": "none" },
+		});
+		const continuation = holdRetryContinuation();
+		const running = session.prompt("Check foo.ts");
+		await continuation.held;
+		session.abortRetry();
+		continuation.release();
+		await running;
+		await session.waitForIdle();
+		await sessionManager.flush();
+
+		expect(mock.calls).toHaveLength(1);
+		const [failed] = errorEntries(sessionManager);
+		expect(failed.message.retryRecovery).toBeUndefined();
+		expect(resolveAssistantErrorPresentation(failed.message).kind).toBe("full");
+
+		const reloaded = await SessionManager.open(
+			sessionManager.getSessionFile()!,
+			harness.dir.join("sessions"),
+			undefined,
+			{ suppressBreadcrumb: true },
+		);
+		harness.defer(() => reloaded.close());
+		const reopened = harness.create({
+			sessionManager: reloaded,
+			messages: reloaded.buildSessionContext().messages,
+			mock: { responses: [{ content: ["Retried after reload"] }] },
+			defaultRole: true,
+			settings: {
+				"compaction.enabled": false,
+				"retry.baseDelayMs": 5,
+				"retry.maxDelayMs": 100,
+				"retry.maxRetries": 1,
+				"retry.modelFallback": false,
+				"features.unexpectedStopDetection": "none",
+			},
+			agent: { getApiKey: model => harness.registry.resolver(model, reloaded.getSessionId()) },
+		});
+		await expect(reopened.session.retry()).resolves.toBe(true);
+		await reopened.session.waitForIdle();
+		expect(reopened.mock.calls).toHaveLength(1);
+
+		await expect(session.retry()).resolves.toBe(true);
+		await session.waitForIdle();
+		expect(mock.calls).toHaveLength(2);
+	});
+
 	it("waits through a local busy overlap before continuing an automatic retry", async () => {
 		const { agent, mock, retryEndEvents, prompt } = start({
 			mock: { responses: [{ throw: RETRIABLE_SERVER_ERROR }, { content: ["recovered after local overlap"] }] },
