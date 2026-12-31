@@ -586,8 +586,16 @@ export class BtwController {
 		return true;
 	}
 
-	/** Picks the currently-injectable request for `app.btw.inject` (`Alt+I`): active `/btw` or latest retryable aside. */
-	#injectTarget(): BtwRequest | undefined {
+	/** Picks the currently-injectable target for `app.btw.inject` (`Alt+I`): focused card, active `/btw`, or latest retryable aside. */
+	#injectTarget(): { record: BtwHistoryRecord; card?: SideCardView } | undefined {
+		if (this.#docked === undefined && this.#historyOverlay === undefined) {
+			const focusedId = this.#focus.peek();
+			const focused = focusedId === undefined ? undefined : this.#cards.get(focusedId);
+			if (focused) {
+				const record = focused.record.peek();
+				if (this.#canSend(record)) return { record, card: focused };
+			}
+		}
 		const btw = this.#currentRequest;
 		if (
 			btw &&
@@ -597,11 +605,11 @@ export class BtwController {
 				this.#historyOverlay !== undefined ||
 				(this.ctx.shell.native() && this.#cards.has(btw.record.id)))
 		) {
-			return btw;
+			return { record: btw.record };
 		}
 		const spanReq = this.#spanRequests.get(this.ctx.focusedAgentId);
 		if (spanReq && this.#isActiveRequest(spanReq) && this.#canSend(spanReq.record)) {
-			return spanReq;
+			return { record: spanReq.record };
 		}
 		return undefined;
 	}
@@ -613,7 +621,7 @@ export class BtwController {
 	handleInject(): boolean {
 		const target = this.#injectTarget();
 		if (!target) return false;
-		void this.#inject(target.record);
+		void this.#inject(target.record, target.card);
 		return true;
 	}
 
