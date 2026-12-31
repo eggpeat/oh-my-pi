@@ -670,24 +670,26 @@ export function buildBranchContext(
 		if (notes && entry.id === notes.entryId) notesAt = messages.length;
 		handleEntryResetTracking(entry);
 		if (entry.type === "message") {
-			if (
-				!options?.transcript &&
-				entry.message.role === "toolResult" &&
-				omittedToolCallIds.has(entry.message.toolCallId)
-			) {
-				return;
-			}
-			if (
-				!options?.transcript &&
-				entry.message.role === "assistant" &&
-				(isReplacedAttempt(entry.message) ||
-					isEmptyErrorTurn(entry.message) ||
-					(entry.message.stopReason === "error" && entry.message.errorRequiresCompaction === true))
-			) {
-				for (const block of entry.message.content) {
-					if (block.type === "toolCall") omittedToolCallIds.add(block.id);
+			if (!options?.transcript) {
+				if (entry.message.role === "toolResult" && omittedToolCallIds.has(entry.message.toolCallId)) {
+					return;
 				}
-				return;
+				if (entry.message.role === "assistant") {
+					if (
+						isReplacedAttempt(entry.message) ||
+						isEmptyErrorTurn(entry.message) ||
+						(entry.message.stopReason === "error" && entry.message.errorRequiresCompaction === true)
+					) {
+						for (const block of entry.message.content) {
+							if (block.type === "toolCall") omittedToolCallIds.add(block.id);
+						}
+						return;
+					}
+					// A later kept call may reuse an omitted call's ID. Its results must not be hidden.
+					for (const block of entry.message.content) {
+						if (block.type === "toolCall") omittedToolCallIds.delete(block.id);
+					}
+				}
 			}
 			pushMessage(entry.message);
 		} else if (entry.type === "custom_message") {
