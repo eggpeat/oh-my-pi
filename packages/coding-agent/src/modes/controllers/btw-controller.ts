@@ -1410,7 +1410,6 @@ export class BtwController {
 		return this.#deliverInject(request.record, key, text, {
 			images: request.images,
 			span: request.span,
-			target: request.span,
 			turnIndex: request.spanTurnIndex,
 			waitKey: `held:${key}`,
 		});
@@ -1450,11 +1449,9 @@ export class BtwController {
 		if (!text) return;
 		// Any of a run's cards can retry its own turn's steer, not only the latest.
 		const turnIndex = getBtwTurns(record).length - 1;
-		const spanOf = (view: SideCardView | undefined): BtwSpan | undefined =>
-			view !== undefined && view.span?.turnCards.get(turnIndex) === view ? view.span : undefined;
-		const span =
-			spanOf(card) ??
-			this.#cardOrder.peek().find(other => other.id === record.id && spanOf(other) !== undefined)?.span;
+		const span = this.#cardOrder
+			.peek()
+			.find(card => card.id === record.id && card.span?.turnCards.get(turnIndex) === card)?.span;
 		const owner = card ?? this.#cards.get(record.id) ?? this.#cardOrder.peek().find(other => other.id === record.id);
 		const request = this.#requestFor(record.id);
 		const target =
