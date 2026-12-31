@@ -3768,8 +3768,24 @@ export class SessionManager {
 				// holds no bytes this manager wrote, so a recreate-from-memory must
 				// publish against an absent file rather than a stale size.
 				if (sessionPathChanged && !sessionMoved) this.#expectedDiskSize = null;
-				this.#artifactManager = null;
-				this.#artifactManagerLocalRoot = null;
+				if (this.#artifactManager) {
+					// Rebind in place so subagents that adopted this manager (and its sessionDir) follow the move.
+					const newLocalRoot = resolveLocalRoot({
+						getArtifactsDir: () => newArtifactsDir,
+						getSessionId: () => this.#sessionId,
+					});
+					const paths: ProjectPathMove[] = [];
+					if (oldArtifactsDir !== null && newArtifactsDir !== null && oldArtifactsDir !== newArtifactsDir) {
+						paths.push({ from: oldArtifactsDir, to: newArtifactsDir });
+					}
+					if (this.#artifactManager.dir !== newLocalRoot) {
+						paths.push({ from: this.#artifactManager.dir, to: newLocalRoot });
+					}
+					this.#artifactManager.adoptProjectPaths(paths);
+					this.#artifactManagerLocalRoot = newLocalRoot;
+				} else {
+					this.#artifactManagerLocalRoot = null;
+				}
 				// Path is repointed; hot-path appends may use `#sessionFile` again.
 				this.#sessionFileRelocating = null;
 			}

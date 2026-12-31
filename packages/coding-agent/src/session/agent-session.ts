@@ -13584,6 +13584,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// was in flight and drop a record that would otherwise land in a
 		// different session's queue.
 		const sessionGeneration = this.#sessionGeneration;
+		const sessionId = this.sessionManager.getSessionId();
 		const input =
 			options?.preparedInput ??
 			(await this.#prepareUserInput(text, options?.richText, attribution === "user", {
@@ -13624,7 +13625,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			content.push(...options.audios);
 		}
 		if (
-			(mode !== "aside" && this.#sessionGeneration !== sessionGeneration) ||
+			(mode !== "aside" &&
+				(this.#sessionGeneration !== sessionGeneration || this.sessionManager.getSessionId() !== sessionId)) ||
 			(options?.promptGeneration !== undefined && this.#promptGeneration !== options.promptGeneration)
 		) {
 			return false;
@@ -14220,6 +14222,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<boolean> {
 		// Captured before the normalization await below — see #sessionGeneration's doc comment.
 		const sessionGeneration = this.#sessionGeneration;
+		const sessionId = this.sessionManager.getSessionId();
 		const skillSteering =
 			deliverAs === "steer" && message.customType === SKILL_PROMPT_MESSAGE_TYPE && message.attribution === "user";
 		const details =
@@ -14260,6 +14263,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// correctly once idle, matching #queueUserMessage's aside branch.
 			this.#resumeStrandedIrcAsides();
 			return true;
+		}
+		// Image normalization can span a session change; never enqueue a steer or follow-up into it.
+		if (
+			this.#sessionGeneration !== sessionGeneration ||
+			this.sessionManager.getSessionId() !== sessionId ||
+			this.#isDisposed
+		) {
+			return false;
 		}
 		this.#allowQueuedMessageDrainRetry();
 		// Keyword notices and their user message must enter the queue in one synchronous phase.
@@ -14362,6 +14373,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<boolean> {
 		// Captured before the awaits below — see #sessionGeneration's doc comment.
 		const sessionGeneration = this.#sessionGeneration;
+		const sessionId = this.sessionManager.getSessionId();
 		// A turn-triggering message waits out context replacement; plain appends do not.
 		const contextReplacement =
 			options?.triggerTurn || options?.deliverAs === "aside"
@@ -14409,6 +14421,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		if (this.activeVoiceCall) markDuringLiveCall(appMessage);
 		const normalizedAppMessage = await this.#normalizeAgentMessageImages(appMessage);
+		// Image normalization outlasted a session change or disposal: never deliver into the new session.
+		if (
+			this.#isDisposed ||
+			this.sessionManager.getSessionId() !== sessionId ||
+			(this.#sessionGeneration !== sessionGeneration && (await this.#sessionGenerationChanged(sessionGeneration)))
+		) {
+			return false;
+		}
 		if (normalizedAppMessage.excludeFromContext) {
 			// The model never sees this row, so it must not start or extend a turn: a steer or aside would
 			// buy a provider call on unchanged context. Mid-run (prompt setup included) it is queued like

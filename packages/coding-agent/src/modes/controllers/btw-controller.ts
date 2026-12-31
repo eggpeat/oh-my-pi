@@ -202,6 +202,8 @@ interface SteerTarget {
 	readonly sessionId?: string;
 	/** Main's session id when the target was captured, if fixed (a span). */
 	readonly mainSessionId?: string;
+	/** Set on a working span once its run ends: a stopped span no longer sends. */
+	readonly ended?: "finished" | "stopped";
 }
 
 /** A message going to the span's agent as typed, and what shows its delivery: its turn, or the card of one that never started. */
@@ -1593,6 +1595,10 @@ export class BtwController {
 			if (!admitted && !reclaimed) settle(false);
 		} catch (error) {
 			if (reclaimed) return;
+			if (this.#spanMoved(target) || target.ended === "stopped") {
+				cancel();
+				return;
+			}
 			const message = toError(error).message;
 			// Already in the steer queue or the transcript: it was sent, so keep the mark.
 			if (queued || lastUserMessage() !== userBefore) this.#error(message);
