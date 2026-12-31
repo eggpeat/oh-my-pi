@@ -551,6 +551,92 @@ describe("AgentSession retry recovery", () => {
 		});
 	});
 
+	it("keeps a partial text and unrun call turn across a final 400 retry error without replaying an earlier failed tool", async () => {
+		let executions = 0;
+		const failTool = stubTool("fail_tool", async () => {
+			executions++;
+			throw new Error("boom");
+		});
+		const { sessionManager, prompt } = start({
+			tools: [failTool],
+			mock: {
+				responses: [
+					{
+						content: [{ type: "toolCall", id: "call-1", name: "fail_tool", arguments: {} }],
+						stopReason: "toolUse",
+					},
+					{
+						content: [
+							"Checking foo.ts",
+							{ type: "toolCall", id: "call-2", name: "read", arguments: { path: "foo.ts" } },
+						],
+						stopReason: "error",
+						errorMessage: "websocket closed (1006)",
+						errorId: AIError.create(AIError.Flag.Transient),
+					},
+					{
+						content: [],
+						stopReason: "error",
+						errorMessage: "400 invalid_request_error: bad request",
+					},
+				],
+			},
+			retry: { "features.unexpectedStopDetection": "none" },
+		});
+		await prompt("Run fail_tool and check foo.ts");
+		expect(executions).toBe(1);
+
+		const reloaded = await SessionManager.open(
+			sessionManager.getSessionFile()!,
+			harness.dir.join("sessions"),
+			undefined,
+			{ suppressBreadcrumb: true },
+		);
+		harness.defer(() => reloaded.close());
+		const [dropped, terminal] = errorEntries(reloaded);
+		expect(dropped.message.retryRecovery).toMatchObject({
+			kind: "auto-retry",
+			status: "superseded",
+			preserved: true,
+			recovery: "plain",
+		});
+		expect(isReplacedAttempt(dropped.message)).toBe(false);
+		expect(terminal.message.errorMessage).toBe("400 invalid_request_error: bad request");
+		expect(terminal.message.retryRecovery).toBeUndefined();
+
+		const reopened = harness.create({
+			tools: [failTool],
+			sessionManager: reloaded,
+			messages: reloaded.buildSessionContext().messages,
+			mock: { responses: [{ content: ["Finished after reload"] }] },
+			defaultRole: true,
+			settings: {
+				"compaction.enabled": false,
+				"retry.baseDelayMs": 5,
+				"retry.maxDelayMs": 100,
+				"retry.maxRetries": 1,
+				"retry.modelFallback": false,
+				"features.unexpectedStopDetection": "none",
+			},
+			agent: { getApiKey: model => harness.registry.resolver(model, reloaded.getSessionId()) },
+		});
+		await expect(reopened.session.retry()).resolves.toBe(true);
+		await reopened.session.waitForIdle();
+
+		expect(executions).toBe(1);
+		expect(reopened.mock.calls).toHaveLength(1);
+		const sent = reopened.mock.calls[0].context.messages;
+		expect(sent.map(message => message.role)).toEqual(["user", "assistant", "toolResult", "assistant", "toolResult"]);
+		expect(sent[3]).toMatchObject({
+			role: "assistant",
+			content: [
+				expect.objectContaining({ type: "text", text: "Checking foo.ts" }),
+				expect.objectContaining({ type: "toolCall", id: "call-2", name: "read" }),
+			],
+		});
+		expect(sent[4]).toMatchObject({ role: "toolResult", toolCallId: "call-2" });
+	});
+
 	it("waits through a local busy overlap before continuing an automatic retry", async () => {
 		const { agent, mock, retryEndEvents, prompt } = start({
 			mock: { responses: [{ throw: RETRIABLE_SERVER_ERROR }, { content: ["recovered after local overlap"] }] },

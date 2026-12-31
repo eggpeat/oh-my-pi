@@ -927,13 +927,22 @@ export class TurnRecovery {
 		if (message.stopReason !== "error" || this.#retryAttempt === 0 || compaction.continuationScheduled) return;
 		const attempt = this.#retryAttempt;
 		this.#retryAttempt = 0;
-		await this.#host.emitSessionEvent({
-			type: "auto_retry_end",
-			success: false,
-			attempt,
-			finalError: message.errorMessage,
-		});
-		this.#clearPendingRetryErrors();
+		let retryErrors: RetryErrorUpdate[] = [];
+		try {
+			retryErrors = await this.#markPreservedPendingRetryErrors();
+		} finally {
+			try {
+				await this.#host.emitSessionEvent({
+					type: "auto_retry_end",
+					success: false,
+					attempt,
+					finalError: message.errorMessage,
+					...(retryErrors.length > 0 ? { retryErrors } : {}),
+				});
+			} finally {
+				this.#clearPendingRetryErrors();
+			}
+		}
 	}
 
 	/** Persists an otherwise skipped terminal empty error turn. */
@@ -1323,7 +1332,12 @@ export class TurnRecovery {
 		let retryErrors: RetryErrorUpdate[] | undefined;
 		try {
 			if (record.terminalTurn) await this.persistTerminalEmptyErrorTurn(record.terminalTurn);
-			if (record.retryErrors) retryErrors = await this.#markPendingRetryErrors(record.retryErrors);
+			if (record.retryErrors) {
+				retryErrors = await this.#markPendingRetryErrors(record.retryErrors);
+			} else {
+				const preservedErrors = await this.#markPreservedPendingRetryErrors();
+				if (preservedErrors.length > 0) retryErrors = preservedErrors;
+			}
 		} finally {
 			try {
 				const delivery = this.#host.emitSessionEvent({
@@ -1476,15 +1490,25 @@ export class TurnRecovery {
 		});
 	}
 
-	async #markPendingRetryErrors(completion: RetryErrorCompletion): Promise<RetryErrorUpdate[]> {
-		if (this.#pendingRetryErrors.length === 0) return [];
+	/** Persist preserved pending retry turns as superseded so reload keeps them across terminal exits. */
+	async #markPreservedPendingRetryErrors(): Promise<RetryErrorUpdate[]> {
+		const preserved = this.#pendingRetryErrors.filter(error => error.preserved);
+		if (preserved.length === 0) return [];
+		return this.#markPendingRetryErrors({ status: "superseded" }, preserved);
+	}
+
+	async #markPendingRetryErrors(
+		completion: RetryErrorCompletion,
+		entries: readonly PendingRetryError[] = this.#pendingRetryErrors,
+	): Promise<RetryErrorUpdate[]> {
+		if (entries.length === 0) return [];
 		const branch = this.#host.sessionManager.getBranchView();
 		const branchById = new Map<string, SessionEntry>();
 		for (const entry of branch) {
 			branchById.set(entry.id, entry);
 		}
 		const retryErrors: RetryErrorUpdate[] = [];
-		for (const pending of this.#pendingRetryErrors) {
+		for (const pending of entries) {
 			let entry = branchById.get(pending.entryId);
 			if (entry?.type !== "message" || entry.message.role !== "assistant") {
 				entry = branch.findLast(
@@ -1604,15 +1628,25 @@ export class TurnRecovery {
 				provider: assistantMessage.provider,
 				outputTokens,
 			});
-			await this.#host.emitSessionEvent({
-				type: "auto_retry_end",
-				success: false,
-				attempt: this.#retryAttempt > 0 ? this.#retryAttempt : attempts,
-				finalError,
-			});
-			this.#clearPendingRetryErrors();
+			const attempt = this.#retryAttempt > 0 ? this.#retryAttempt : attempts;
 			this.#retryAttempt = 0;
-			this.resolveRetry();
+			let retryErrors: RetryErrorUpdate[] = [];
+			try {
+				retryErrors = await this.#markPreservedPendingRetryErrors();
+			} finally {
+				try {
+					await this.#host.emitSessionEvent({
+						type: "auto_retry_end",
+						success: false,
+						attempt,
+						finalError,
+						...(retryErrors.length > 0 ? { retryErrors } : {}),
+					});
+				} finally {
+					this.#clearPendingRetryErrors();
+					this.resolveRetry();
+				}
+			}
 			// A turn with no actionable output carries no transcript value, while its
 			// provider usage can anchor the next prompt at the full failed-request size
 			// and re-trigger compaction at the same boundary. Remove every capped
@@ -4461,12 +4495,26 @@ export class TurnRecovery {
 		if (attempt === 0) return false;
 		this.#retryAttempt = 0;
 		this.#retryAbortController = undefined;
-		await this.#host.emitSessionEvent(
-			{ type: "auto_retry_end", success: false, attempt, finalError: "Retry cancelled" },
-			options,
-		);
-		this.#clearPendingRetryErrors();
-		this.resolveRetry();
+		let retryErrors: RetryErrorUpdate[] = [];
+		try {
+			retryErrors = await this.#markPreservedPendingRetryErrors();
+		} finally {
+			try {
+				await this.#host.emitSessionEvent(
+					{
+						type: "auto_retry_end",
+						success: false,
+						attempt,
+						finalError: "Retry cancelled",
+						...(retryErrors.length > 0 ? { retryErrors } : {}),
+					},
+					options,
+				);
+			} finally {
+				this.#clearPendingRetryErrors();
+				this.resolveRetry();
+			}
+		}
 		return false;
 	}
 
