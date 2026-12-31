@@ -186,6 +186,24 @@ describe("tool path arrays", () => {
 		expect(details.missingPaths).toEqual(["don't"]);
 	});
 
+	it("grep pages kept paths the same when a skipped path carries a range", async () => {
+		// `src/tools` holds enough files that all match `^` for the kept search's fetch budget to stop
+		// around file 186: its first page is full and `skip=200` is past its end. A line range on the skipped
+		// entry must not widen that budget, so both calls must return the same page.
+		const pkgRoot = path.resolve(import.meta.dir, "../..");
+		const first = await run("grep", { pattern: "^", path: "src/tools;missing.txt" }, pkgRoot);
+		expect(first.details.fileCount).toBe(20);
+
+		const plain = await run("grep", { pattern: "^", path: "src/tools;missing.txt", skip: 200 }, pkgRoot);
+		const ranged = await run("grep", { pattern: "^", path: "src/tools;missing.txt:1-200", skip: 200 }, pkgRoot);
+
+		expect(plain.details.fileCount).toBe(0);
+		expect(ranged.details.fileCount).toBe(0);
+		expect(ranged.details.files).toEqual(plain.details.files);
+		expect(ranged.text).toBe(plain.text);
+		expect(ranged.details.missingPaths).toEqual(["missing.txt"]);
+	});
+
 	it("grep keeps a missing `;` entry whole instead of re-splitting it on whitespace (#23568)", async () => {
 		const dir = await freshDir({
 			"one.md": "MARK one\n",

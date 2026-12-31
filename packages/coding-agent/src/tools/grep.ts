@@ -436,12 +436,14 @@ async function recordSnapshotTags(store: EditStore, snapshotPaths: readonly stri
  * window or exhaust the file. Clamped to the native file-size ceiling, which
  * keeps the scaled global budget inside the native layer's u32 bounds; a
  * range past that many matched lines is not fetched.
+ *
+ * Takes the ranges that were actually applied, one list per searched file, so
+ * an entry the search skipped cannot widen the budget for the files it kept.
  */
-function lineRangeFetchCap(pathSpecs: readonly GrepPathSpec[], perFileKeep: number): number {
+function lineRangeFetchCap(appliedRanges: Iterable<readonly LineRange[]>, perFileKeep: number): number {
 	let cap = 0;
-	for (const spec of pathSpecs) {
-		if (!spec.ranges) continue;
-		for (const range of spec.ranges) {
+	for (const ranges of appliedRanges) {
+		for (const range of ranges) {
 			cap = Math.max(cap, range.endLine ?? range.startLine - 1 + perFileKeep);
 		}
 	}
@@ -694,10 +696,12 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				// matches consume fetch budget. Widen the per-file budget just enough
 				// that filtering can still yield `perFileMatchCap` in-range hits, and
 				// scale the global safety ceiling by the same amplification so ranged
-				// searches keep the baseline file coverage while staying finite.
-				const hasLineRangeFilters = pathSpecs.some(spec => spec.ranges);
+				// searches keep the baseline file coverage while staying finite. Only the
+				// filters that were applied count: an entry scope resolution skipped
+				// contributes no filter, so it must not widen the kept files' limits.
+				const hasLineRangeFilters = rangesByAbsPath.size > 0;
 				const nativeMaxCountPerFile = hasLineRangeFilters
-					? Math.max(perFileMatchCap + 1, lineRangeFetchCap(pathSpecs, perFileMatchCap + 1))
+					? Math.max(perFileMatchCap + 1, lineRangeFetchCap(rangesByAbsPath.values(), perFileMatchCap + 1))
 					: perFileMatchCap + 1;
 				const nativeMaxCount = hasLineRangeFilters
 					? Math.ceil(INTERNAL_TOTAL_CAP / (perFileMatchCap + 1)) * nativeMaxCountPerFile
