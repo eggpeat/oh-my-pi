@@ -123,7 +123,7 @@ async function startServer(): Promise<BridgeServer> {
 	const server = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
-		async fetch(req) {
+		async fetch(req, srv) {
 			const url = new URL(req.url);
 			if (req.method !== "POST" || url.pathname !== "/v1/tool") {
 				return new Response("Not Found", { status: 404 });
@@ -158,6 +158,8 @@ async function startServer(): Promise<BridgeServer> {
 				);
 			}
 
+			// Disable Bun's 10s default idle timeout while the tool runs; tool deadlines and cell abort still bound it.
+			srv.timeout(req, 0);
 			try {
 				const value = await callSessionToolPromptOnAbort(name, body.args, entry);
 				return Response.json({ ok: true, value });
