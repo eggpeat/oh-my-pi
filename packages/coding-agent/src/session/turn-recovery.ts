@@ -1096,13 +1096,22 @@ export class TurnRecovery {
 			status: "continued",
 			attempt: this.#streamStallContinueCount,
 		};
+		this.#appendStreamStallContinueReminder(this.#streamStallContinueCount);
+		this.#host.scheduleAgentContinue({
+			source: "stream-stall-continue",
+			generation: this.#host.promptGeneration(),
+		});
+		return true;
+	}
+
+	#appendStreamStallContinueReminder(attempt: number): void {
 		this.#host.agent.appendMessage({
 			role: "developer",
 			content: [
 				{
 					type: "text",
 					text: prompt.render(streamStallContinueTemplate, {
-						retryCount: this.#streamStallContinueCount,
+						retryCount: Math.min(attempt, STREAM_STALL_CONTINUE_MAX_RETRIES),
 						maxRetries: STREAM_STALL_CONTINUE_MAX_RETRIES,
 					}),
 				},
@@ -1110,11 +1119,6 @@ export class TurnRecovery {
 			attribution: "agent",
 			timestamp: Date.now(),
 		});
-		this.#host.scheduleAgentContinue({
-			source: "stream-stall-continue",
-			generation: this.#host.promptGeneration(),
-		});
-		return true;
 	}
 
 	/**
@@ -4677,6 +4681,15 @@ export class TurnRecovery {
 			// failed batch is still the tail, replay the tools directly.
 			const replayStart = replayTools ? toolReplayStart(messages) : undefined;
 			if (replayStart !== undefined) await this.#stripForToolReplay(messages, replayStart);
+		}
+
+		// A reopened continued text turn keeps the partial reply but loses its
+		// unpersisted continuation reminder; restore it so Agent.continue()
+		// does not reject the trailing assistant message.
+		const currentMessages = this.#host.agent.state.messages;
+		const tail = currentMessages[conversationEnd(currentMessages) - 1];
+		if (tail?.role === "assistant" && isPreservedRetryTurn(tail)) {
+			this.#appendStreamStallContinueReminder(tail.retryRecovery?.attempt ?? 1);
 		}
 
 		// Reset retry budget for a fresh attempt

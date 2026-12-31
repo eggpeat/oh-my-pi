@@ -424,6 +424,63 @@ describe("AgentSession retry recovery", () => {
 		expect(sent[2]).toMatchObject({ role: "toolResult", toolCallId: "call-1" });
 	});
 
+	it("restores the continuation reminder when manually retrying a reopened partial text reply", async () => {
+		const { sessionManager, prompt } = start({
+			mock: {
+				responses: [
+					{
+						content: ["The first half"],
+						stopReason: "error",
+						errorMessage: "websocket closed (1006)",
+						errorId: AIError.create(AIError.Flag.Transient),
+					},
+					{ throw: RETRIABLE_SERVER_ERROR },
+					{ throw: RETRIABLE_SERVER_ERROR },
+				],
+			},
+			retry: { "features.unexpectedStopDetection": "none" },
+		});
+		await prompt("Write it");
+
+		const reloaded = await SessionManager.open(
+			sessionManager.getSessionFile()!,
+			harness.dir.join("sessions"),
+			undefined,
+			{ suppressBreadcrumb: true },
+		);
+		harness.defer(() => reloaded.close());
+		const reopened = harness.create({
+			sessionManager: reloaded,
+			messages: reloaded.buildSessionContext().messages,
+			mock: { responses: [{ content: ["and the rest."] }] },
+			defaultRole: true,
+			settings: {
+				"compaction.enabled": false,
+				"retry.baseDelayMs": 5,
+				"retry.maxDelayMs": 100,
+				"retry.maxRetries": 1,
+				"retry.modelFallback": false,
+				"features.unexpectedStopDetection": "none",
+			},
+			agent: { getApiKey: model => harness.registry.resolver(model, reloaded.getSessionId()) },
+		});
+		await expect(reopened.session.retry()).resolves.toBe(true);
+		await reopened.session.waitForIdle();
+
+		expect(reopened.mock.calls).toHaveLength(1);
+		const sent = reopened.mock.calls[0].context.messages;
+		expect(sent.map(message => message.role)).toEqual(["user", "assistant", "developer"]);
+		expect(sent[1]).toMatchObject({
+			role: "assistant",
+			content: [expect.objectContaining({ type: "text", text: "The first half" })],
+		});
+		expect(reopened.agent.state.messages.at(-1)).toMatchObject({
+			role: "assistant",
+			stopReason: "stop",
+			content: [expect.objectContaining({ type: "text", text: "and the rest." })],
+		});
+	});
+
 	it("waits through a local busy overlap before continuing an automatic retry", async () => {
 		const { agent, mock, retryEndEvents, prompt } = start({
 			mock: { responses: [{ throw: RETRIABLE_SERVER_ERROR }, { content: ["recovered after local overlap"] }] },
