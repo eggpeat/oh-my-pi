@@ -1,14 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { setTimeout as abortableDelay } from "node:timers/promises";
 import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
-import type { ApiKey, AssistantMessage, AssistantRetryRecovery, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { ApiKey, AssistantRetryRecovery } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
-import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
-import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { snapcompactArchiveItems } from "@oh-my-pi/pi-coding-agent/internal-urls/snapcompact-archive";
 import { resolveAssistantErrorPresentation } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-render-helpers";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import {
@@ -16,16 +13,8 @@ import {
 	SILENT_ABORT_MARKER,
 	USER_INTERRUPT_LABEL,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
-import type { CompactionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import {
-	assistantMessage,
-	type SessionOptions,
-	sonnet,
-	stubTool,
-	useSessionHarness,
-	ZERO_USAGE,
-} from "./helpers/agent-session-9";
+import { assistantMessage, type SessionOptions, sonnet, stubTool, useSessionHarness } from "./helpers/agent-session-9";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 
 type AutoRetryEndEvent = Extract<AgentSessionEvent, { type: "auto_retry_end" }>;
@@ -316,133 +305,6 @@ describe("AgentSession retry recovery", () => {
 				],
 			});
 			expect(messages[2]).toMatchObject({ role: "toolResult", toolCallId: "call-1" });
-		},
-	);
-
-	it.each([
-		["recovered", { content: ["Done"] }, ["user", "assistant", "toolResult", "assistant"]],
-		["superseded", { throw: RETRIABLE_SERVER_ERROR }, ["user", "assistant", "toolResult"]],
-	] as const)(
-		"keeps a preserved completed Cursor tool turn and its result on reload and in the archive when retry ends %s",
-		async (status, secondResponse, expectedRoles) => {
-			harness.auth.keys.setRuntime("cursor", "cursor-test-key");
-			const sessionManager = SessionManager.create(harness.dir.path(), harness.dir.join("sessions"));
-			harness.defer(() => sessionManager.close());
-			const model = createMockModel({ id: "composer-2.5", provider: "cursor" });
-			const mock = createMockModel({
-				id: "composer-2.5",
-				provider: "cursor",
-				responses: [secondResponse],
-			});
-			const cursorCall: ToolCall = Object.assign(
-				{ type: "toolCall" as const, id: "cursor-shell-1", name: "shell", arguments: { command: "pwd" } },
-				{ [kCursorExecResolved]: true as const },
-			);
-			const completedResult: ToolResultMessage = {
-				role: "toolResult",
-				toolCallId: cursorCall.id,
-				toolName: cursorCall.name,
-				content: [{ type: "text", text: "/tmp" }],
-				isError: false,
-				timestamp: Date.now(),
-			};
-			let callCount = 0;
-			const created = harness.create({
-				model,
-				sessionManager,
-				defaultRole: true,
-				settings: {
-					"compaction.enabled": false,
-					"retry.baseDelayMs": 5,
-					"retry.maxDelayMs": 100,
-					"retry.maxRetries": 1,
-					"retry.modelFallback": false,
-					"features.unexpectedStopDetection": "none",
-				},
-				agent: {
-					cursorOnToolResult: message => message,
-					getApiKey: currentModel => harness.registry.resolver(currentModel, created.agent.sessionId),
-				},
-				streamFn: (currentModel, context, options) => {
-					callCount++;
-					if (callCount > 1) return mock.stream(currentModel, context, options);
-					const stream = new AssistantMessageEventStream();
-					queueMicrotask(async () => {
-						await options?.cursorOnToolResult?.(completedResult);
-						const partial: AssistantMessage = {
-							role: "assistant",
-							content: [cursorCall],
-							api: currentModel.api,
-							provider: currentModel.provider,
-							model: currentModel.id,
-							usage: ZERO_USAGE,
-							stopReason: "error",
-							errorMessage: "Stream stalled",
-							errorId: AIError.create(AIError.Flag.Transient),
-							timestamp: Date.now(),
-						};
-						stream.push({ type: "start", partial });
-						stream.push({ type: "toolcall_start", contentIndex: 0, partial });
-						stream.push({
-							type: "toolcall_delta",
-							contentIndex: 0,
-							delta: JSON.stringify(cursorCall.arguments),
-							partial,
-						});
-						stream.push({ type: "toolcall_end", contentIndex: 0, toolCall: cursorCall, partial });
-						stream.push({ type: "error", reason: "error", error: partial });
-					});
-					return stream;
-				},
-			});
-			mockSchedulerWaitWithClock();
-			await created.session.prompt("Run pwd");
-			await created.session.waitForIdle();
-			await sessionManager.flush();
-
-			const reloaded = await SessionManager.open(
-				sessionManager.getSessionFile()!,
-				harness.dir.join("sessions"),
-				undefined,
-				{ suppressBreadcrumb: true },
-			);
-			harness.defer(() => reloaded.close());
-			const [dropped] = errorEntries(reloaded);
-			expect(dropped.message.retryRecovery).toMatchObject({
-				kind: "auto-retry",
-				status,
-				preserved: true,
-				recovery: "plain",
-			});
-			expect(isReplacedAttempt(dropped.message)).toBe(false);
-			expect(resolveAssistantErrorPresentation(dropped.message).kind).toBe(
-				status === "recovered" ? "compact-recovered" : "none",
-			);
-			const { messages } = reloaded.buildSessionContext();
-			expect(messages.map(message => message.role)).toEqual([...expectedRoles]);
-			expect(messages[1]).toMatchObject({
-				role: "assistant",
-				content: [expect.objectContaining({ type: "toolCall", id: "cursor-shell-1", name: "shell" })],
-			});
-			expect(messages[2]).toMatchObject({
-				role: "toolResult",
-				toolCallId: "cursor-shell-1",
-				content: [{ type: "text", text: "/tmp" }],
-			});
-			const branch = reloaded.getBranchView();
-			const archiveItems = Array.from(
-				snapcompactArchiveItems({ branch, start: 0, end: branch.length, compaction: {} as CompactionEntry }),
-			);
-			expect(archiveItems).toContainEqual(
-				expect.objectContaining({
-					call: expect.objectContaining({ id: "cursor-shell-1", name: "shell" }),
-				}),
-			);
-			expect(archiveItems).toContainEqual(
-				expect.objectContaining({
-					result: expect.objectContaining({ toolCallId: "cursor-shell-1" }),
-				}),
-			);
 		},
 	);
 

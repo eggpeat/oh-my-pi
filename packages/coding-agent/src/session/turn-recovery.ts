@@ -1426,6 +1426,30 @@ export class TurnRecovery {
 		);
 	}
 
+	/** Whether any tool call on `message` already has a real (non-synthetic) tool result. */
+	#hasRealToolResult(message: AssistantMessage): boolean {
+		const callIds = new Set<string>();
+		for (const block of message.content) {
+			if (block.type === "toolCall") callIds.add(block.id);
+		}
+		if (callIds.size === 0) return false;
+		const messages = this.#host.agent.state.messages;
+		const assistantIndex = this.#assistantIndex(messages, message);
+		if (assistantIndex < 0) return false;
+		for (let i = assistantIndex + 1; i < messages.length; i++) {
+			const candidate = messages[i];
+			if (candidate.role === "assistant") break;
+			if (
+				candidate.role === "toolResult" &&
+				callIds.has(candidate.toolCallId) &&
+				!isSyntheticToolResultMessage(candidate)
+			) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	async #recordPendingRetryError(
 		message: AssistantMessage,
 		id: number,
@@ -1439,13 +1463,16 @@ export class TurnRecovery {
 		const rateLimited = AIError.is(id, AIError.Flag.UsageLimit);
 		const recovery = this.#retryRecoveryKind(id, options.switchedCredential, options.switchedModel, options.delayMs);
 		const note = this.#retryRecoveryNote(recovery, rateLimited);
+		const hasCommittedText = message.content.some(block => block.type === "text" && hasNonWhitespace(block.text));
 		this.#pendingRetryErrors.push({
 			entryId: branchEntry.id,
 			persistenceKey,
 			recovery,
 			attempt: this.#retryAttempt,
 			note,
-			preserved: options.preserveFailedTurn,
+			// Completed tool turns are marked continued upstream and unexecuted-only calls drop on reload;
+			// mark only partial-text turns whose calls never ran.
+			preserved: options.preserveFailedTurn && hasCommittedText && !this.#hasRealToolResult(message),
 		});
 	}
 
