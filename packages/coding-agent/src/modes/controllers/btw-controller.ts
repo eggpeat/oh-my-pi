@@ -340,6 +340,11 @@ export class BtwController {
 	 */
 	readonly #injects = new Map<string, "ready" | "sending" | "sent">();
 	/**
+	 * Turn keys (`getBtwTurnKey`) that originally delivered an automatic aside steer via `#steerHeld`.
+	 * Retrying one reattaches the turn's reference images; regular follow-ups and `/btw` turns send text only.
+	 */
+	readonly #autoSteerTurns = new Set<string>();
+	/**
 	 * Sends awaiting dispatch, by text (the session reports drops by text alone): a dropped prompt
 	 * comes back here instead of the editor. An idle send keeps its entry until its turn settles.
 	 */
@@ -1034,6 +1039,7 @@ export class BtwController {
 		});
 		return BtwCard({
 			name: card.name,
+			agent: card.focusedAgentId,
 			record: card.record,
 			firstTurn: card.firstTurn,
 			turnMeta: card.turnMeta,
@@ -1386,7 +1392,7 @@ export class BtwController {
 				setDelivery("failed");
 			},
 			undefined,
-			span || options?.images
+			span || options?.images?.length
 				? {
 						images: options?.images,
 						span,
@@ -1400,6 +1406,7 @@ export class BtwController {
 
 	/** Steers the span's agent with the block a turn holds, as soon as it closes; a failed send stays ready for retry. */
 	#steerHeld(request: BtwRequest, key: string, text: string): Promise<void> {
+		this.#autoSteerTurns.add(key);
 		return this.#deliverInject(request.record, key, text, {
 			images: request.images,
 			span: request.span,
@@ -1461,9 +1468,9 @@ export class BtwController {
 						agentId: this.ctx.focusedAgentId,
 					}
 				: this.#mainTarget);
-		const aside = span !== undefined || owner?.name === "aside" || request?.span !== undefined;
-		await this.#deliverInject(record, getBtwTurnKey(record), text, {
-			images: aside ? getBtwLatestTurn(record).images : undefined,
+		const key = getBtwTurnKey(record);
+		await this.#deliverInject(record, key, text, {
+			images: this.#autoSteerTurns.has(key) ? getBtwLatestTurn(record).images : undefined,
 			span,
 			target,
 			turnIndex,
