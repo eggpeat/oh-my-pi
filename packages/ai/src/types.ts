@@ -1858,6 +1858,8 @@ export type AssistantRetryRecovery =
 			recoveredAt: string;
 			recovery: AssistantRetryRecoveryKind;
 			note: string;
+			/** The failed turn and its paired tool results stayed in model context for continuation. */
+			preserved?: true;
 			supersededBy?: {
 				timestamp: number;
 				responseId?: string;
@@ -1871,6 +1873,8 @@ export type AssistantRetryRecovery =
 			attempt: number;
 			recovery: AssistantRetryRecoveryKind;
 			note: string;
+			/** The failed turn and its paired tool results stayed in model context for continuation. */
+			preserved?: true;
 	  }
 	| {
 			/** The partial turn stays in model context: the next reply carries on from where it stopped. */

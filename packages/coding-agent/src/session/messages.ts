@@ -596,10 +596,16 @@ export function isEmptyErrorTurn(message: Pick<AssistantMessage, "stopReason" | 
 	});
 }
 
+/** Whether the session kept this failed attempt in model context and carried on after it. */
+export function isPreservedRetryTurn(message: Pick<AssistantMessage, "retryRecovery">): boolean {
+	const recovery = message.retryRecovery;
+	return recovery !== undefined && (recovery.status === "continued" || recovery.preserved === true);
+}
+
 /** Whether a retry replaced this failed attempt: kept for display, never sent to the model again.
- *  A partial turn the session `continued` from is still part of the conversation. */
+ *  A partial turn the session `continued` from or `preserved` is still part of the conversation. */
 export function isReplacedAttempt(message: Pick<AssistantMessage, "retryRecovery">): boolean {
-	return message.retryRecovery !== undefined && message.retryRecovery.status !== "continued";
+	return message.retryRecovery !== undefined && !isPreservedRetryTurn(message);
 }
 
 /** Non-whitespace text. Tolerates malformed blocks: transcripts replayed off

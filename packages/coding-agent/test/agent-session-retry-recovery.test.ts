@@ -8,7 +8,11 @@ import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { resolveAssistantErrorPresentation } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-render-helpers";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { SILENT_ABORT_MARKER, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import {
+	isReplacedAttempt,
+	SILENT_ABORT_MARKER,
+	USER_INTERRUPT_LABEL,
+} from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { assistantMessage, type SessionOptions, sonnet, useSessionHarness } from "./helpers/agent-session-9";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
@@ -250,6 +254,59 @@ describe("AgentSession retry recovery", () => {
 			[expect.objectContaining({ text: "and the rest." })],
 		]);
 	});
+
+	it.each([
+		["recovered", { content: ["Finished checking foo.ts"] }, ["user", "assistant", "toolResult", "assistant"]],
+		["superseded", { throw: RETRIABLE_SERVER_ERROR }, ["user", "assistant", "toolResult"]],
+	] as const)(
+		"keeps a preserved tool turn and its paired tool result on reload when retry ends %s",
+		async (status, secondResponse, expectedRoles) => {
+			const { sessionManager, prompt } = start({
+				mock: {
+					responses: [
+						{
+							content: [
+								"Checking foo.ts",
+								{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "foo.ts" } },
+							],
+							stopReason: "error",
+							errorMessage: "websocket closed (1006)",
+							errorId: AIError.create(AIError.Flag.Transient),
+						},
+						secondResponse,
+					],
+				},
+				retry: { "features.unexpectedStopDetection": "none" },
+			});
+			await prompt("Check foo.ts");
+
+			const reloaded = await SessionManager.open(
+				sessionManager.getSessionFile()!,
+				harness.dir.join("sessions"),
+				undefined,
+				{ suppressBreadcrumb: true },
+			);
+			harness.defer(() => reloaded.close());
+			const [dropped] = errorEntries(reloaded);
+			expect(dropped.message.retryRecovery).toMatchObject({
+				kind: "auto-retry",
+				status,
+				recovery: "plain",
+			});
+			expect(isReplacedAttempt(dropped.message)).toBe(false);
+			expect(resolveAssistantErrorPresentation(dropped.message)).toEqual({ kind: "none" });
+			const { messages } = reloaded.buildSessionContext();
+			expect(messages.map(message => message.role)).toEqual([...expectedRoles]);
+			expect(messages[1]).toMatchObject({
+				role: "assistant",
+				content: [
+					expect.objectContaining({ type: "text", text: "Checking foo.ts" }),
+					expect.objectContaining({ type: "toolCall", id: "call-1", name: "read" }),
+				],
+			});
+			expect(messages[2]).toMatchObject({ role: "toolResult", toolCallId: "call-1" });
+		},
+	);
 
 	it("waits through a local busy overlap before continuing an automatic retry", async () => {
 		const { agent, mock, retryEndEvents, prompt } = start({

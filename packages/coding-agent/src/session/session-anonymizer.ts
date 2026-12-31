@@ -196,6 +196,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"__synthetic",
 		"executed",
 		"interrupted",
+		"preserved",
 		"conflictCount",
 		"madeExecutable",
 		"chars",

@@ -485,6 +485,7 @@ type PendingRetryError = {
 	recovery: AssistantRetryRecoveryKind;
 	attempt: number;
 	note: string;
+	preserved: boolean;
 };
 
 /** How a retry saga's pending error entries are annotated when it closes. */
@@ -1397,7 +1398,7 @@ export class TurnRecovery {
 	async #recordPendingRetryError(
 		message: AssistantMessage,
 		id: number,
-		options: { switchedCredential: boolean; switchedModel: boolean; delayMs: number },
+		options: { switchedCredential: boolean; switchedModel: boolean; delayMs: number; preserved: boolean },
 	): Promise<void> {
 		await this.persistTerminalEmptyErrorTurn(message);
 		const persistenceKey = sessionMessagePersistenceKey(message);
@@ -1413,6 +1414,7 @@ export class TurnRecovery {
 			recovery,
 			attempt: this.#retryAttempt,
 			note,
+			preserved: options.preserved,
 		});
 	}
 
@@ -1444,6 +1446,7 @@ export class TurnRecovery {
 					recoveredAt: new Date().toISOString(),
 					recovery: pending.recovery,
 					note: pending.note,
+					...(pending.preserved ? { preserved: true as const } : {}),
 					supersededBy: {
 						timestamp: completion.supersedingMessage.timestamp,
 						...(completion.supersedingMessage.responseId === undefined
@@ -1460,6 +1463,7 @@ export class TurnRecovery {
 					attempt: pending.attempt,
 					recovery: pending.recovery,
 					note: pending.note,
+					...(pending.preserved ? { preserved: true as const } : {}),
 				};
 			}
 			entry.message.retryRecovery = retryRecovery;
@@ -4274,7 +4278,12 @@ export class TurnRecovery {
 			return false;
 		}
 
-		await this.#recordPendingRetryError(message, id, { switchedCredential, switchedModel, delayMs });
+		await this.#recordPendingRetryError(message, id, {
+			switchedCredential,
+			switchedModel,
+			delayMs,
+			preserved: preserveFailedTurn,
+		});
 		// Quota resets elapse while the machine sleeps; capture the deadline before event delivery.
 		const usageResetDeadline = AIError.is(id, AIError.Flag.UsageLimit) ? Date.now() + delayMs : undefined;
 
