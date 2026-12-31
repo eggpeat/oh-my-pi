@@ -485,7 +485,7 @@ type PendingRetryError = {
 	recovery: AssistantRetryRecoveryKind;
 	attempt: number;
 	note: string;
-	/** A completed tool result must stay paired with this turn after a recovered retry. */
+	/** A completed tool result must stay paired with this turn however the retry saga ends. */
 	hasCompletedToolWork: boolean;
 };
 
@@ -1439,7 +1439,9 @@ export class TurnRecovery {
 			}
 			if (entry?.type !== "message" || entry.message.role !== "assistant") continue;
 			let retryRecovery: AssistantRetryRecovery;
-			if (completion.status === "recovered" && pending.hasCompletedToolWork) {
+			// Completed tool work outlives the saga: a later attempt that fails (or a
+			// spent retry budget) must not drop the calls and results already done.
+			if (pending.hasCompletedToolWork) {
 				retryRecovery = {
 					kind: "auto-retry",
 					status: "continued",
