@@ -1425,10 +1425,34 @@ export class TurnRecovery {
 		);
 	}
 
+	/** Whether any tool call on `message` already has a real (non-synthetic) tool result. */
+	#hasRealToolResult(message: AssistantMessage): boolean {
+		const callIds = new Set<string>();
+		for (const block of message.content) {
+			if (block.type === "toolCall") callIds.add(block.id);
+		}
+		if (callIds.size === 0) return false;
+		const messages = this.#host.agent.state.messages;
+		const assistantIndex = this.#assistantIndex(messages, message);
+		if (assistantIndex < 0) return false;
+		for (let i = assistantIndex + 1; i < messages.length; i++) {
+			const candidate = messages[i];
+			if (candidate.role === "assistant") break;
+			if (
+				candidate.role === "toolResult" &&
+				callIds.has(candidate.toolCallId) &&
+				!isSyntheticToolResultMessage(candidate)
+			) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	async #recordPendingRetryError(
 		message: AssistantMessage,
 		id: number,
-		options: { switchedCredential: boolean; switchedModel: boolean; delayMs: number; preserved: boolean },
+		options: { switchedCredential: boolean; switchedModel: boolean; delayMs: number; preserveFailedTurn: boolean },
 	): Promise<void> {
 		await this.persistTerminalEmptyErrorTurn(message);
 		const persistenceKey = sessionMessagePersistenceKey(message);
@@ -1444,7 +1468,8 @@ export class TurnRecovery {
 			recovery,
 			attempt: this.#retryAttempt,
 			note,
-			preserved: options.preserved,
+			// Completed tool work is kept by status "continued"; mark only turns whose calls never ran.
+			preserved: options.preserveFailedTurn && !this.#hasRealToolResult(message),
 		});
 	}
 
@@ -4323,7 +4348,7 @@ export class TurnRecovery {
 			switchedCredential,
 			switchedModel,
 			delayMs,
-			preserved: preserveFailedTurn,
+			preserveFailedTurn,
 		});
 		// Quota resets elapse while the machine sleeps; capture the deadline before event delivery.
 		const usageResetDeadline = AIError.is(id, AIError.Flag.UsageLimit) ? Date.now() + delayMs : undefined;
