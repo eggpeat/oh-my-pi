@@ -22,6 +22,7 @@ import {
 	LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE,
 	SKILL_PROMPT_MESSAGE_TYPE,
 	BTW_INJECT_MESSAGE_TYPE,
+	type BtwInjectDetails,
 	type SkillPromptDetails,
 	TAN_RESULT_MESSAGE_TYPE,
 	type TanResultDetails,
@@ -216,7 +217,7 @@ function customFace(
 	if (customType === BTW_INJECT_MESSAGE_TYPE) {
 		// Its aside card shows it, through rebuilds during its run too; once a later rebuild dropped the card, it draws here.
 		if (shownInAsideCard(message)) return undefined;
-		const { content, details } = message as CustomMessage<{ agent?: string }>;
+		const { content, details } = message as CustomMessage<BtwInjectDetails>;
 		return { face: () => <BtwToAgent content={content} agent={details?.agent} obfuscator={env.obfuscator} /> };
 	}
 	if (customType === SKILL_PROMPT_MESSAGE_TYPE) {

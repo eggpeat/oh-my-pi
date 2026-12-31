@@ -29,6 +29,7 @@ import {
 	resolveBtwInject,
 } from "../../session/btw-history-model";
 import { splitBtwInject } from "../../session/btw-inject";
+import type { BtwInjectDetails } from "../../session/transcript/messages";
 import {
 	BtwAnswerBody,
 	type SideAnswerSecrets,
@@ -327,17 +328,27 @@ export function BtwToAgent(props: {
 	);
 }
 
-/** `btw → main` messages a side card shows, each with whether the transcript has that card or puts it back. */
-const asideCards = new WeakMap<object, () => boolean>();
+/**
+ * `btw → main` requests a side card shows, by the correlation id their `details` carry, each with whether the
+ * transcript has that card or puts it back. Keyed by id, not by message: a worker-homed agent's messages reach
+ * the transcript as structured clones, so the object the request was queued as is never the one drawn.
+ */
+const asideCards = new Map<string, () => boolean>();
 
-/** Records that `message` (a queued `btw → main` request) shows in a side card while `shown` holds. */
-export function showInAsideCard(message: object, shown: () => boolean): void {
-	asideCards.set(message, shown);
+/** Records that the `btw → main` request carrying `asideId` shows in a side card while `shown` holds. */
+export function showInAsideCard(asideId: string, shown: () => boolean): void {
+	asideCards.set(asideId, shown);
 }
 
-/** Whether a side card already shows `message`: main's transcript then draws nothing for it. */
-export function shownInAsideCard(message: object): boolean {
-	return asideCards.get(message)?.() ?? false;
+/** Forgets `asideId`'s card: a request with no card on screen draws in the transcript again. */
+export function forgetAsideCard(asideId: string): void {
+	asideCards.delete(asideId);
+}
+
+/** Whether a side card already shows the `btw → main` request `message`: the transcript then draws nothing for it. */
+export function shownInAsideCard(message: { details?: unknown }): boolean {
+	const asideId = (message.details as BtwInjectDetails | undefined)?.asideId;
+	return typeof asideId === "string" && (asideCards.get(asideId)?.() ?? false);
 }
 
 /**

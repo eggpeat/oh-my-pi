@@ -32,7 +32,7 @@ import {
 	renderBtwSteerPrompt,
 	runBtwTurn,
 } from "../../session/btw-turn";
-import { BTW_INJECT_MESSAGE_TYPE } from "../../session/messages";
+import { BTW_INJECT_MESSAGE_TYPE, type BtwInjectDetails } from "../../session/messages";
 import { AgentRegistry } from "../../registry/agent-registry";
 import { capturePage } from "../../tools/browser/page-shot";
 import { actionKey } from "../../ui/keys/hints";
@@ -48,6 +48,7 @@ import {
 	type BtwAsideDelivery,
 	type BtwAsideHandBack,
 	BtwCard,
+	forgetAsideCard,
 	type SideTurnMeta,
 	showInAsideCard,
 } from "../../ui/transcript/btw-aside";
@@ -160,6 +161,8 @@ interface SideCardView {
 	userExpanded?: boolean;
 	/** Its latest transcript block; a rebuild may have dropped it. */
 	block?: TranscriptBlock;
+	/** Taken away for good: it shows its request no more, so the transcript must. */
+	dropped?: boolean;
 	/** Timestamp when the latest turn settled (left `running`), used for long-run staleness. */
 	settledAt?: number;
 	/** Completed main turns observed after `settledAt` during the card's run. */
@@ -170,6 +173,11 @@ interface SideCardView {
 	unstarted?: boolean;
 	/** Its history store closed: a rebuild restores the topic from history instead of this card. */
 	detached?: boolean;
+	/**
+	 * Opaque id of the `btw → main` request this card shows, carried in that message's `details`: a worker-homed
+	 * agent's messages reach the transcript as copies, so the two are matched by this id, never by identity.
+	 */
+	readonly asideId: string;
 	/** Session id when this card opened. */
 	readonly sessionId: string;
 	/** Owning session for secret names (fixed at creation so view switches keep them). */
@@ -981,6 +989,7 @@ export class BtwController {
 		const card: SideCardView = {
 			name,
 			id: record.id,
+			asideId: `aside-${Snowflake.next()}`,
 			record: signal(record),
 			firstTurn: signal(0),
 			turnMeta: signal<ReadonlyMap<number, SideTurnMeta>>(new Map()),
@@ -1182,6 +1191,9 @@ export class BtwController {
 			this.ctx.shell.transcript.remove(card.block);
 			card.block = undefined;
 		}
+		// Nothing shows its request now: the transcript draws it from here on.
+		card.dropped = true;
+		forgetAsideCard(card.asideId);
 		card.span?.cards.delete(card);
 		if (this.#cards.get(card.id) === card) this.#cards.delete(card.id);
 		const remaining = this.#cardOrder.peek().filter(other => other !== card);
@@ -1547,7 +1559,9 @@ export class BtwController {
 				span.metaByTurn.set(turnIndex, { ...prev, injected: message });
 				this.#watchAsideDelivery(span, turnIndex, message);
 				const card = span.turnCards.get(turnIndex);
-				if (card) showInAsideCard(message, () => this.#cardShown(card) || this.#returns(card));
+				if (card) {
+					showInAsideCard(card.asideId, () => !card.dropped && (this.#cardShown(card) || this.#returns(card)));
+				}
 			},
 			onPromptAdmitted: () => {
 				admitted = true;
@@ -1564,13 +1578,22 @@ export class BtwController {
 				});
 			} else {
 				const images = inject?.images;
+				// The aside card showing this request is matched by this id across a worker's structured clones.
+				const asideId = inject?.span.turnCards.get(inject.turnIndex)?.asideId;
+				const details: BtwInjectDetails | undefined =
+					agentId === undefined && asideId === undefined
+						? undefined
+						: {
+								...(agentId === undefined ? {} : { agent: agentId }),
+								...(asideId === undefined ? {} : { asideId }),
+							};
 				await session.promptCustomMessage(
 					{
 						customType: BTW_INJECT_MESSAGE_TYPE,
 						content: images?.length ? [{ type: "text", text }, ...images] : text,
 						display: true,
 						attribution: "user",
-						...(agentId === undefined ? {} : { details: { agent: agentId } }),
+						...(details ? { details } : {}),
 					},
 					{ ...delivery, queueChipText: text, keywordSource },
 				);
