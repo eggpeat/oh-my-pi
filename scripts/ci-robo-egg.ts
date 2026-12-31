@@ -126,6 +126,15 @@ export function buildScopedSuiteSteps(workspacePackages: readonly string[]): Sco
 	return steps;
 }
 
+/** Format a failed scoped workspace package chunk identically to `scripts/ci-test-ts.ts` (package-relative IDs). */
+export function formatScopedPackageFailures(pkg: string, exitCode: number, stepFailures: BunFailures): string[] {
+	const lines = [`✗ ${pkg} (exit ${exitCode})`];
+	for (const id of stepFailures.ids) {
+		lines.push(`  ✗ ${id}`);
+	}
+	return lines;
+}
+
 const ANSI_SGR_RE = /\x1b\[[0-9;]*m/g;
 // Mirrors robo-egg `checks.py` (`_BUN_*`): the same ids from the same lines.
 const BUN_TEST_FILE = String.raw`\S.*\.test\.[cm]?[jt]sx?`;
@@ -560,11 +569,7 @@ async function main(argv: string[]): Promise<number> {
 				} else {
 					exitCode = res.exitCode ?? 1;
 					const stepFailures = parseBunFailures(res.output);
-					summaryLines.push(`✗ ${step.workspacePkg} (exit ${res.exitCode ?? 1})`);
-					for (const id of stepFailures.ids) {
-						const prefixed = id.startsWith(`${step.workspacePkg}/`) ? id : `${step.workspacePkg}/${id}`;
-						summaryLines.push(`  ✗ ${prefixed}`);
-					}
+					summaryLines.push(...formatScopedPackageFailures(step.workspacePkg, res.exitCode ?? 1, stepFailures));
 					if (stepFailures.unread && stepFailures.ids.length > 0) {
 						failure = failure || stepFailures.unread;
 					}

@@ -11,6 +11,7 @@ import { describe, expect, test } from "bun:test";
 import {
 	buildScopedSuiteSteps,
 	capLog,
+	formatScopedPackageFailures,
 	parseArgs,
 	parseBunFailures,
 	partitionRelatedChunks,
@@ -292,5 +293,19 @@ describe("buildScopedSuiteSteps", () => {
 	test("rejects invalid package directories", () => {
 		expect(() => buildScopedSuiteSteps(["packages/ai; rm -rf /"])).toThrow(/invalid workspace package/);
 		expect(() => buildScopedSuiteSteps(["../packages/ai"])).toThrow(/invalid workspace package/);
+	});
+
+	test("formats scoped workspace failure IDs package-relative to match ci-test-ts.ts baseline keys", () => {
+		const raw = [
+			"bun test v1.5.0",
+			"test/client.test.ts:",
+			"(fail) retries on 429 [5ms]",
+			" 1 fail",
+		].join("\n");
+		const stepFailures = parseBunFailures(raw);
+		const lines = [...formatScopedPackageFailures("packages/ai", 1, stepFailures), " 1 chunks passed"];
+		const parsed = parseBunFailures(lines.join("\n"));
+		expect(parsed.ids).toEqual(["test/client.test.ts > retries on 429"]);
+		expect(parsed.unread).toBe("");
 	});
 });

@@ -83,7 +83,9 @@ jobs:
   run:
     name: robo-egg (${{ inputs.mode }})
     runs-on: ubuntu-22.04
-    timeout-minutes: ${{ inputs.mode == 'natives' && 60 || 30 }}
+    # Leave room for a cache-miss native build plus inner test timeouts so ci-robo-egg.ts always
+    # fires first and writes suite.json before GitHub cancels the job.
+    timeout-minutes: 60
     steps:
       - name: Check the dispatch
         id: inputs
@@ -484,11 +486,12 @@ jobs:
             echo "::error::mode=repro needs test_args"
             exit 1
           fi
+          # GitHub Actions defaults to `bash -e`, so capture the expected non-zero base exit inline.
+          code=0
           bun "$RUNNER_TEMP/ci-robo-egg.ts" \
             --mode repro-base --sha "$BASE_SHA" --out "$RUNNER_TEMP/robo-egg-suite/base" --run-url "$RUN_URL" \
             --timeout $(( 15 * 60 )) \
-            -- bun test "${test_args[@]}"
-          code=$?
+            -- bun test "${test_args[@]}" || code=$?
           # Only proceed to head when base actually failed (not passed=0, no-tests=5, or timeout=124).
           if [ "$code" -ne 0 ] && [ "$code" -ne 5 ] && [ "$code" -ne 124 ]; then
             echo "run_head=true" >> "$GITHUB_OUTPUT"
