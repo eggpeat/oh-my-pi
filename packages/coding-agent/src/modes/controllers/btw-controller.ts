@@ -1327,6 +1327,7 @@ export class BtwController {
 	/**
 	 * Delivers an `<inject>` steer block: a mid-turn aside's to the agent it was sent to, a `/btw` card's to main.
 	 * A dropped or refused send rolls back to `"ready"` so the user can retry.
+	 * A subagent aside never falls back to main when its live span is gone.
 	 */
 	async #deliverInject(
 		record: BtwHistoryRecord,
@@ -1335,12 +1336,17 @@ export class BtwController {
 		options?: {
 			readonly images?: readonly ImageContent[];
 			readonly span?: BtwSpan;
+			readonly target?: SteerTarget;
 			readonly turnIndex?: number;
 			readonly waitKey?: string;
 		},
 	): Promise<void> {
 		const span = options?.span;
 		const turnIndex = options?.turnIndex;
+		const target = span ?? options?.target;
+		// Without a span or explicit target, only a main-session `/btw` may steer main.
+		if (!target && this.ctx.focusedAgentId !== undefined) return;
+		const dest = target ?? this.#mainTarget;
 		const setDelivery = (delivery: BtwAsideDelivery) => {
 			if (!span || turnIndex === undefined) return;
 			const prev = span.metaByTurn.get(turnIndex) ?? { autoSteer: true };
@@ -1352,7 +1358,7 @@ export class BtwController {
 		this.#injectsChanged(record);
 		let queuedMessage: AgentMessage | undefined;
 		await this.#sendTo(
-			span ?? this.#mainTarget,
+			dest,
 			text,
 			options?.waitKey ?? key,
 			(sent, reason) => {
@@ -1364,8 +1370,8 @@ export class BtwController {
 				}
 				this.#injectsChanged(record);
 				if (sent) return;
-				if (span) {
-					this.#error(`Aside could not steer ${span.agentId ?? "the agent"}: ${reason ?? "dropped"}`);
+				if (span || dest.agentId !== undefined) {
+					this.#error(`Aside could not steer ${dest.agentId ?? "the agent"}: ${reason ?? "dropped"}`);
 					return;
 				}
 				if (reason) {
@@ -1380,8 +1386,13 @@ export class BtwController {
 				setDelivery("failed");
 			},
 			undefined,
-			span && turnIndex !== undefined
-				? { images: options?.images, span, turnIndex, onQueued: message => (queuedMessage = message) }
+			span || options?.images
+				? {
+						images: options?.images,
+						span,
+						turnIndex,
+						onQueued: message => (queuedMessage = message),
+					}
 				: undefined,
 			getBtwTurns(record).at(turnIndex ?? -1)?.question,
 		);
@@ -1392,6 +1403,7 @@ export class BtwController {
 		return this.#deliverInject(request.record, key, text, {
 			images: request.images,
 			span: request.span,
+			target: request.span,
 			turnIndex: request.spanTurnIndex,
 			waitKey: `held:${key}`,
 		});
@@ -1406,24 +1418,56 @@ export class BtwController {
 		return true;
 	}
 
+	/** Where a card's inject goes: main for a main card, otherwise that subagent. */
+	#targetOfCard(card: SideCardView): SteerTarget {
+		if (card.focusedAgentId === undefined) return this.#mainTarget;
+		return {
+			session: card.session,
+			sessionManager: card.session.sessionManager,
+			agentId: card.focusedAgentId,
+		};
+	}
+
+	/** Where a request's inject goes: main for a main request, otherwise that subagent. */
+	#targetOfRequest(request: BtwRequest): SteerTarget {
+		if (request.agentId === undefined) return this.#mainTarget;
+		return { session: request.session, sessionManager: request.sessionManager, agentId: request.agentId };
+	}
+
 	/**
 	 * Steers main, or an aside's agent, with the topic's prompt. A send dropped or refused turns back to ready
-	 * (the inject key retries it).
+	 * (the inject key retries it). A subagent aside never falls back to main.
 	 */
-	async #inject(record: BtwHistoryRecord): Promise<void> {
+	async #inject(record: BtwHistoryRecord, card?: SideCardView): Promise<void> {
 		const text = getBtwRecordInject(record);
 		if (!text) return;
 		// Any of a run's cards can retry its own turn's steer, not only the latest.
 		const turnIndex = getBtwTurns(record).length - 1;
-		const span = this.#cardOrder
-			.peek()
-			.find(card => card.id === record.id && card.span?.turnCards.get(turnIndex) === card)?.span;
-		await this.#deliverInject(
-			record,
-			getBtwTurnKey(record),
-			text,
-			span && { images: getBtwLatestTurn(record).images, span, turnIndex },
-		);
+		const spanOf = (view: SideCardView | undefined): BtwSpan | undefined =>
+			view !== undefined && view.span?.turnCards.get(turnIndex) === view ? view.span : undefined;
+		const span =
+			spanOf(card) ??
+			this.#cardOrder.peek().find(other => other.id === record.id && spanOf(other) !== undefined)?.span;
+		const owner = card ?? this.#cards.get(record.id) ?? this.#cardOrder.peek().find(other => other.id === record.id);
+		const request = this.#requestFor(record.id);
+		const target =
+			span ??
+			(owner ? this.#targetOfCard(owner) : undefined) ??
+			(request ? this.#targetOfRequest(request) : undefined) ??
+			(this.ctx.focusedAgentId !== undefined
+				? {
+						session: this.#viewSession,
+						sessionManager: this.#sessionManager,
+						agentId: this.ctx.focusedAgentId,
+					}
+				: this.#mainTarget);
+		const aside = span !== undefined || owner?.name === "aside" || request?.span !== undefined;
+		await this.#deliverInject(record, getBtwTurnKey(record), text, {
+			images: aside ? getBtwLatestTurn(record).images : undefined,
+			span,
+			target,
+			turnIndex,
+		});
 	}
 
 	/** Whether "Steer with this" may send the topic's conversation now: answered, settled, its latest turn not sent yet. */
@@ -1494,8 +1538,8 @@ export class BtwController {
 		 */
 		inject?: {
 			readonly images?: readonly ImageContent[];
-			readonly span: BtwSpan;
-			readonly turnIndex: number;
+			readonly span?: BtwSpan;
+			readonly turnIndex?: number;
 			readonly onQueued?: (message: AgentMessage) => void;
 		},
 		/** The question a side answer's text rewrites, whose magic keywords still apply. */
@@ -1543,6 +1587,7 @@ export class BtwController {
 				if (!inject || !message) return;
 				const { span, turnIndex, onQueued } = inject;
 				onQueued?.(message);
+				if (!span || turnIndex === undefined) return;
 				const prev = span.metaByTurn.get(turnIndex) ?? { autoSteer: true };
 				span.metaByTurn.set(turnIndex, { ...prev, injected: message });
 				this.#watchAsideDelivery(span, turnIndex, message);
@@ -2315,7 +2360,7 @@ export class BtwController {
 				return;
 			}
 			case "btw-inject":
-				if (this.#canSend(record)) void this.#inject(record);
+				if (this.#canSend(record)) void this.#inject(record, card);
 				return;
 			case "btw-steer":
 				if (this.#canSteer(record)) void this.#steer(record);
