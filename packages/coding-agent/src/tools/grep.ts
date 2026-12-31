@@ -44,6 +44,7 @@ import {
 	formatPathRelativeToCwd,
 	hasGlobPathChars,
 	isLineInRanges,
+	normalizePathLikeInput,
 	parseSearchPath,
 	probeLiteralPathExists,
 	relativeSearchResultPath,
@@ -634,6 +635,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				// archive entries are keyed by scratch path, external URL entries by read-cache
 				// content path, internal URLs by their URL, and ordinary files by their resolved path.
 				const router = InternalUrlRouter.instance();
+				const missingPathSet = missingPaths.length > 0 ? new Set(missingPaths) : undefined;
 				for (let idx = 0; idx < pathSpecs.length; idx++) {
 					const spec = pathSpecs[idx];
 					if (!spec.ranges) continue;
@@ -645,6 +647,10 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 						continue;
 					}
 					if (resolved === spec.clean && !displayMap.has(resolved)) {
+						if (missingPathSet) {
+							const normalized = normalizePathLikeInput(resolved);
+							if (missingPathSet.has(normalized) || missingPathSet.has(router.normalize(normalized))) continue;
+						}
 						// Non-archive entry; ensure the cleaned path resolves to a regular file.
 						const absKey = router.canHandle(resolved)
 							? resolved

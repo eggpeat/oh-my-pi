@@ -176,6 +176,16 @@ describe("tool path arrays", () => {
 		expect(details.missingPaths).toEqual(["missing.txt"]);
 	});
 
+	it("grep skips missing entries with line-range selectors in multi-path lists", async () => {
+		for (const scope of ["missing.txt:1-5; packages/grep.txt", "missing.txt:1-5, packages/grep.txt"]) {
+			const { text, details } = await run("grep", { pattern: "shared-needle", path: scope });
+			expect(text).toMatch(/^\[packages\/grep\.txt#[0-9A-F]{4}\]/m);
+			expect(text).toContain("Skipped missing paths: missing.txt");
+			expect(details.fileCount).toBe(1);
+			expect(details.missingPaths).toEqual(["missing.txt"]);
+		}
+	});
+
 	it("grep keeps a missing `;` entry whole instead of re-splitting it on whitespace (#23568)", async () => {
 		const dir = await freshDir({
 			"one.md": "MARK one\n",
