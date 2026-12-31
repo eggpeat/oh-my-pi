@@ -14421,14 +14421,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		if (this.activeVoiceCall) markDuringLiveCall(appMessage);
 		const normalizedAppMessage = await this.#normalizeAgentMessageImages(appMessage);
-		// Image normalization outlasted a session change or disposal: never deliver into the new session.
+		// Image normalization outlasted a session change: never deliver into the new session.
 		if (
-			this.#isDisposed ||
 			this.sessionManager.getSessionId() !== sessionId ||
 			(this.#sessionGeneration !== sessionGeneration && (await this.#sessionGenerationChanged(sessionGeneration)))
 		) {
 			return false;
 		}
+		// Shutdown still records plain messages (session_shutdown handlers save notes); only a
+		// message that would start or join a turn is dropped once the session is disposed.
+		if (this.#isDisposed && (options?.deliverAs || options?.triggerTurn)) return false;
 		if (normalizedAppMessage.excludeFromContext) {
 			// The model never sees this row, so it must not start or extend a turn: a steer or aside would
 			// buy a provider call on unchanged context. Mid-run (prompt setup included) it is queued like
