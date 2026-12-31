@@ -1,30 +1,24 @@
 name: robo-egg
 
-# robo-egg (github.com/eggpeat/robo-egg) runs this repo's test suite, its named tests and its native
-# build here instead of on the tower it lives on. It dispatches with `sha` (a commit it pushed to a
-# hidden `refs/robo-egg-actions/<sha12>` ref, deleted afterwards) and reads the run back through two
-# artifacts: `robo-egg-suite-<sha>` (`suite.json` + `suite.log`, written by `scripts/ci-robo-egg.ts`)
-# and `robo-egg-natives-<sha>` (the built addon + `native-result.json`).
+# robo-egg runs this repo's test suite, related coding-agent tests,
+# named tests, paired repro proofs, and native build here instead of on the tower/worker host. It
+# dispatches with `sha` (pushed to a hidden `refs/robo-egg-actions/<sha12>` ref, deleted afterwards)
+# and reads results back through `robo-egg-suite-<sha>` (`suite.json` + `suite.log`, plus optional
+# `related.json`/`related.log` or `base/`+`head/` for `repro`) and `robo-egg-natives-<sha>`.
 #
-# The commands and the environment mirror robo-egg's `config.toml` for this fork:
-#   suite    `bun run gen:prompts && bun run --filter './packages/*' --sequential --if-present
-#             check:types && bun run ci:test:smoke && bun run ci:test:ts:workspace` (test_minutes = 30)
-#   named    `bun test <test_args>`                              (its prefix, minus the install)
-#   natives  `CARGO_PROFILE_LOCAL_OPT_LEVEL=0 CARGO_PROFILE_LOCAL_INCREMENTAL=false bun run build:native`
-#                                                                (outputs: packages/natives/native/*.node)
-#   env      OMP_TEST_CONCURRENCY=2, OMP_TEST_TIMEOUT=120        (4-vCPU GitHub-hosted runner: --parallel=4 per chunk)
-# `bun install --frozen-lockfile` is run by ./.github/actions/bun-install, which also installs the
-# pinned bun and warms the shared store. The read-only token and `persist-credentials: false` keep
-# the run from writing to the repository, and the natives job builds only a commit that is already
-# on this fork's base branch (`ROBO_EGG_BASE_BRANCH`), never the change's own build scripts.
+# Everything runs inside ONE job on the common native-cache-hit path: no second runner boot, no
+# depth-0 history fetch, no addon artifact round-trip, and only a single sparse checkout of
+# `scripts/ci-robo-egg.ts`. On a native cache miss (or `mode=natives`), the same job fetches base
+# history, verifies `origin/$ROBO_EGG_BASE_BRANCH` provenance, builds with opt-level 0, saves the
+# cache, and then continues with the requested tests.
 #
-# Fork-only: nothing here is guarded by `github.repository`, and nothing outside this file changes.
+# Fork-only: nothing here is guarded by `github.repository`, and nothing outside fork-only files changes.
 
 on:
   workflow_dispatch:
     inputs:
       sha:
-        description: "The 40-character commit id to test (robo-egg pushes it to a hidden ref first)"
+        description: "The 40-character commit id to test (for mode=repro: head_sha)"
         required: true
         type: string
       mode:
@@ -35,8 +29,25 @@ on:
           - suite
           - natives
           - named
+          - related
+          - repro
       test_args:
-        description: "For mode=named: the arguments after `bun test`, space separated"
+        description: "For mode=named or mode=repro: the arguments after `bun test`, space separated"
+        required: false
+        default: ""
+        type: string
+      related_files:
+        description: "For mode=related (or piggybacked after mode=suite): repo-relative test files, space separated"
+        required: false
+        default: ""
+        type: string
+      base_sha:
+        description: "For mode=repro: 40-character commit id of base with changed test files overlaid"
+        required: false
+        default: ""
+        type: string
+      workspace_packages:
+        description: "For mode=suite: optional space-separated affected workspace package dirs (empty = full suite)"
         required: false
         default: ""
         type: string
@@ -62,20 +73,24 @@ env:
   ROBO_EGG_NATIVE_KEY_PATHS: >-
     crates Cargo.toml Cargo.lock rust-toolchain.toml MODULE.bazel MODULE.bazel.lock BUILD.bazel bazel
     scripts/bazel-natives.ts packages/natives/package.json bun.lock package.json
+  OMP_TEST_CONCURRENCY: "2"
+  OMP_TEST_TIMEOUT: "120"
+  ROBO_EGG_SUITE_COMMAND: >-
+    bun run gen:prompts && bun run --filter './packages/*' --sequential --if-present check:types
+    && bun run ci:test:smoke && bun run ci:test:ts:workspace
 
 jobs:
-  # Always runs: the test jobs below need the addon the tower would have built itself.
-  natives:
-    name: Build the native addon (robo-egg)
+  run:
+    name: robo-egg (${{ inputs.mode }})
     runs-on: ubuntu-22.04
-    # robo-egg gives a native build twice a test run's time (`test_minutes * 120` seconds).
-    timeout-minutes: 60
+    timeout-minutes: ${{ inputs.mode == 'natives' && 60 || 30 }}
     steps:
       - name: Check the dispatch
         id: inputs
         env:
           SHA: ${{ inputs.sha }}
           MODE: ${{ inputs.mode }}
+          BASE_SHA: ${{ inputs.base_sha }}
         run: |
           set -euo pipefail
           if [[ ! "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
@@ -83,39 +98,82 @@ jobs:
             exit 1
           fi
           case "$MODE" in
-            suite | natives | named) ;;
-            *) echo "::error::mode must be suite, natives or named, got '$MODE'"; exit 1 ;;
+            suite | natives | named | related | repro) ;;
+            *) echo "::error::mode must be suite, natives, named, related or repro, got '$MODE'"; exit 1 ;;
           esac
+          if [ "$MODE" = "repro" ] && [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::mode=repro requires a full 40-character base_sha, got '$BASE_SHA'"
+            exit 1
+          fi
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
-          mkdir -p "$RUNNER_TEMP/robo-egg-natives"
+          mkdir -p "$RUNNER_TEMP/robo-egg-natives" "$RUNNER_TEMP/robo-egg-suite"
 
-      # The commit under test may predate scripts/ci-robo-egg.ts, so the tooling comes from the ref
-      # this run was dispatched on (which carries the workflow) and is kept outside the workspace.
-      - name: Check out this workflow's tooling
+      # The commit under test may predate scripts/ci-robo-egg.ts, so fetch only that single file
+      # from the workflow ref via sparse checkout and keep it in $RUNNER_TEMP.
+      - name: Check out output normaliser
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.sha }}
+          path: .robo-egg-tooling
+          sparse-checkout: scripts/ci-robo-egg.ts
+          sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Keep the output normaliser
-        run: cp scripts/ci-robo-egg.ts "$RUNNER_TEMP/ci-robo-egg.ts"
+        run: |
+          set -euo pipefail
+          cp .robo-egg-tooling/scripts/ci-robo-egg.ts "$RUNNER_TEMP/ci-robo-egg.ts"
+          rm -rf .robo-egg-tooling
 
+      # Shallow checkout is enough to hash native key paths and run tests on the common cache-hit path.
       - name: Check out the commit under test
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.sha }}
-          # The base branch and the merge base with it are read below, so commit/tree history is
-          # needed; blob:none avoids downloading historical file blobs on every run.
+          persist-credentials: false
+
+      - name: Compute native input key
+        id: key
+        env:
+          SHA: ${{ steps.inputs.outputs.sha }}
+        run: |
+          set -euo pipefail
+          oids=""
+          for path in $ROBO_EGG_NATIVE_KEY_PATHS; do
+            oid="$(git rev-parse --verify --quiet "$SHA:$path")" || {
+              echo "::error::the native build input $path is not in $SHA"
+              exit 1
+            }
+            oids+="$oid"$'\n'
+          done
+          key="$(printf '%s' "$oids" | sha256sum | cut -d' ' -f1)"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+
+      # A cache entry for `key` exists only because a trusted commit on ROBO_EGG_BASE_BRANCH built
+      # and smoke-tested that exact SHA-256 of all native inputs.
+      - name: Restore the addon built for these native inputs
+        id: cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/robo-egg-natives-cache
+          key: robo-egg-natives-v1-${{ steps.key.outputs.key }}
+
+      # Slow path (cache miss or explicit mode=natives): fetch commit/tree history to prove the
+      # native inputs match an existing commit on ROBO_EGG_BASE_BRANCH before building or publishing.
+      - name: Fetch history for native provenance
+        if: steps.cache.outputs.cache-hit != 'true' || inputs.mode == 'natives'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.sha }}
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
 
-      # Mirrors robo-egg's `checks.native_key` (SHA-256 of the git object ids of the key paths) and
-      # `checks._native_source` (the base branch's tip, else where the commit branched from it, when
-      # that commit's inputs are exactly these). A change that edits the native inputs gets no build.
-      - name: Resolve the native inputs and the commit to build
+      - name: Resolve the trusted native commit
         id: native
+        if: steps.cache.outputs.cache-hit != 'true' || inputs.mode == 'natives'
         env:
           SHA: ${{ steps.inputs.outputs.sha }}
+          KEY: ${{ steps.key.outputs.key }}
         run: |
           set -euo pipefail
           key_of() {
@@ -126,19 +184,14 @@ jobs:
             done
             printf '%s' "$oids" | sha256sum | cut -d' ' -f1
           }
-          if ! key="$(key_of "$SHA")"; then
-            echo "::error::the native build inputs are not all in $SHA"
-            exit 1
-          fi
-          echo "key=$key" >> "$GITHUB_OUTPUT"
           tip="$(git rev-parse --verify --quiet "origin/$ROBO_EGG_BASE_BRANCH^{commit}" || true)"
           base=""
           if [ -n "$tip" ]; then base="$(git merge-base "$SHA" "$tip" || true)"; fi
           for candidate in "$tip" "$base"; do
-            if [ -n "$candidate" ] && [ "$(key_of "$candidate" || true)" = "$key" ]; then
+            if [ -n "$candidate" ] && [ "$(key_of "$candidate" || true)" = "$KEY" ]; then
               echo "source=$candidate" >> "$GITHUB_OUTPUT"
               echo "inputs_changed=false" >> "$GITHUB_OUTPUT"
-              echo "Building the addon from $candidate: on $ROBO_EGG_BASE_BRANCH, with the same native inputs."
+              echo "Verified native inputs against $candidate on $ROBO_EGG_BASE_BRANCH."
               exit 0
             fi
           done
@@ -148,7 +201,7 @@ jobs:
             printf '{\n'
             printf '  "sha": "%s",\n' "$SHA"
             printf '  "source": "",\n'
-            printf '  "key": "%s",\n' "$key"
+            printf '  "key": "%s",\n' "$KEY"
             printf '  "inputs_changed": true,\n'
             printf '  "built": false,\n'
             printf '  "status": "refused",\n'
@@ -160,16 +213,8 @@ jobs:
           } > "$RUNNER_TEMP/robo-egg-natives/native-result.json"
           echo "::error title=Native build refused::the commit edits the native build inputs; robo-egg builds those only in its own sandbox"
 
-      - name: Restore the addon built for these native inputs
-        id: cache
-        if: steps.native.outputs.source != ''
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: ${{ runner.temp }}/robo-egg-natives-cache
-          key: robo-egg-natives-v1-${{ steps.native.outputs.key }}
-
       - name: Check out the commit to build
-        if: steps.native.outputs.source != '' && steps.cache.outputs.cache-hit != 'true'
+        if: steps.cache.outputs.cache-hit != 'true' && steps.native.outputs.source != ''
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ steps.native.outputs.source }}
@@ -177,7 +222,7 @@ jobs:
 
       - name: Restore Cargo cache for incremental native builds
         id: cargo-cache
-        if: steps.native.outputs.source != '' && steps.cache.outputs.cache-hit != 'true'
+        if: steps.cache.outputs.cache-hit != 'true' && steps.native.outputs.source != ''
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
@@ -188,15 +233,14 @@ jobs:
           restore-keys: |
             robo-egg-cargo-v1-${{ runner.os }}-
 
-      - name: Install dependencies
-        if: steps.native.outputs.source != '' && steps.cache.outputs.cache-hit != 'true'
+      - name: Install dependencies (for native build)
+        if: steps.cache.outputs.cache-hit != 'true' && steps.native.outputs.source != ''
         uses: ./.github/actions/bun-install
 
       - name: Build the native addon
         id: build
-        if: steps.native.outputs.source != '' && steps.cache.outputs.cache-hit != 'true'
+        if: steps.cache.outputs.cache-hit != 'true' && steps.native.outputs.source != ''
         env:
-          # Test-only addon: skip workspace opt-level 3 and incremental bloat (matches robo-egg config).
           CARGO_PROFILE_LOCAL_OPT_LEVEL: "0"
           CARGO_PROFILE_LOCAL_INCREMENTAL: "false"
         run: |
@@ -213,7 +257,7 @@ jobs:
           fi
 
       - name: Save Cargo cache for incremental native builds
-        if: steps.native.outputs.source != '' && steps.cache.outputs.cache-hit != 'true' && steps.build.outputs.failed != 'true' && steps.cargo-cache.outputs.cache-hit != 'true'
+        if: steps.cache.outputs.cache-hit != 'true' && steps.native.outputs.source != '' && steps.build.outputs.failed != 'true' && steps.cargo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
@@ -222,10 +266,11 @@ jobs:
             target/local
           key: robo-egg-cargo-v1-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
 
-      - name: Stage the addon for the artifact and the cache
-        if: steps.native.outputs.source != '' && steps.build.outputs.failed != 'true'
+      - name: Stage and smoke-load the addon
+        id: smoke
+        if: (inputs.mode != 'natives' && steps.cache.outputs.cache-hit == 'true') || (steps.native.outputs.source != '' && steps.build.outputs.failed != 'true')
         run: |
-          set -euo pipefail
+          set -uo pipefail
           cache="$RUNNER_TEMP/robo-egg-natives-cache"
           mkdir -p "$cache/packages/natives/native" "$RUNNER_TEMP/robo-egg-natives/packages/natives/native"
           if [ "${{ steps.cache.outputs.cache-hit }}" = 'true' ]; then
@@ -234,13 +279,6 @@ jobs:
             cp -a packages/natives/native/. "$RUNNER_TEMP/robo-egg-natives/packages/natives/native/"
             cp -a packages/natives/native/. "$cache/packages/natives/native/"
           fi
-
-      # A corrupt or half-written addon must fail here, not as a dlopen error in every test.
-      - name: Smoke-load the addon
-        id: smoke
-        if: steps.native.outputs.source != '' && steps.build.outputs.failed != 'true'
-        run: |
-          set -uo pipefail
           shopt -s nullglob
           addons=("$RUNNER_TEMP/robo-egg-natives/packages/natives/native"/*.node)
           if [ "${#addons[@]}" -eq 0 ]; then
@@ -266,18 +304,18 @@ jobs:
           fi
 
       - name: Save the addon for these native inputs
-        if: steps.native.outputs.source != '' && steps.cache.outputs.cache-hit != 'true' && steps.build.outputs.failed != 'true' && steps.smoke.outputs.failed != 'true'
+        if: steps.cache.outputs.cache-hit != 'true' && steps.native.outputs.source != '' && steps.build.outputs.failed != 'true' && steps.smoke.outputs.failed == 'false'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ runner.temp }}/robo-egg-natives-cache
-          key: robo-egg-natives-v1-${{ steps.native.outputs.key }}
+          key: robo-egg-natives-v1-${{ steps.key.outputs.key }}
 
-      - name: Write the result robo-egg reads
-        if: always() && steps.native.outputs.source != ''
+      - name: Write native-result.json
+        if: always() && inputs.mode == 'natives' && steps.native.outputs.source != ''
         env:
           SHA: ${{ steps.inputs.outputs.sha }}
           SOURCE: ${{ steps.native.outputs.source }}
-          KEY: ${{ steps.native.outputs.key }}
+          KEY: ${{ steps.key.outputs.key }}
           INPUTS_CHANGED: ${{ steps.native.outputs.inputs_changed }}
           BUILD_FAILED: ${{ steps.build.outputs.failed }}
           BUILD_EXIT: ${{ steps.build.outputs.exit }}
@@ -316,7 +354,7 @@ jobs:
           } > "$RUNNER_TEMP/robo-egg-natives/native-result.json"
 
       - name: Upload the addon and its result
-        if: always()
+        if: always() && inputs.mode == 'natives'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: robo-egg-natives-${{ inputs.sha }}
@@ -324,119 +362,82 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      - name: Fail the job when no addon was built
-        if: steps.native.outputs.source == '' || steps.build.outputs.failed == 'true' || steps.smoke.outputs.failed == 'true'
+      - name: Fail when no usable addon is available
+        if: steps.smoke.outputs.failed != 'false'
         run: exit 1
 
-  suite:
-    name: Suite (robo-egg)
-    needs: [natives]
-    if: ${{ inputs.mode == 'suite' && !cancelled() && needs.natives.result == 'success' }}
-    runs-on: ubuntu-22.04
-    # robo-egg's `test_minutes` for this repo.
-    timeout-minutes: 30
-    env:
-      OMP_TEST_CONCURRENCY: "2"
-      OMP_TEST_TIMEOUT: "120"
-      ROBO_EGG_SUITE_COMMAND: >-
-        bun run gen:prompts && bun run --filter './packages/*' --sequential --if-present check:types
-        && bun run ci:test:smoke && bun run ci:test:ts:workspace
-    steps:
-      - name: Check out this workflow's tooling
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Keep the output normaliser
-        run: cp scripts/ci-robo-egg.ts "$RUNNER_TEMP/ci-robo-egg.ts"
-
-      - name: Check out the commit under test
+      # After a cache-miss native build on `source`, restore the commit under test cleanly.
+      - name: Restore commit under test after native build
+        if: inputs.mode != 'natives' && inputs.mode != 'repro' && steps.cache.outputs.cache-hit != 'true'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.sha }}
           persist-credentials: false
 
-      - name: Download the native addon built for this commit
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      # For mode=repro, check out base_sha first so bun-install runs once and node_modules survives
+      # the switch to head_sha (identical bun.lock/package.json guaranteed by native_key match).
+      - name: Check out repro base commit
+        if: inputs.mode == 'repro'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          name: robo-egg-natives-${{ inputs.sha }}
-          path: ${{ runner.temp }}/robo-egg-natives
+          ref: ${{ inputs.base_sha }}
+          persist-credentials: false
+
       - name: Overlay the addon into the checkout
+        if: inputs.mode != 'natives'
         run: |
           set -euo pipefail
           mkdir -p packages/natives/native
           cp -a "$RUNNER_TEMP/robo-egg-natives/packages/natives/native/." packages/natives/native/
 
       - name: Install dependencies
+        if: inputs.mode != 'natives'
         uses: ./.github/actions/bun-install
 
-      # The normaliser runs the command itself, writes `suite.json` and a capped `suite.log`, and
-      # exits with the command's own status; one minute is left for it to write them.
       - name: Run the suite
+        id: suite
+        if: inputs.mode == 'suite'
         env:
           SHA: ${{ inputs.sha }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          ROBO_EGG_WORKSPACE_PACKAGES: ${{ inputs.workspace_packages }}
         run: |
           set -euo pipefail
-          bun "$RUNNER_TEMP/ci-robo-egg.ts" \
-            --mode suite --sha "$SHA" --out "$RUNNER_TEMP/robo-egg-suite" --run-url "$RUN_URL" \
-            --timeout $(( 30 * 60 - 60 )) \
-            -- bash -c "$ROBO_EGG_SUITE_COMMAND"
+          if [ -n "$ROBO_EGG_WORKSPACE_PACKAGES" ]; then
+            bun "$RUNNER_TEMP/ci-robo-egg.ts" \
+              --mode suite --sha "$SHA" --out "$RUNNER_TEMP/robo-egg-suite" --run-url "$RUN_URL" \
+              --timeout $(( 30 * 60 - 60 )) \
+              --workspace-packages "$ROBO_EGG_WORKSPACE_PACKAGES"
+          else
+            bun "$RUNNER_TEMP/ci-robo-egg.ts" \
+              --mode suite --sha "$SHA" --out "$RUNNER_TEMP/robo-egg-suite" --run-url "$RUN_URL" \
+              --timeout $(( 30 * 60 - 60 )) \
+              -- bash -c "$ROBO_EGG_SUITE_COMMAND"
+          fi
 
-      - name: Upload the suite log and result
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: robo-egg-suite-${{ inputs.sha }}
-          path: ${{ runner.temp }}/robo-egg-suite
-          if-no-files-found: error
-          retention-days: 1
-
-  named:
-    name: Named tests (robo-egg)
-    needs: [natives]
-    if: ${{ inputs.mode == 'named' && !cancelled() && needs.natives.result == 'success' }}
-    runs-on: ubuntu-22.04
-    timeout-minutes: 30
-    env:
-      OMP_TEST_CONCURRENCY: "2"
-      OMP_TEST_TIMEOUT: "120"
-      # robo-egg validates every argument before it dispatches (no shell syntax; each one names a
-      # test file the change touches), and they reach `bun test` as separate argv words here.
-      ROBO_EGG_TEST_ARGS: ${{ inputs.test_args }}
-    steps:
-      - name: Check out this workflow's tooling
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Keep the output normaliser
-        run: cp scripts/ci-robo-egg.ts "$RUNNER_TEMP/ci-robo-egg.ts"
-
-      - name: Check out the commit under test
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: ${{ inputs.sha }}
-          persist-credentials: false
-
-      - name: Download the native addon built for this commit
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: robo-egg-natives-${{ inputs.sha }}
-          path: ${{ runner.temp }}/robo-egg-natives
-      - name: Overlay the addon into the checkout
+      - name: Run piggybacked related tests
+        if: inputs.mode == 'suite' && steps.suite.outcome == 'success' && inputs.related_files != ''
+        env:
+          SHA: ${{ inputs.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          ROBO_EGG_RELATED_FILES: ${{ inputs.related_files }}
         run: |
           set -euo pipefail
-          mkdir -p packages/natives/native
-          cp -a "$RUNNER_TEMP/robo-egg-natives/packages/natives/native/." packages/natives/native/
-
-      - name: Install dependencies
-        uses: ./.github/actions/bun-install
+          read -r -a related_args <<< "$ROBO_EGG_RELATED_FILES" || true
+          if [ "${#related_args[@]}" -gt 0 ]; then
+            bun "$RUNNER_TEMP/ci-robo-egg.ts" \
+              --mode related --out-prefix related --sha "$SHA" --out "$RUNNER_TEMP/robo-egg-suite" --run-url "$RUN_URL" \
+              --timeout $(( 20 * 60 )) \
+              --related-dir packages/coding-agent --related-chunk 10 --related-ui-chunk 5 \
+              -- "${related_args[@]}"
+          fi
 
       - name: Run the named tests
+        if: inputs.mode == 'named'
         env:
           SHA: ${{ inputs.sha }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          ROBO_EGG_TEST_ARGS: ${{ inputs.test_args }}
         run: |
           set -euo pipefail
           read -r -a test_args <<< "$ROBO_EGG_TEST_ARGS" || true
@@ -449,8 +450,84 @@ jobs:
             --timeout $(( 30 * 60 - 60 )) \
             -- bun test "${test_args[@]}"
 
+      - name: Run related tests
+        if: inputs.mode == 'related'
+        env:
+          SHA: ${{ inputs.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          ROBO_EGG_RELATED_FILES: ${{ inputs.related_files }}
+        run: |
+          set -euo pipefail
+          read -r -a related_args <<< "$ROBO_EGG_RELATED_FILES" || true
+          if [ "${#related_args[@]}" -eq 0 ]; then
+            echo "::error::mode=related needs related_files"
+            exit 1
+          fi
+          bun "$RUNNER_TEMP/ci-robo-egg.ts" \
+            --mode related --sha "$SHA" --out "$RUNNER_TEMP/robo-egg-suite" --run-url "$RUN_URL" \
+            --timeout $(( 20 * 60 )) \
+            --prepare-prompts \
+            --related-dir packages/coding-agent --related-chunk 10 --related-ui-chunk 5 \
+            -- "${related_args[@]}"
+
+      - name: Run repro on base (with changed tests overlaid)
+        id: repro_base
+        if: inputs.mode == 'repro'
+        env:
+          BASE_SHA: ${{ inputs.base_sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          ROBO_EGG_TEST_ARGS: ${{ inputs.test_args }}
+        run: |
+          set -uo pipefail
+          read -r -a test_args <<< "$ROBO_EGG_TEST_ARGS" || true
+          if [ "${#test_args[@]}" -eq 0 ]; then
+            echo "::error::mode=repro needs test_args"
+            exit 1
+          fi
+          bun "$RUNNER_TEMP/ci-robo-egg.ts" \
+            --mode repro-base --sha "$BASE_SHA" --out "$RUNNER_TEMP/robo-egg-suite/base" --run-url "$RUN_URL" \
+            --timeout $(( 15 * 60 )) \
+            -- bun test "${test_args[@]}"
+          code=$?
+          # Only proceed to head when base actually failed (not passed=0, no-tests=5, or timeout=124).
+          if [ "$code" -ne 0 ] && [ "$code" -ne 5 ] && [ "$code" -ne 124 ]; then
+            echo "run_head=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_head=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Switch to repro head (keeping node_modules and addon)
+        if: inputs.mode == 'repro' && steps.repro_base.outputs.run_head == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.sha }}
+          clean: false
+          persist-credentials: false
+
+      - name: Refresh addon and clean test scratch before repro head
+        if: inputs.mode == 'repro' && steps.repro_base.outputs.run_head == 'true'
+        run: |
+          set -euo pipefail
+          git clean -fd -e node_modules -e 'packages/*/node_modules' -e 'packages/natives/native/*.node'
+          mkdir -p packages/natives/native
+          cp -a "$RUNNER_TEMP/robo-egg-natives/packages/natives/native/." packages/natives/native/
+
+      - name: Run repro on head
+        if: inputs.mode == 'repro' && steps.repro_base.outputs.run_head == 'true'
+        env:
+          SHA: ${{ inputs.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          ROBO_EGG_TEST_ARGS: ${{ inputs.test_args }}
+        run: |
+          set -euo pipefail
+          read -r -a test_args <<< "$ROBO_EGG_TEST_ARGS" || true
+          bun "$RUNNER_TEMP/ci-robo-egg.ts" \
+            --mode repro-head --sha "$SHA" --out "$RUNNER_TEMP/robo-egg-suite/head" --run-url "$RUN_URL" \
+            --timeout $(( 15 * 60 )) \
+            -- bun test "${test_args[@]}"
+
       - name: Upload the test log and result
-        if: always()
+        if: always() && inputs.mode != 'natives'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: robo-egg-suite-${{ inputs.sha }}

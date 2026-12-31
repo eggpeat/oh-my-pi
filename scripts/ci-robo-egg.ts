@@ -28,6 +28,104 @@ import * as path from "node:path";
 /** Most bytes of output kept in `suite.log`; the tail, where a failure's report is. */
 export const DEFAULT_LOG_BYTES = 10 * 1024 * 1024;
 
+/** Fast workspace packages tested by `bun run ci:test:ts:workspace` (mirrors `scripts/ci-test-ts.ts`). */
+export const FAST_WORKSPACE_PACKAGES: readonly string[] = [
+	"packages/omptype",
+	"packages/utils",
+	"packages/catalog",
+	"packages/ai",
+	"packages/snapcompact",
+	"packages/agent",
+	"packages/mnemopi",
+];
+
+const FAST_WORKSPACE_SET = new Set(FAST_WORKSPACE_PACKAGES);
+const SAFE_PKG_RE = /^packages\/[A-Za-z0-9._-]+$/;
+const SAFE_OUT_PREFIX_RE = /^[A-Za-z0-9._-]+$/;
+const SAFE_TEST_FILE_RE = /^[A-Za-z0-9_./@-]+\.(?:test|spec)\.[cm]?[jt]sx?$/;
+
+// Mirrors `scripts/ci-test-ts.ts`: singleton suites stay isolated, and UI/TUI suites cap at 5 files
+// per `bun test` process to stay below Bun's cumulative ghostty-vt heap GC-abort threshold.
+const RELATED_SINGLETON_PATTERNS: readonly RegExp[] = [
+	/^test\/(settings|config|fast-mode-scope|autocomplete-max-visible)[^/]*\.test\.ts$/,
+	/^test\/[^/]*(singleton|global-state|fake-timer)[^/]*\.test\.ts$/,
+];
+const RELATED_UI_PATTERNS: readonly RegExp[] = [
+	/^test\/modes\//,
+	/^test\/(interactive-mode|main-interactive|input-controller|streaming|status-line|keybindings|editor|hook|theme|setup-wizard|job-renderer|tool-args-reveal|tool-execution)[^/]*\.test\.ts$/,
+];
+
+/** Partition related test files into safe `bun test` chunks: singleton isolated, UI <= uiChunkSize, rest <= chunkSize. */
+export function partitionRelatedChunks(
+	files: readonly string[],
+	options: { chunkSize?: number; uiChunkSize?: number; dirPrefix?: string } = {},
+): string[][] {
+	const chunkSize = Math.max(1, Math.floor(options.chunkSize ?? 10));
+	const uiChunkSize = Math.max(1, Math.min(chunkSize, Math.floor(options.uiChunkSize ?? 5)));
+	const prefix = options.dirPrefix ? `${options.dirPrefix.replace(/^\/+|\/+$/g, "")}/` : "";
+	const seen = new Set<string>();
+	const singleton: string[] = [];
+	const ui: string[] = [];
+	const normal: string[] = [];
+	for (const raw of files) {
+		let rel = raw.trim().replace(/^\.\//, "");
+		if (!rel) continue;
+		if (prefix && rel.startsWith(prefix)) rel = rel.slice(prefix.length);
+		if (rel.startsWith("-") || rel.startsWith("/") || rel.split("/").includes("..") || !SAFE_TEST_FILE_RE.test(rel)) {
+			throw new Error(`unsafe related test file: ${raw}`);
+		}
+		if (seen.has(rel)) continue;
+		seen.add(rel);
+		if (RELATED_SINGLETON_PATTERNS.some(re => re.test(rel))) singleton.push(`./${rel}`);
+		else if (RELATED_UI_PATTERNS.some(re => re.test(rel))) ui.push(`./${rel}`);
+		else normal.push(`./${rel}`);
+	}
+	const slice = (items: string[], size: number): string[][] => {
+		const out: string[][] = [];
+		for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+		return out;
+	};
+	return [...slice(singleton, chunkSize), ...slice(ui, uiChunkSize), ...slice(normal, chunkSize)];
+}
+
+export interface ScopedSuiteStep {
+	label: string;
+	cwd: string;
+	command: string[];
+	workspacePkg?: string;
+}
+
+/** Deterministic suite steps when scoped to a validated set of affected workspace package directories. */
+export function buildScopedSuiteSteps(workspacePackages: readonly string[]): ScopedSuiteStep[] {
+	const seen = new Set<string>();
+	const pkgs: string[] = [];
+	for (const raw of workspacePackages) {
+		const pkg = raw.trim().replace(/^\.\//, "").replace(/\/+$/, "");
+		if (!pkg || pkg === "none") continue;
+		if (!SAFE_PKG_RE.test(pkg)) throw new Error(`invalid workspace package: ${raw}`);
+		if (!seen.has(pkg)) {
+			seen.add(pkg);
+			pkgs.push(pkg);
+		}
+	}
+	const steps: ScopedSuiteStep[] = [{ label: "gen:prompts", cwd: ".", command: ["bun", "run", "gen:prompts"] }];
+	for (const pkg of pkgs) {
+		steps.push({ label: `${pkg}:check:types`, cwd: pkg, command: ["bun", "run", "--if-present", "check:types"] });
+	}
+	steps.push({ label: "ci:test:smoke", cwd: ".", command: ["bun", "run", "ci:test:smoke"] });
+	for (const pkg of pkgs) {
+		if (FAST_WORKSPACE_SET.has(pkg)) {
+			steps.push({
+				label: pkg,
+				cwd: pkg,
+				command: ["bun", "test", "--only-failures", "--parallel=4", "--timeout=120000"],
+				workspacePkg: pkg,
+			});
+		}
+	}
+	return steps;
+}
+
 const ANSI_SGR_RE = /\x1b\[[0-9;]*m/g;
 // Mirrors robo-egg `checks.py` (`_BUN_*`): the same ids from the same lines.
 const BUN_TEST_FILE = String.raw`\S.*\.test\.[cm]?[jt]sx?`;
@@ -230,9 +328,15 @@ interface Options {
 	mode: string;
 	sha: string;
 	out: string;
+	outPrefix: string;
 	runUrl: string;
 	timeoutS: number;
 	logBytes: number;
+	relatedDir: string;
+	relatedChunk: number;
+	relatedUiChunk: number;
+	preparePrompts: boolean;
+	workspacePackages: string[];
 	command: string[];
 }
 
@@ -243,9 +347,15 @@ export function parseArgs(argv: string[]): Options {
 		mode: process.env.ROBO_EGG_MODE ?? "",
 		sha: process.env.ROBO_EGG_SHA ?? "",
 		out: process.env.ROBO_EGG_OUT ?? "",
+		outPrefix: "suite",
 		runUrl: process.env.ROBO_EGG_RUN_URL ?? "",
 		timeoutS: 0,
 		logBytes: DEFAULT_LOG_BYTES,
+		relatedDir: "",
+		relatedChunk: 10,
+		relatedUiChunk: 5,
+		preparePrompts: false,
+		workspacePackages: [],
 		command: [],
 	};
 	const sep = argv.indexOf("--");
@@ -267,6 +377,10 @@ export function parseArgs(argv: string[]): Options {
 				options.out = value ?? "";
 				i++;
 				break;
+			case "--out-prefix":
+				options.outPrefix = value ?? "";
+				i++;
+				break;
 			case "--run-url":
 				options.runUrl = value ?? "";
 				i++;
@@ -279,6 +393,25 @@ export function parseArgs(argv: string[]): Options {
 				options.logBytes = Number(value);
 				i++;
 				break;
+			case "--related-dir":
+				options.relatedDir = value ?? "";
+				i++;
+				break;
+			case "--related-chunk":
+				options.relatedChunk = Number(value);
+				i++;
+				break;
+			case "--related-ui-chunk":
+				options.relatedUiChunk = Number(value);
+				i++;
+				break;
+			case "--prepare-prompts":
+				options.preparePrompts = true;
+				break;
+			case "--workspace-packages":
+				options.workspacePackages = (value ?? "").split(/[\s,]+/).filter(Boolean);
+				i++;
+				break;
 			default:
 				throw new Error(`unknown argument ${flag}`);
 		}
@@ -286,8 +419,11 @@ export function parseArgs(argv: string[]): Options {
 	if (!SHA_RE.test(options.sha)) throw new Error(`--sha must be a full 40-character commit id (got ${options.sha || "nothing"})`);
 	if (!options.mode) throw new Error("--mode is required");
 	if (!options.out) throw new Error("--out is required");
-	if (options.command.length === 0) throw new Error("no command followed `--`");
+	if (!SAFE_OUT_PREFIX_RE.test(options.outPrefix)) throw new Error(`invalid --out-prefix: ${options.outPrefix}`);
+	if (options.workspacePackages.length === 0 && options.command.length === 0) throw new Error("no command followed `--`");
 	if (!Number.isFinite(options.logBytes) || options.logBytes < 1024) throw new Error("--log-bytes must be at least 1024");
+	if (!Number.isFinite(options.relatedChunk) || options.relatedChunk < 1) throw new Error("--related-chunk must be >= 1");
+	if (!Number.isFinite(options.relatedUiChunk) || options.relatedUiChunk < 1) throw new Error("--related-ui-chunk must be >= 1");
 	return options;
 }
 
@@ -304,34 +440,40 @@ export function capLog(chunks: readonly string[], limit: number): string {
 	return note + tail.subarray(start).toString("utf8");
 }
 
-async function main(argv: string[]): Promise<number> {
-	const options = parseArgs(argv);
-	fs.mkdirSync(options.out, { recursive: true });
-	const chunks: string[] = [];
-	const started = Date.now();
-	let exitCode: number | null = null;
+async function runChild(
+	command: readonly string[],
+	opts: { cwd: string; env: Record<string, string | undefined>; deadlineMs: number | null },
+	chunks: string[],
+): Promise<{ exitCode: number | null; timedOut: boolean; output: string; failure: string }> {
+	const stepChunks: string[] = [];
 	let timedOut = false;
+	let exitCode: number | null = null;
 	let failure = "";
+	const remainingMs = opts.deadlineMs === null ? null : opts.deadlineMs - Date.now();
+	if (remainingMs !== null && remainingMs <= 0) {
+		return { exitCode: null, timedOut: true, output: "", failure: "" };
+	}
 	// One stream, in the order the command wrote it: robo-egg's tower sandbox merges them too.
-	const child = Bun.spawn(["/bin/sh", "-c", 'exec "$@" 2>&1', "sh", ...options.command], {
-		cwd: process.cwd(),
+	const child = Bun.spawn(["/bin/sh", "-c", 'exec "$@" 2>&1', "sh", ...command], {
+		cwd: opts.cwd,
 		stdin: "ignore",
 		stdout: "pipe",
 		stderr: "ignore",
-		env: process.env,
+		env: opts.env,
 	});
 	const timer =
-		options.timeoutS > 0
+		remainingMs !== null
 			? setTimeout(() => {
 					timedOut = true;
 					child.kill();
-				}, options.timeoutS * 1000)
+				}, remainingMs)
 			: undefined;
 	try {
 		const decoder = new TextDecoder();
 		for await (const chunk of child.stdout as ReadableStream<Uint8Array>) {
 			const text = decoder.decode(chunk, { stream: true });
 			chunks.push(text);
+			stepChunks.push(text);
 			process.stdout.write(text);
 		}
 		exitCode = await child.exited;
@@ -340,8 +482,115 @@ async function main(argv: string[]): Promise<number> {
 	} finally {
 		clearTimeout(timer);
 	}
+	return { exitCode: timedOut ? null : exitCode, timedOut, output: stepChunks.join(""), failure };
+}
+
+async function main(argv: string[]): Promise<number> {
+	const options = parseArgs(argv);
+	fs.mkdirSync(options.out, { recursive: true });
+	const chunks: string[] = [];
+	const started = Date.now();
+	const deadlineMs = options.timeoutS > 0 ? started + options.timeoutS * 1000 : null;
+	let exitCode: number | null = 0;
+	let timedOut = false;
+	let failure = "";
+	let parseInput: string | null = null;
+
+	if (options.relatedDir) {
+		const fileChunks = partitionRelatedChunks(options.command, {
+			chunkSize: options.relatedChunk,
+			uiChunkSize: options.relatedUiChunk,
+			dirPrefix: options.relatedDir,
+		});
+		if (options.preparePrompts) {
+			const prep = await runChild(["bun", "run", "gen:prompts"], { cwd: process.cwd(), env: process.env, deadlineMs }, chunks);
+			if (prep.failure) failure = failure || prep.failure;
+			if (prep.timedOut) {
+				timedOut = true;
+				exitCode = null;
+			} else if (prep.exitCode !== 0) {
+				exitCode = prep.exitCode ?? 1;
+			}
+		}
+		if (!timedOut && exitCode === 0) {
+			const relatedEnv: Record<string, string | undefined> = {
+				...process.env,
+				PUPPETEER_EXECUTABLE_PATH: "/bin/false",
+				PI_TEST_RUNTIME: "1",
+				BUN_JSC_useConcurrentGC: "0",
+				BUN_JSC_numberOfGCMarkers: "1",
+			};
+			const cwd = path.resolve(process.cwd(), options.relatedDir);
+			for (const group of fileChunks) {
+				const cmd = ["bun", "test", "--only-failures", "--parallel=1", "--timeout=120000", ...group];
+				const res = await runChild(cmd, { cwd, env: relatedEnv, deadlineMs }, chunks);
+				if (res.failure) failure = failure || res.failure;
+				if (res.timedOut) {
+					timedOut = true;
+					exitCode = null;
+					break;
+				}
+				if (res.exitCode !== 0) exitCode = res.exitCode ?? 1;
+			}
+		}
+	} else if (options.workspacePackages.length > 0) {
+		const steps = buildScopedSuiteSteps(options.workspacePackages);
+		const summaryLines: string[] = [];
+		let passedChunks = 0;
+		const workspaceSteps = steps.filter(s => s.workspacePkg);
+		if (workspaceSteps.length === 0) {
+			const note = `[robo-egg: scoped suite (${options.workspacePackages.join(", ")}) skips unrelated fast workspace tests]\n`;
+			chunks.push(note);
+			process.stdout.write(note);
+		}
+		for (const step of steps) {
+			const header = `$ [${step.label}] ${step.command.join(" ")}\n`;
+			chunks.push(header);
+			process.stdout.write(header);
+			const res = await runChild(step.command, { cwd: path.resolve(process.cwd(), step.cwd), env: process.env, deadlineMs }, chunks);
+			if (res.failure) failure = failure || res.failure;
+			if (res.timedOut) {
+				timedOut = true;
+				exitCode = null;
+				break;
+			}
+			if (step.workspacePkg) {
+				if (res.exitCode === 0) {
+					passedChunks += 1;
+				} else {
+					exitCode = res.exitCode ?? 1;
+					const stepFailures = parseBunFailures(res.output);
+					summaryLines.push(`✗ ${step.workspacePkg} (exit ${res.exitCode ?? 1})`);
+					for (const id of stepFailures.ids) {
+						const prefixed = id.startsWith(`${step.workspacePkg}/`) ? id : `${step.workspacePkg}/${id}`;
+						summaryLines.push(`  ✗ ${prefixed}`);
+					}
+					if (stepFailures.unread && stepFailures.ids.length > 0) {
+						failure = failure || stepFailures.unread;
+					}
+				}
+			} else if (res.exitCode !== 0) {
+				exitCode = res.exitCode ?? 1;
+				break;
+			}
+		}
+		if (summaryLines.length > 0) {
+			summaryLines.push(` ${passedChunks} chunks passed`);
+			parseInput = `${summaryLines.join("\n")}\n`;
+			chunks.push(parseInput);
+			process.stdout.write(parseInput);
+		} else if (!timedOut && exitCode === 0) {
+			parseInput = "";
+		}
+	} else {
+		const res = await runChild(options.command, { cwd: process.cwd(), env: process.env, deadlineMs }, chunks);
+		exitCode = res.exitCode;
+		timedOut = res.timedOut;
+		failure = res.failure;
+	}
+
 	const durationS = (Date.now() - started) / 1000;
-	const output = chunks.join("");
+	const output = parseInput !== null ? parseInput : chunks.join("");
 	const failures = parseBunFailures(output);
 	if (timedOut) exitCode = null;
 	const report = suiteReport({
@@ -355,8 +604,8 @@ async function main(argv: string[]): Promise<number> {
 		runner: [process.env.RUNNER_OS, process.env.RUNNER_ARCH].filter(Boolean).join(" ") || "unknown",
 	});
 	if (failure) report.failures_unread = report.failures_unread || `the command could not be run: ${failure}`;
-	fs.writeFileSync(path.join(options.out, "suite.log"), capLog(chunks, options.logBytes));
-	fs.writeFileSync(path.join(options.out, "suite.json"), `${JSON.stringify(report, null, 2)}\n`);
+	fs.writeFileSync(path.join(options.out, `${options.outPrefix}.log`), capLog(chunks, options.logBytes));
+	fs.writeFileSync(path.join(options.out, `${options.outPrefix}.json`), `${JSON.stringify(report, null, 2)}\n`);
 	const summary = process.env.GITHUB_STEP_SUMMARY;
 	if (summary) {
 		const lines = [

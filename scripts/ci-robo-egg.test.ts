@@ -8,7 +8,14 @@
  * change on failures it does not have (or misses the ones it does).
  */
 import { describe, expect, test } from "bun:test";
-import { capLog, parseArgs, parseBunFailures, suiteReport } from "./ci-robo-egg";
+import {
+	buildScopedSuiteSteps,
+	capLog,
+	parseArgs,
+	parseBunFailures,
+	partitionRelatedChunks,
+	suiteReport,
+} from "./ci-robo-egg";
 
 const CHUNK_REPORT = [
 	"bun test v1.4.4",
@@ -182,5 +189,108 @@ describe("parseArgs", () => {
 
 	test("refuses a command that is missing", () => {
 		expect(() => parseArgs(["--mode", "suite", "--sha", "c".repeat(40), "--out", "/tmp/out"])).toThrow(/no command/);
+	});
+
+	test("accepts --workspace-packages without a trailing command and --out-prefix/--related flags", () => {
+		const scoped = parseArgs([
+			"--mode",
+			"suite",
+			"--sha",
+			"d".repeat(40),
+			"--out",
+			"/tmp/out",
+			"--workspace-packages",
+			"packages/coding-agent packages/utils",
+		]);
+		expect(scoped.workspacePackages).toEqual(["packages/coding-agent", "packages/utils"]);
+		expect(scoped.outPrefix).toBe("suite");
+
+		const rel = parseArgs([
+			"--mode",
+			"related",
+			"--out-prefix",
+			"related",
+			"--sha",
+			"d".repeat(40),
+			"--out",
+			"/tmp/out",
+			"--prepare-prompts",
+			"--related-dir",
+			"packages/coding-agent",
+			"--related-chunk",
+			"10",
+			"--related-ui-chunk",
+			"5",
+			"--",
+			"packages/coding-agent/test/a.test.ts",
+		]);
+		expect(rel.outPrefix).toBe("related");
+		expect(rel.preparePrompts).toBe(true);
+		expect(rel.relatedDir).toBe("packages/coding-agent");
+		expect(rel.relatedUiChunk).toBe(5);
+	});
+});
+
+describe("partitionRelatedChunks", () => {
+	test("isolates singleton suites and caps UI suites at 5 files per process", () => {
+		const files = [
+			"packages/coding-agent/test/settings-manager.test.ts",
+			"packages/coding-agent/test/modes/a.test.ts",
+			"packages/coding-agent/test/modes/b.test.ts",
+			"packages/coding-agent/test/modes/c.test.ts",
+			"packages/coding-agent/test/modes/d.test.ts",
+			"packages/coding-agent/test/modes/e.test.ts",
+			"packages/coding-agent/test/editor-focus.test.ts",
+			"packages/coding-agent/test/tools/read.test.ts",
+			"packages/coding-agent/test/tools/edit.test.ts",
+		];
+		const chunks = partitionRelatedChunks(files, {
+			chunkSize: 10,
+			uiChunkSize: 5,
+			dirPrefix: "packages/coding-agent",
+		});
+		expect(chunks).toEqual([
+			["./test/settings-manager.test.ts"],
+			[
+				"./test/modes/a.test.ts",
+				"./test/modes/b.test.ts",
+				"./test/modes/c.test.ts",
+				"./test/modes/d.test.ts",
+				"./test/modes/e.test.ts",
+			],
+			["./test/editor-focus.test.ts"],
+			["./test/tools/read.test.ts", "./test/tools/edit.test.ts"],
+		]);
+	});
+
+	test("rejects traversal and non-test paths", () => {
+		expect(() => partitionRelatedChunks(["../evil.test.ts"])).toThrow(/unsafe related test file/);
+		expect(() => partitionRelatedChunks(["--preload=evil.test.ts"])).toThrow(/unsafe related test file/);
+		expect(() => partitionRelatedChunks(["src/index.ts"])).toThrow(/unsafe related test file/);
+	});
+});
+
+describe("buildScopedSuiteSteps", () => {
+	test("skips unrelated fast workspace tests for a coding-agent-only change", () => {
+		const steps = buildScopedSuiteSteps(["packages/coding-agent"]);
+		expect(steps.map(s => s.label)).toEqual(["gen:prompts", "packages/coding-agent:check:types", "ci:test:smoke"]);
+	});
+
+	test("includes only affected fast workspace suites alongside check:types and smoke", () => {
+		const steps = buildScopedSuiteSteps(["packages/utils", "packages/coding-agent", "packages/ai"]);
+		expect(steps.map(s => s.label)).toEqual([
+			"gen:prompts",
+			"packages/utils:check:types",
+			"packages/coding-agent:check:types",
+			"packages/ai:check:types",
+			"ci:test:smoke",
+			"packages/utils",
+			"packages/ai",
+		]);
+	});
+
+	test("rejects invalid package directories", () => {
+		expect(() => buildScopedSuiteSteps(["packages/ai; rm -rf /"])).toThrow(/invalid workspace package/);
+		expect(() => buildScopedSuiteSteps(["../packages/ai"])).toThrow(/invalid workspace package/);
 	});
 });
