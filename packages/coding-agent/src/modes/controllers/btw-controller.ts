@@ -1166,8 +1166,10 @@ export class BtwController {
 		}
 		// The newest card may be one of the view just left: the fold key acts on this view's.
 		const latest = this.#latestEntry.peek();
-		if (!latest || !this.#cardShown(latest))
-			this.#latestEntry.set(this.#cardOrder.peek().findLast(card => this.#cardShown(card)));
+		if (!latest || !this.#cardShown(latest)) {
+			const next = this.#cardOrder.peek().findLast(card => this.#cardShown(card));
+			if (next) this.#latestEntry.set(next);
+		}
 	}
 
 	/** Whether `card` is in the transcript shown. */
