@@ -330,6 +330,7 @@ function toolReplayStart(messages: readonly AgentMessage[]): number | undefined 
 	}
 	const tail = messages[end - 1];
 	if (tail?.role === "assistant") {
+		if (isPreservedRetryTurn(tail)) return undefined;
 		if (tail.stopReason !== "aborted" && tail.stopReason !== "error") return undefined;
 		if (tail.content.some(block => block.type === "toolCall")) return undefined;
 		end -= 1;
@@ -1425,30 +1426,6 @@ export class TurnRecovery {
 		);
 	}
 
-	/** Whether any tool call on `message` already has a real (non-synthetic) tool result. */
-	#hasRealToolResult(message: AssistantMessage): boolean {
-		const callIds = new Set<string>();
-		for (const block of message.content) {
-			if (block.type === "toolCall") callIds.add(block.id);
-		}
-		if (callIds.size === 0) return false;
-		const messages = this.#host.agent.state.messages;
-		const assistantIndex = this.#assistantIndex(messages, message);
-		if (assistantIndex < 0) return false;
-		for (let i = assistantIndex + 1; i < messages.length; i++) {
-			const candidate = messages[i];
-			if (candidate.role === "assistant") break;
-			if (
-				candidate.role === "toolResult" &&
-				callIds.has(candidate.toolCallId) &&
-				!isSyntheticToolResultMessage(candidate)
-			) {
-				return true;
-			}
-		}
-		return false;
-	}
-
 	async #recordPendingRetryError(
 		message: AssistantMessage,
 		id: number,
@@ -1468,8 +1445,7 @@ export class TurnRecovery {
 			recovery,
 			attempt: this.#retryAttempt,
 			note,
-			// Completed tool work is kept by status "continued"; mark only turns whose calls never ran.
-			preserved: options.preserveFailedTurn && !this.#hasRealToolResult(message),
+			preserved: options.preserveFailedTurn,
 		});
 	}
 
