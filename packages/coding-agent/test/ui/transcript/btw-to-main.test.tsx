@@ -35,19 +35,25 @@ describe("a /btw request in main's transcript", () => {
 			attribution: "user",
 			timestamp: 1,
 		};
+		const transcript = {};
 		let onScreen = true;
-		showInAsideCard("aside-1", () => onScreen);
-		expect(messageFace(message, {} as MessageFaceEnv)).toBeDefined();
+		showInAsideCard(transcript, "aside-1", () => onScreen);
+		expect(messageFace(message, {} as MessageFaceEnv, { transcript })).toBeDefined();
 		// The card that shows it is matched by the id the request carries, also across a worker's copy of it.
 		const carried = { ...message, details: { asideId: "aside-1" } } as AgentMessage;
-		expect(messageFace(carried, {} as MessageFaceEnv)).toBeUndefined();
-		expect(messageFace({ ...carried } as AgentMessage, {} as MessageFaceEnv)).toBeUndefined();
+		expect(messageFace(carried, {} as MessageFaceEnv, { transcript })).toBeUndefined();
+		expect(messageFace({ ...carried } as AgentMessage, {} as MessageFaceEnv, { transcript })).toBeUndefined();
+		// Another transcript (e.g. Rewind) does not carry the card, so it still draws the saved request.
+		expect(messageFace(carried, {} as MessageFaceEnv, { transcript: {} })).toBeDefined();
+		expect(messageFace(carried, {} as MessageFaceEnv)).toBeDefined();
 		// A rebuild dropped the card: the request must still show in main's transcript.
 		onScreen = false;
-		expect(messageFace(carried, {} as MessageFaceEnv)).toBeDefined();
-		forgetAsideCard("aside-1");
+		expect(messageFace(carried, {} as MessageFaceEnv, { transcript })).toBeDefined();
+		forgetAsideCard(transcript, "aside-1");
 		expect(
-			messageFace({ ...carried, details: { asideId: "aside-1" } } as AgentMessage, {} as MessageFaceEnv),
+			messageFace({ ...carried, details: { asideId: "aside-1" } } as AgentMessage, {} as MessageFaceEnv, {
+				transcript,
+			}),
 		).toBeDefined();
 	});
 });

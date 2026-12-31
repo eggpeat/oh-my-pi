@@ -1010,16 +1010,21 @@ export class BtwController {
 	/** Mounts a new `card` at the transcript's end, where it stays, as the newest side card. */
 	#presentCard(card: SideCardView): void {
 		this.#mountCard(card);
-		this.#cardOrder.set([
-			...this.#cardOrder
-				.peek()
-				.filter(
-					other =>
-						other !== card &&
-						(this.#cardShown(other) || this.#returns(other) || other.focusedAgentId !== card.focusedAgentId),
-				),
-			card,
-		]);
+		const kept: SideCardView[] = [];
+		for (const other of this.#cardOrder.peek()) {
+			if (other === card) continue;
+			if (this.#cardShown(other) || this.#returns(other) || other.focusedAgentId !== card.focusedAgentId) {
+				kept.push(other);
+				continue;
+			}
+			// Dropped from `#cardOrder`: release its suppression link so discarded cards do not pile up.
+			other.block = undefined;
+			other.dropped = true;
+			forgetAsideCard(this.ctx.shell.transcript, other.asideId);
+			if (this.#cards.get(other.id) === other) this.#cards.delete(other.id);
+		}
+		kept.push(card);
+		this.#cardOrder.set(kept);
 		this.#latestEntry.set(card);
 	}
 
@@ -1193,7 +1198,7 @@ export class BtwController {
 		}
 		// Nothing shows its request now: the transcript draws it from here on.
 		card.dropped = true;
-		forgetAsideCard(card.asideId);
+		forgetAsideCard(this.ctx.shell.transcript, card.asideId);
 		card.span?.cards.delete(card);
 		if (this.#cards.get(card.id) === card) this.#cards.delete(card.id);
 		const remaining = this.#cardOrder.peek().filter(other => other !== card);
@@ -1559,8 +1564,12 @@ export class BtwController {
 				span.metaByTurn.set(turnIndex, { ...prev, injected: message });
 				this.#watchAsideDelivery(span, turnIndex, message);
 				const card = span.turnCards.get(turnIndex);
-				if (card) {
-					showInAsideCard(card.asideId, () => !card.dropped && (this.#cardShown(card) || this.#returns(card)));
+				if (card && !card.dropped && (!card.detached || this.#cardShown(card))) {
+					showInAsideCard(
+						this.ctx.shell.transcript,
+						card.asideId,
+						() => !card.dropped && (this.#cardShown(card) || this.#returns(card)),
+					);
 				}
 			},
 			onPromptAdmitted: () => {
@@ -1660,7 +1669,11 @@ export class BtwController {
 			// Retain the open spans' cards; clear other session cards/stores.
 			const kept = new Set([...this.#spans.values()].flatMap(span => [...span.cards]));
 			for (const card of new Set([...this.#cards.values(), ...this.#cardOrder.peek()])) {
-				if (card.detached || kept.has(card) || (!end && this.#requestFor(card.id))) continue;
+				if (kept.has(card) || (!end && this.#requestFor(card.id))) continue;
+				if (card.detached) {
+					if (!this.#cardShown(card)) this.#dropCard(card);
+					continue;
+				}
 				if (card.sessionId !== this.#sessionManager.getSessionId()) this.#dropCard(card);
 				else {
 					card.detached = true;

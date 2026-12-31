@@ -128,6 +128,8 @@ export interface MessageFace {
 /** `explicit` options for a prompt (live submissions know the chip links already). */
 export interface MessageFaceOptions {
 	readonly imageLinks?: readonly (string | undefined)[];
+	/** Transcript the message is drawn into; side-card suppression applies only inside the card's own transcript. */
+	readonly transcript?: object;
 }
 
 /** The face of `message`, or undefined when it draws nothing (tool results, hidden custom messages). */
@@ -216,7 +218,7 @@ function customFace(
 	}
 	if (customType === BTW_INJECT_MESSAGE_TYPE) {
 		// Its aside card shows it, through rebuilds during its run too; once a later rebuild dropped the card, it draws here.
-		if (shownInAsideCard(message)) return undefined;
+		if (shownInAsideCard(message, options?.transcript)) return undefined;
 		const { content, details } = message as CustomMessage<BtwInjectDetails>;
 		return { face: () => <BtwToAgent content={content} agent={details?.agent} obfuscator={env.obfuscator} /> };
 	}

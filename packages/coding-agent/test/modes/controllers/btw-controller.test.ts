@@ -24,7 +24,7 @@ import { BTW_INJECT_LABEL, BTW_INJECTED_LABEL } from "@oh-my-pi/pi-coding-agent/
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { BtwHistoryStore } from "@oh-my-pi/pi-coding-agent/session/btw-history";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { Shell, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
+import { Shell, Transcript, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import { replaceTabs } from "@oh-my-pi/pi-coding-agent/utils/text-width";
 import { isSettled, isUiNode, jsx, signal, type UiNode } from "@oh-my-pi/pi-tui";
@@ -1701,11 +1701,14 @@ describe("BtwController while working", () => {
 		const sent = { role: "custom", timestamp: 1, ...structuredClone(queued) } as AgentMessage;
 		const copy = structuredClone(sent) as AgentMessage;
 		expect(copy).not.toBe(sent);
-		expect(messageFace(sent, {} as MessageFaceEnv)).toBeUndefined();
-		expect(messageFace(copy, {} as MessageFaceEnv)).toBeUndefined();
+		const env = {} as MessageFaceEnv;
+		expect(messageFace(sent, env, { transcript: ctx.shell.transcript })).toBeUndefined();
+		expect(messageFace(copy, env, { transcript: ctx.shell.transcript })).toBeUndefined();
+		// A separate transcript without the card (e.g. Rewind) still shows the saved request.
+		expect(messageFace(sent, env, { transcript: new Transcript() })).toBeDefined();
 		// Another request's card does not stand in for this one.
 		const other = { ...structuredClone(sent), details: { asideId: "aside-other" } } as AgentMessage;
-		expect(messageFace(other, {} as MessageFaceEnv)).toBeDefined();
+		expect(messageFace(other, env, { transcript: ctx.shell.transcript })).toBeDefined();
 		pending.resolve(reply("<inject>Check the footer.</inject> On it."));
 		await controller.flush();
 	});
