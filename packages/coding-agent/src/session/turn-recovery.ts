@@ -96,6 +96,7 @@ import {
 	assistantTurnProducedOutput,
 	isEmptyAssistantStop,
 	isEmptyErrorTurn,
+	isPreservedRetryTurn,
 	isUserAuthoredMessage,
 	operatorTitleText,
 } from "./messages";
@@ -246,11 +247,26 @@ function failedTurnStart(messages: readonly AgentMessage[], tail: number): numbe
 	return index;
 }
 
+function sameToolCallIds(left: AssistantMessage, right: AssistantMessage): boolean {
+	const leftIds = new Set<string>();
+	for (const block of left.content) {
+		if (block.type === "toolCall") leftIds.add(block.id);
+	}
+	let rightCount = 0;
+	for (const block of right.content) {
+		if (block.type !== "toolCall") continue;
+		if (!leftIds.has(block.id)) return false;
+		rightCount++;
+	}
+	return rightCount === leftIds.size;
+}
+
 function retryableAssistantTurnEnd(messages: readonly AgentMessage[]): number | undefined {
 	const turnEnd = syntheticToolResultTailStart(messages);
 	const message = messages[turnEnd - 1];
 	if (message?.role !== "assistant") return undefined;
 	if (message.stopReason !== "error" && message.stopReason !== "aborted") return undefined;
+	if (isPreservedRetryTurn(message)) return undefined;
 	return turnEnd;
 }
 /** An assistant turn cut off before any text or tool call; no provider replays it. */
@@ -1395,6 +1411,16 @@ export class TurnRecovery {
 			);
 	}
 
+	/** Whether `message` is a preserved turn awaiting annotation in the active retry saga. */
+	#isPreservedPendingRetryError(message: AssistantMessage): boolean {
+		if (!this.#pendingRetryErrors.some(error => error.preserved)) return false;
+		const persistenceKey = sessionMessagePersistenceKey(message);
+		return (
+			persistenceKey !== undefined &&
+			this.#pendingRetryErrors.some(error => error.preserved && error.persistenceKey === persistenceKey)
+		);
+	}
+
 	async #recordPendingRetryError(
 		message: AssistantMessage,
 		id: number,
@@ -1466,7 +1492,18 @@ export class TurnRecovery {
 					...(pending.preserved ? { preserved: true as const } : {}),
 				};
 			}
-			entry.message.retryRecovery = retryRecovery;
+			const entryMessage = entry.message;
+			entryMessage.retryRecovery = retryRecovery;
+			if (pending.preserved) {
+				const live = this.#host.agent.state.messages.findLast(
+					candidate =>
+						candidate.role === "assistant" &&
+						sessionMessagePersistenceKey(candidate) === pending.persistenceKey &&
+						(sameMessageContent(candidate, entryMessage) ||
+							this.#isSameAssistantMessage(candidate, entryMessage)),
+				);
+				if (live?.role === "assistant") live.retryRecovery = retryRecovery;
+			}
 			retryErrors.push({
 				entryId: entry.id,
 				persistenceKey: pending.persistenceKey,
@@ -4339,7 +4376,7 @@ export class TurnRecovery {
 		// the failed turn — the kept turn ends in synthetic tool results that
 		// continue() accepts — and never once a newer prompt owns the session.
 		if (!preserveFailedTurn && this.#host.promptGeneration() === generation) {
-			this.#stripFailedAssistantTail();
+			this.#stripFailedAssistantTail(message);
 		}
 
 		const continuation = ++this.#retryContinuation;
@@ -4410,13 +4447,15 @@ export class TurnRecovery {
 	 * and no recovery path wants it replayed on the wire, so drop it by
 	 * position; any healthy tail is left untouched.
 	 */
-	#stripFailedAssistantTail(): void {
+	#stripFailedAssistantTail(failedMessage: AssistantMessage): void {
 		const messages = this.#host.agent.state.messages;
 		const index = lastContextIndex(messages);
 		const start = failedTurnStart(messages, index);
 		const tail = messages[start];
 		if (tail?.role !== "assistant") return;
 		if (tail.stopReason !== "error" && tail.stopReason !== "aborted") return;
+		if (isPreservedRetryTurn(tail) || this.#isPreservedPendingRetryError(tail)) return;
+		if (start < index && !sameToolCallIds(tail, failedMessage)) return;
 		logger.debug("agent active context failed assistant tail stripped positionally", {
 			stopReason: tail.stopReason,
 			timestamp: tail.timestamp,

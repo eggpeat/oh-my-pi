@@ -308,6 +308,122 @@ describe("AgentSession retry recovery", () => {
 		},
 	);
 
+	it("keeps a preserved tool turn across a second empty drop before succeeding", async () => {
+		const { mock, sessionManager, prompt } = start({
+			mock: {
+				responses: [
+					{
+						content: [
+							"Checking foo.ts",
+							{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "foo.ts" } },
+						],
+						stopReason: "error",
+						errorMessage: "websocket closed (1006)",
+						errorId: AIError.create(AIError.Flag.Transient),
+					},
+					{
+						content: [],
+						stopReason: "error",
+						errorMessage: "websocket closed (1006)",
+						errorId: AIError.create(AIError.Flag.Transient),
+					},
+					{ content: ["Finished checking foo.ts"] },
+				],
+			},
+			retry: { "retry.maxRetries": 2, "features.unexpectedStopDetection": "none" },
+		});
+		await prompt("Check foo.ts");
+
+		expect(mock.calls).toHaveLength(3);
+		for (const callIndex of [1, 2]) {
+			const roles = mock.calls[callIndex].context.messages.map(message => message.role);
+			expect(roles).toEqual(["user", "assistant", "toolResult"]);
+			expect(mock.calls[callIndex].context.messages[1]).toMatchObject({
+				role: "assistant",
+				content: [
+					expect.objectContaining({ type: "text", text: "Checking foo.ts" }),
+					expect.objectContaining({ type: "toolCall", id: "call-1", name: "read" }),
+				],
+			});
+			expect(mock.calls[callIndex].context.messages[2]).toMatchObject({
+				role: "toolResult",
+				toolCallId: "call-1",
+			});
+		}
+
+		const reloaded = await SessionManager.open(
+			sessionManager.getSessionFile()!,
+			harness.dir.join("sessions"),
+			undefined,
+			{ suppressBreadcrumb: true },
+		);
+		harness.defer(() => reloaded.close());
+		expect(reloaded.buildSessionContext().messages.map(message => message.role)).toEqual([
+			"user",
+			"assistant",
+			"toolResult",
+			"assistant",
+		]);
+	});
+
+	it("keeps a preserved tool turn when manually retrying after reopening an exhausted session", async () => {
+		const { sessionManager, prompt } = start({
+			mock: {
+				responses: [
+					{
+						content: [
+							"Checking foo.ts",
+							{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "foo.ts" } },
+						],
+						stopReason: "error",
+						errorMessage: "websocket closed (1006)",
+						errorId: AIError.create(AIError.Flag.Transient),
+					},
+					{ throw: RETRIABLE_SERVER_ERROR },
+				],
+			},
+			retry: { "features.unexpectedStopDetection": "none" },
+		});
+		await prompt("Check foo.ts");
+
+		const reloaded = await SessionManager.open(
+			sessionManager.getSessionFile()!,
+			harness.dir.join("sessions"),
+			undefined,
+			{ suppressBreadcrumb: true },
+		);
+		harness.defer(() => reloaded.close());
+		const reopened = harness.create({
+			sessionManager: reloaded,
+			messages: reloaded.buildSessionContext().messages,
+			mock: { responses: [{ content: ["Retried after reload"] }] },
+			defaultRole: true,
+			settings: {
+				"compaction.enabled": false,
+				"retry.baseDelayMs": 5,
+				"retry.maxDelayMs": 100,
+				"retry.maxRetries": 1,
+				"retry.modelFallback": false,
+				"features.unexpectedStopDetection": "none",
+			},
+			agent: { getApiKey: model => harness.registry.resolver(model, reloaded.getSessionId()) },
+		});
+		await expect(reopened.session.retry()).resolves.toBe(true);
+		await reopened.session.waitForIdle();
+
+		expect(reopened.mock.calls).toHaveLength(1);
+		const sent = reopened.mock.calls[0].context.messages;
+		expect(sent.map(message => message.role)).toEqual(["user", "assistant", "toolResult"]);
+		expect(sent[1]).toMatchObject({
+			role: "assistant",
+			content: [
+				expect.objectContaining({ type: "text", text: "Checking foo.ts" }),
+				expect.objectContaining({ type: "toolCall", id: "call-1", name: "read" }),
+			],
+		});
+		expect(sent[2]).toMatchObject({ role: "toolResult", toolCallId: "call-1" });
+	});
+
 	it("waits through a local busy overlap before continuing an automatic retry", async () => {
 		const { agent, mock, retryEndEvents, prompt } = start({
 			mock: { responses: [{ throw: RETRIABLE_SERVER_ERROR }, { content: ["recovered after local overlap"] }] },
