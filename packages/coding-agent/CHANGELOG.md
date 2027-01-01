@@ -24,6 +24,7 @@
 
 ### Fixed
 
+- Interrupting a queued Python cell now settles it without killing the kernel or disrupting other running cells ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 - Idle compaction now also runs when a background job result, agent message or extension `triggerTurn` message wakes a session whose prompt cache has expired, instead of resending the whole context uncached
 - A dropped omp pass connection (`websocket closed (1006)`) no longer stops the turn with "Request failed": omp reconnects and carries on, also when the reply had already started, and mentions it only if the connection keeps dropping.
 - In Tern, a failed request that omp is retrying no longer shows a "Request failed" card while the retry is pending.

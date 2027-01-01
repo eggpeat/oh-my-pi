@@ -224,6 +224,14 @@ class _RunnerState:
         self.executing_tasks: dict[str, asyncio.Task | None] = {}
         self.interrupt_ids: set[str] = set()
         self.interrupted_tasks: set[asyncio.Task] = set()
+        # The POSIX reader and the event loop hand off queued cells through
+        # these structures. RLock lets a SIGINT handler re-enter on the main
+        # thread if it arrives while that thread holds the lock.
+        self.execution_lock = threading.RLock()
+        # Request identity, rather than just its id, keeps a late queue entry
+        # from cancelling a newer request that reuses the same id.
+        self.queued_requests: dict[str, dict] = {}
+        self.cancelled_queued: set[int] = set()
         # POSIX reads interrupt requests while cells run, so a SIGINT acts only
         # on the cells they name. Windows runs one cell at a time.
         self.targeted_interrupts: bool = False
@@ -2353,41 +2361,64 @@ def _exec_sigint_handler(signum: int, frame: Any) -> None:
     loop = _STATE.loop
     if loop is None:
         raise KeyboardInterrupt
-    current = asyncio.current_task(loop)
-    running = (
-        next((rid for rid, task in _STATE.executing_tasks.items() if task is current), None)
-        if current is not None
-        else None
-    )
-    if running is not None and (not _STATE.targeted_interrupts or running in _STATE.interrupt_ids):
-        _STATE.interrupt_ids.discard(running)
-        raise KeyboardInterrupt
+    with _STATE.execution_lock:
+        current = asyncio.current_task(loop)
+        running = (
+            next((rid for rid, task in _STATE.executing_tasks.items() if task is current), None)
+            if current is not None
+            else None
+        )
+        if running is not None and (not _STATE.targeted_interrupts or running in _STATE.interrupt_ids):
+            _STATE.interrupt_ids.discard(running)
+            raise KeyboardInterrupt
     _cancel_parked_cells()
 
 
 def _cancel_parked_cells() -> None:
-    for rid, task in list(_STATE.executing_tasks.items()):
-        if task is None:
-            continue
-        if _STATE.targeted_interrupts and rid not in _STATE.interrupt_ids:
-            continue
-        _STATE.interrupt_ids.discard(rid)
-        _STATE.interrupted_tasks.add(task)
-        task.cancel()
+    with _STATE.execution_lock:
+        for rid, task in list(_STATE.executing_tasks.items()):
+            if task is None:
+                continue
+            if _STATE.targeted_interrupts and rid not in _STATE.interrupt_ids:
+                continue
+            _STATE.interrupt_ids.discard(rid)
+            _STATE.interrupted_tasks.add(task)
+            task.cancel()
 
 
 def _request_interrupt(loop: asyncio.AbstractEventLoop, rid: str) -> None:
     """Interrupt cell ``rid`` from the stdin reader thread. The signal reaches it
     in sync code; the queued cancel reaches it if a sibling's sync code holds
     the main thread; a pending interrupt is held until the named cell registers.
+    A cell still queued is settled here because the event loop may be blocked.
     Each interrupt is delivered once."""
-    if rid not in _STATE.executing_tasks:
+    cancelled = False
+    with _STATE.execution_lock:
+        if rid not in _STATE.executing_tasks:
+            return
+        task = _STATE.executing_tasks[rid]
+        execution_count = _STATE.execution_count
+        _STATE.interrupt_ids.add(rid)
+        if task is None:
+            req = _STATE.queued_requests.get(rid)
+            if req is not None:
+                _STATE.cancelled_queued.add(id(req))
+                _STATE.queued_requests.pop(rid, None)
+                _STATE.executing_tasks.pop(rid, None)
+                _STATE.interrupt_ids.discard(rid)
+                cancelled = True
+    if cancelled:
+        _emit_error(rid, KeyboardInterrupt("Execution interrupted"))
+        _emit(
+            {
+                "type": "done",
+                "id": rid,
+                "status": "error",
+                "executionCount": execution_count,
+                "cancelled": True,
+            }
+        )
         return
-    _STATE.interrupt_ids.add(rid)
-    if rid not in _STATE.executing_tasks:
-        _STATE.interrupt_ids.discard(rid)
-        return
-    task = _STATE.executing_tasks.get(rid)
     if task is None:
         return
     loop.call_soon_threadsafe(_cancel_parked_cells)
@@ -2879,6 +2910,19 @@ def _handle_memory_request(req: dict) -> None:
 
 async def _handle_request_async(req: dict) -> None:
     rid = str(req.get("id"))
+    # Keep a POSIX request registered as queued until its coroutine starts.
+    # Once it starts, the main thread reaches task registration without running
+    # user code, so later interrupts can use the normal pending-interrupt path.
+    with _STATE.execution_lock:
+        if id(req) in _STATE.cancelled_queued:
+            _STATE.cancelled_queued.discard(id(req))
+            if _STATE.queued_requests.get(rid) is req:
+                _STATE.queued_requests.pop(rid, None)
+                _STATE.executing_tasks.pop(rid, None)
+            return
+        if _STATE.queued_requests.get(rid) is req:
+            _STATE.queued_requests.pop(rid, None)
+
     token = _CURRENT_RID.set(rid)
     displayed_matplotlib_token = _CURRENT_DISPLAYED_MATPLOTLIB_FIGURE_IDS.set(set())
     view_sites_token = _CURRENT_VIEW_SITES.set({})
@@ -2931,10 +2975,13 @@ async def _handle_request_async(req: dict) -> None:
 
         _begin_exec_sigint()
         task = asyncio.current_task()
-        _STATE.executing_tasks[rid] = task
         try:
-            if rid in _STATE.interrupt_ids:
-                _STATE.interrupt_ids.discard(rid)
+            with _STATE.execution_lock:
+                _STATE.executing_tasks[rid] = task
+                interrupted = rid in _STATE.interrupt_ids
+                if interrupted:
+                    _STATE.interrupt_ids.discard(rid)
+            if interrupted:
                 raise KeyboardInterrupt
             await _exec_source_async(
                 transformed,
@@ -2957,16 +3004,17 @@ async def _handle_request_async(req: dict) -> None:
             status = "error"
             _emit_error(rid, exc, source_filename=filename)
         finally:
-            _STATE.executing_tasks.pop(rid, None)
-            _STATE.interrupt_ids.discard(rid)
-            if task in _STATE.interrupted_tasks:
-                _STATE.interrupted_tasks.discard(task)
-                # On Windows cells run on the long-lived serve task; clear the
-                # cancel requests it absorbed (Python 3.11+).
-                uncancel = getattr(task, "uncancel", None)
-                if uncancel is not None:
-                    while uncancel():
-                        pass
+            with _STATE.execution_lock:
+                _STATE.executing_tasks.pop(rid, None)
+                _STATE.interrupt_ids.discard(rid)
+                if task in _STATE.interrupted_tasks:
+                    _STATE.interrupted_tasks.discard(task)
+                    # On Windows cells run on the long-lived serve task; clear the
+                    # cancel requests it absorbed (Python 3.11+).
+                    uncancel = getattr(task, "uncancel", None)
+                    if uncancel is not None:
+                        while uncancel():
+                            pass
             _end_exec_sigint()
             try:
                 _flush_matplotlib_figures()
@@ -2984,8 +3032,12 @@ async def _handle_request_async(req: dict) -> None:
             }
         )
     finally:
-        _STATE.executing_tasks.pop(rid, None)
-        _STATE.interrupt_ids.discard(rid)
+        with _STATE.execution_lock:
+            _STATE.executing_tasks.pop(rid, None)
+            _STATE.interrupt_ids.discard(rid)
+            if _STATE.queued_requests.get(rid) is req:
+                _STATE.queued_requests.pop(rid, None)
+            _STATE.cancelled_queued.discard(id(req))
         if _STATE.capture_rid == rid:
             _STATE.capture_rid = None
         _flush_stream_proxies(rid)
@@ -3078,7 +3130,10 @@ def _read_stdin(loop: asyncio.AbstractEventLoop, queue: asyncio.Queue, stdin) ->
             _request_interrupt(loop, str(req.get("id")))
             continue
         if req.get("type") != "exit":
-            _STATE.executing_tasks[str(req.get("id"))] = None
+            rid = str(req.get("id"))
+            with _STATE.execution_lock:
+                _STATE.executing_tasks[rid] = None
+                _STATE.queued_requests[rid] = req
         loop.call_soon_threadsafe(queue.put_nowait, req)
     loop.call_soon_threadsafe(queue.put_nowait, {"type": "exit"})
 
@@ -3120,6 +3175,14 @@ async def _serve_posix(loop: asyncio.AbstractEventLoop, stdin) -> None:
             req = await queue.get()
             if req.get("type") == "exit":
                 break
+            rid = str(req.get("id"))
+            with _STATE.execution_lock:
+                if id(req) in _STATE.cancelled_queued:
+                    _STATE.cancelled_queued.discard(id(req))
+                    if _STATE.queued_requests.get(rid) is req:
+                        _STATE.queued_requests.pop(rid, None)
+                        _STATE.executing_tasks.pop(rid, None)
+                    continue
             task = asyncio.create_task(_handle_request_async(req))
             tasks.add(task)
             task.add_done_callback(_task_done)
@@ -3128,8 +3191,11 @@ async def _serve_posix(loop: asyncio.AbstractEventLoop, stdin) -> None:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        _STATE.executing_tasks.clear()
-        _STATE.interrupt_ids.clear()
+        with _STATE.execution_lock:
+            _STATE.executing_tasks.clear()
+            _STATE.interrupt_ids.clear()
+            _STATE.queued_requests.clear()
+            _STATE.cancelled_queued.clear()
 
 
 async def _serve_windows(loop: asyncio.AbstractEventLoop, stdin) -> None:

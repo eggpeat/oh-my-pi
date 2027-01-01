@@ -91,8 +91,8 @@ describe("Python runner request dispatch", () => {
 		}
 		// A late interrupt for an already-settled cell must be ignored, not stick in `_STATE.interrupt_ids`.
 		runner.send({ id: "setup", type: "interrupt" });
-		// While `hold` occupies the main thread, `aborted` and `setup-err` stay queued without a running task
-		// when the reader thread processes their interrupts and then `release`.
+		// While `hold` occupies the main thread, `aborted` and `setup-err` stay queued without a running task.
+		// Their interrupts settle them immediately; `release` then lets `hold` finish.
 		runner.send({ id: "aborted", code: "seed = 0" });
 		runner.send({ id: "aborted", type: "interrupt" });
 		// A NUL byte makes `os.chdir` raise ValueError: a setup error (a missing cwd only warns).
@@ -118,7 +118,7 @@ describe("Python runner request dispatch", () => {
 			}),
 		]);
 		expect(dones.get("aborted")).toMatchObject({ status: "error", cancelled: true });
-		expect(dones.get("setup-err")).toMatchObject({ status: "error", cancelled: false });
+		expect(dones.get("setup-err")).toMatchObject({ status: "error", cancelled: true });
 
 		// Neither id may linger in `_STATE.interrupt_ids`: reusing them runs normally.
 		expect((await runner.cell("setup", "seed += 1")).at(-1)).toMatchObject({ status: "ok", cancelled: false });
