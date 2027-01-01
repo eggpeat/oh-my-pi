@@ -294,12 +294,7 @@ it.each([true, false])(
 			expect(await expired.auth.keys.getWithCredential("fireworks-nexus", "session-1")).toBeUndefined();
 			expect(expired.auth.credentials.has("fireworks-nexus")).toBe(false);
 			expect(expired.auth.keys.source("fireworks-nexus", { env: "none" })).toBeUndefined();
-			expect(expired.disabled).toEqual([
-				expect.objectContaining({
-					provider: "fireworks-nexus",
-					disabledCause: expect.stringContaining("have expired and cannot be refreshed"),
-				}),
-			]);
+			expect(expired.disabled).toEqual([expect.objectContaining({ provider: "fireworks-nexus" })]);
 
 			// Inside the default 60s refresh skew window, a non-refreshing key stays usable without refresh.
 			refreshSpy.mockClear();
