@@ -85,6 +85,11 @@ impl InPlace {
 		}
 		Ok(())
 	}
+
+	/// Discard the staged output without replacing the input.
+	pub fn discard(&mut self) {
+		self.pending = None;
+	}
 }
 
 fn backup_name(spelling: &[u8], ext: &[u8]) -> Option<Vec<u8>> {

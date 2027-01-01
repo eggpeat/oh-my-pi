@@ -20,7 +20,7 @@ use crate::perl::{
 };
 
 pub(in crate::perl) use self::{
-	argv::{finish_argv, readline},
+	argv::{discard_argv, finish_argv, readline},
 	file::{cache_stat, file_test},
 	format::{define_format, format_var, set_format_var},
 	glob::{bsd_glob, glob, glob_at},
