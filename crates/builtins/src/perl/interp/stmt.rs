@@ -161,27 +161,24 @@ impl Interp<'_> {
 
 	async fn compile_diagnostic(&mut self, flow: Flow) -> PStr {
 		if self.compile_interrupted && !matches!(&flow, Flow::Cancelled) {
-			let exit_zero = matches!(&flow, Flow::Exit(0));
-			let status = self.flow_status(flow);
+			let cancelled = self.is_cancelled();
+			let clean_exit = !cancelled && !self.vanished && matches!(&flow, Flow::Exit(0));
+			let status = if cancelled { 130 } else { self.flow_status(flow) };
 			self.compile_status = if self.special_value("main::^C").truthy() { status }
 			else {
 				self.pop_scope();
-				// Host cancellation takes the normal path so finish_current owns it.
-				let cancelled = self.is_cancelled();
-				let publish = cancelled || (!self.vanished && exit_zero);
-				let finish = if publish { func::sys::finish_argv(self) } else { func::sys::discard_argv(self) };
-				let status = match finish {
-					Err(flow) if !cancelled => self.flow_status(flow),
-					_ => status,
-				};
-				self.finish_main(status).await
+				self.finish_main(status, clean_exit).await
 			};
 			return PStr::default();
 		}
 		match flow {
 			Flow::Die(v) => v.to_pstr(),
 			Flow::Exit(status) => { self.compile_status = status & 255; PStr::default() }
-			Flow::Cancelled => { self.compile_status = 130; PStr::default() }
+			Flow::Cancelled => {
+				self.compile_status = 130;
+				let _ = func::sys::discard_argv(self);
+				PStr::default()
+			},
 			_ => self.message_with_location(PStr::from_bytes(b"Control transfer during compilation")),
 		}
 	}
@@ -264,32 +261,50 @@ impl Interp<'_> {
 		self.pop_scope();
 		let cleanup = self.drain_destructors(false);
 		let result = main.and(cleanup);
-		// Host cancellation takes the normal path so finish_current owns it.
-		let cancelled = self.is_cancelled();
-		let publish = cancelled || (!self.vanished && matches!(&result, Ok(()) | Err(Flow::Exit(0))));
-		let finish = if publish { func::sys::finish_argv(self) } else { func::sys::discard_argv(self) };
-		let status = if cancelled {
-			result.and(finish).err().map_or(0, |flow| self.flow_status(flow))
-		} else {
-			match finish {
-				Ok(()) => result.err().map_or(0, |flow| self.flow_status(flow)),
-				Err(flow) => self.flow_status(flow),
-			}
-		};
-		self.finish_main(status).await
+		let cancelled = self.is_cancelled() || matches!(&result, Err(Flow::Cancelled));
+		if cancelled { self.vanish(); }
+		let publish = !cancelled && !self.vanished && matches!(&result, Ok(()) | Err(Flow::Exit(0)));
+		let status = if cancelled { 130 } else { result.err().map_or(0, |flow| self.flow_status(flow)) };
+		self.finish_main(status, publish).await
 	}
 
-	async fn finish_main(&mut self, status: i32) -> i32 {
-		self.sv("main::?").replace(Value::Int(i64::from(status)));
+	async fn finish_main(&mut self, status: i32, publish: bool) -> i32 {
+		let mut cancelled = self.is_cancelled();
+		if cancelled { self.vanish(); }
+		let mut publish = publish && !cancelled;
+		self.sv("main::?").replace(Value::Int(i64::from(if cancelled { 130 } else { status })));
+		// END blocks write to the normal default output. Keep an unfinished
+		// in-place edit pending until they have finished.
+		func::sys::restore_argv_output(self);
 		// A program that vanished (`vanish`: a signal, `exec`, cancellation)
 		// stops here: no END block, destructor or exit hook runs, and nothing
 		// more is flushed.
 		self.phase = "END";
 		while !self.vanished && let Some(end) = self.ends.pop() {
 			if let Err(flow) = self.run_phase_block(end).await {
-				let status = self.flow_status(flow);
+				let flow_cancelled = matches!(&flow, Flow::Cancelled) || self.is_cancelled();
+				if flow_cancelled {
+					cancelled = true;
+					publish = false;
+					self.vanish();
+				} else if self.vanished || !matches!(&flow, Flow::Exit(0)) {
+					publish = false;
+				}
+				let status = if flow_cancelled { 130 } else { self.flow_status(flow) };
 				self.sv("main::?").replace(Value::Int(i64::from(status)));
 			}
+		}
+		if self.is_cancelled() {
+			cancelled = true;
+			publish = false;
+			self.vanish();
+			self.sv("main::?").replace(Value::Int(130));
+		}
+		if self.vanished { publish = false; }
+		let finish = if publish && !cancelled { func::sys::finish_argv(self) } else { func::sys::discard_argv(self) };
+		if let Err(flow) = finish {
+			let status = self.flow_status(flow);
+			self.sv("main::?").replace(Value::Int(i64::from(status)));
 		}
 		self.phase = "DESTRUCT";
 		if let Err(flow) = self.drain_destructors(true) {
@@ -309,7 +324,8 @@ impl Interp<'_> {
 		for io in self.handles.iter().rev().filter_map(std::rc::Weak::upgrade) {
 			if let Ok(mut handle) = io.try_borrow_mut() && handle.is_open() { let _ = handle.close(); }
 		}
-		self.special_value("main::?").to_i64() as i32 & 255
+		let status = self.special_value("main::?").to_i64() as i32 & 255;
+		if cancelled { 130 } else { status }
 	}
 
 	/// Evaluate a lexical block, restoring localized variables and match state on every exit path.

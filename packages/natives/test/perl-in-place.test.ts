@@ -7,14 +7,19 @@ import { useTempDirs } from "./helpers/tnatives1";
 const tempDir = useTempDirs();
 const original = "draft:one\ndraft:two\ndraft:three\n";
 
-async function runPerl(cwd: string, args: string[]) {
+async function runPerl(
+	cwd: string,
+	args: string[],
+	options: { signal?: AbortSignal; onOutput?: (output: string) => void } = {},
+) {
 	const shell = new Shell({ sessionEnv: { OMP_PERL_FALLBACK: "0" } });
 	const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 	const command = ["perl", ...args].map(quote).join(" ");
 	let output = "";
-	const result = await shell.run({ command, cwd }, (error, chunk) => {
+	const result = await shell.run({ command, cwd, signal: options.signal }, (error, chunk) => {
 		if (error) throw error;
 		output += chunk;
+		options.onOutput?.(output);
 	});
 	return { result, output };
 }
@@ -101,5 +106,75 @@ describe("Perl in-place termination", () => {
 
 		expect(result.exitCode).toBe(0);
 		expect(await fs.readFile(file, "utf8")).toBe("changed:one\n");
+	});
+
+	it("preserves every input record when the shell cancels an edit", async () => {
+		const cwd = tempDir("pi-perl-in-place-cancel-");
+		const file = path.join(cwd, "inventory");
+		await fs.writeFile(file, original);
+		const controller = new AbortController();
+		const code =
+			"s/^draft:/changed:/; if (/two/) { pipe(R, W) or die $!; print STDERR qq(ready\\n); my $unused = <R>; }";
+
+		const { result } = await runPerl(cwd, ["-i", "-p", "-e", code, "inventory"], {
+			signal: controller.signal,
+			onOutput: output => {
+				if (output.includes("ready")) controller.abort();
+			},
+		});
+
+		expect(result.cancelled).toBe(true);
+		expect(await fs.readFile(file, "utf8")).toBe(original);
+	});
+
+	it("preserves unread input when an END block exits nonzero", async () => {
+		const cwd = tempDir("pi-perl-in-place-end-exit-");
+		const file = path.join(cwd, "inventory");
+		await fs.writeFile(file, original);
+		const code = "$_ = <>; s/^draft:/changed:/; print; END { exit 41 }";
+
+		const { result } = await runPerl(cwd, ["-i", "-e", code, "inventory"]);
+
+		expect(result.exitCode).toBe(41);
+		expect(await fs.readFile(file, "utf8")).toBe(original);
+	});
+
+	it("preserves unread input when an END block dies", async () => {
+		const cwd = tempDir("pi-perl-in-place-end-die-");
+		const file = path.join(cwd, "inventory");
+		await fs.writeFile(file, original);
+		const code = "$_ = <>; s/^draft:/changed:/; print; END { die q(boom) }";
+
+		const { result, output } = await runPerl(cwd, ["-i", "-e", code, "inventory"]);
+
+		expect(result.exitCode).toBe(255);
+		expect(output).toContain("boom");
+		expect(await fs.readFile(file, "utf8")).toBe(original);
+	});
+
+	it("saves a partial edit after a clean END block and restores output", async () => {
+		const cwd = tempDir("pi-perl-in-place-end-clean-");
+		const file = path.join(cwd, "inventory");
+		await fs.writeFile(file, original);
+		const code = "$_ = <>; s/^draft:/changed:/; print; END { print qq(after\\n) }";
+
+		const { result, output } = await runPerl(cwd, ["-i", "-e", code, "inventory"]);
+
+		expect(result.exitCode).toBe(0);
+		expect(output).toBe("after\n");
+		expect(await fs.readFile(file, "utf8")).toBe("changed:one\n");
+	});
+
+	it("keeps ARGV writes staged when END reads remaining records", async () => {
+		const cwd = tempDir("pi-perl-in-place-end-read-");
+		const file = path.join(cwd, "inventory");
+		await fs.writeFile(file, original);
+		const code = "$_ = <>; s/^draft:/changed:/; print; END { while (<>) { s/^draft:/changed:/; print; } }";
+
+		const { result, output } = await runPerl(cwd, ["-i", "-e", code, "inventory"]);
+
+		expect(result.exitCode).toBe(0);
+		expect(output).toBe("");
+		expect(await fs.readFile(file, "utf8")).toBe("changed:one\nchanged:two\nchanged:three\n");
 	});
 });

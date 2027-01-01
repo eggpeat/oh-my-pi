@@ -185,6 +185,7 @@ fn read_argv(interp: &mut Interp<'_>, safe: bool, cx: Cx) -> PResult<Ret> {
 			},
 		};
 		if !current.borrow().is_open() { finish_current(interp, true)?; continue; }
+		reselect_deferred_output(interp);
 		interp.set_last_read(current.clone());
 		match record(interp, &current, &sep, cx)? {
 			Some(s) if cx != Cx::List => return Ok(one(Value::Str(s))),
@@ -203,6 +204,7 @@ fn advance_to_data(interp: &mut Interp<'_>, safe: bool) -> PResult<bool> {
 			Some(io) => io,
 			None => match next_file(interp, safe)? { Some(io) => io, None => return Ok(false) },
 		};
+		reselect_deferred_output(interp);
 		interp.set_last_read(current.clone());
 		if !current.borrow_mut().eof() { return Ok(true); }
 		// Peeking through eof() does not report or reset the current
@@ -308,6 +310,12 @@ fn open_argv_path(interp: &mut Interp<'_>, safe: bool, name: &[u8], default: Lay
 	}
 }
 
+fn reselect_deferred_output(interp: &mut Interp<'_>) {
+	if !interp.sys.argv_defer_output { return; }
+	let output = interp.argv_state().inplace.as_ref().and_then(|inplace| inplace.output());
+	if let Some(output) = output { interp.set_selected(output); }
+}
+
 fn install_argv(interp: &mut Interp<'_>, mut h: Handle) -> Io {
 	let io = handles::named(interp, "ARGV").unwrap_or_else(|| {
 		let io = Rc::new(RefCell::new(Handle::closed()));
@@ -345,7 +353,24 @@ fn finish_current(interp: &mut Interp<'_>, publish: bool) -> PResult<()> {
 }
 
 /// Publish pending `-i` edits and restore the normal default output handle.
-pub(in crate::perl) fn finish_argv(interp: &mut Interp<'_>) -> PResult<()> { finish_current(interp, true) }
+pub(in crate::perl) fn finish_argv(interp: &mut Interp<'_>) -> PResult<()> {
+	interp.sys.argv_defer_output = false;
+	finish_current(interp, true)
+}
 
 /// Discard an unfinished `-i` edit and restore the normal default output handle.
-pub(in crate::perl) fn discard_argv(interp: &mut Interp<'_>) -> PResult<()> { finish_current(interp, false) }
+pub(in crate::perl) fn discard_argv(interp: &mut Interp<'_>) -> PResult<()> {
+	interp.sys.argv_defer_output = false;
+	finish_current(interp, false)
+}
+
+/// Restore the normal default output handle while leaving an unfinished `-i`
+/// transaction pending for finalization after END blocks.
+pub(in crate::perl) fn restore_argv_output(interp: &mut Interp<'_>) {
+	interp.sys.argv_defer_output = true;
+	if let Some(saved) = interp.sys.argv_select_saved.clone()
+		&& handles::named(interp, "ARGVOUT").is_some_and(|out| Rc::ptr_eq(&out, &interp.selected()))
+	{
+		interp.set_selected(saved);
+	}
+}

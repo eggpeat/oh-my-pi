@@ -20,7 +20,7 @@ use crate::perl::{
 };
 
 pub(in crate::perl) use self::{
-	argv::{discard_argv, finish_argv, readline},
+	argv::{discard_argv, finish_argv, readline, restore_argv_output},
 	file::{cache_stat, file_test},
 	format::{define_format, format_var, set_format_var},
 	glob::{bsd_glob, glob, glob_at},
@@ -47,6 +47,7 @@ pub(in crate::perl) struct State {
 	argv_started: bool,
 	argv_reset_line: bool,
 	argv_select_saved: Option<Io>,
+	argv_defer_output: bool,
 	argv_outer: Vec<argv::Suspended>,
 	umask: Option<u32>,
 	users: users::State,
