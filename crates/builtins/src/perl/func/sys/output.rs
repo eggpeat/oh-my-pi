@@ -140,6 +140,7 @@ fn select(interp: &mut Interp<'_>, call: &Call, cx: Cx) -> PResult<Ret> {
 		[e] => {
 			let chosen = handles::select_slot(interp, e)?;
 			let old = interp.set_selected(chosen);
+			interp.sys.argv_defer_output = false;
 			Ok(one(handles::identity(interp, &old).0))
 		},
 		[r, w, e, timeout] => {

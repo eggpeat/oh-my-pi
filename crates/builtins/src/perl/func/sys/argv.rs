@@ -142,7 +142,7 @@ fn sync_argv(interp: &mut Interp<'_>, active: Option<Io>) -> PResult<Option<Io>>
 	if active.as_ref().is_some_and(&is_visible) { return Ok(active); }
 	if let Some(at) = interp.sys.argv_outer.iter().rposition(|s| is_visible(&s.argv)) {
 		// Back in the outer scope: publish whatever the inner loop left, then resume.
-		finish_current(interp)?;
+		finish_current(interp, true)?;
 		let mut stack = std::mem::take(&mut interp.sys.argv_outer);
 		let Some(resumed) = stack.drain(at..).next() else { return Ok(None); };
 		interp.sys.argv_outer = stack;
@@ -184,12 +184,13 @@ fn read_argv(interp: &mut Interp<'_>, safe: bool, cx: Cx) -> PResult<Ret> {
 				},
 			},
 		};
-		if !current.borrow().is_open() { finish_current(interp)?; continue; }
+		if !current.borrow().is_open() { finish_current(interp, true)?; continue; }
+		reselect_deferred_output(interp);
 		interp.set_last_read(current.clone());
 		match record(interp, &current, &sep, cx)? {
 			Some(s) if cx != Cx::List => return Ok(one(Value::Str(s))),
 			Some(s) => records.push(Value::Str(s)),
-			None => finish_current(interp)?,
+			None => finish_current(interp, true)?,
 		}
 	}
 	if cx == Cx::List { Ok(Ret::Many(records)) } else { Ok(empty(cx)) }
@@ -203,13 +204,14 @@ fn advance_to_data(interp: &mut Interp<'_>, safe: bool) -> PResult<bool> {
 			Some(io) => io,
 			None => match next_file(interp, safe)? { Some(io) => io, None => return Ok(false) },
 		};
+		reselect_deferred_output(interp);
 		interp.set_last_read(current.clone());
 		if !current.borrow_mut().eof() { return Ok(true); }
 		// Peeking through eof() does not report or reset the current
 		// stream's final EOF. A later readline must still see it once.
 		let argv = interp.av("main::ARGV");
 		if interp.array_len(&argv)? == 0 { return Ok(false); }
-		finish_current(interp)?;
+		finish_current(interp, true)?;
 	}
 }
 
@@ -308,6 +310,14 @@ fn open_argv_path(interp: &mut Interp<'_>, safe: bool, name: &[u8], default: Lay
 	}
 }
 
+fn reselect_deferred_output(interp: &mut Interp<'_>) {
+	if !std::mem::take(&mut interp.sys.argv_defer_output) { return; }
+	let Some(saved) = interp.sys.argv_select_saved.as_ref() else { return; };
+	if !Rc::ptr_eq(saved, &interp.selected()) { return; }
+	let output = interp.argv_state().inplace.as_ref().and_then(|inplace| inplace.output());
+	if let Some(output) = output { interp.set_selected(output); }
+}
+
 fn install_argv(interp: &mut Interp<'_>, mut h: Handle) -> Io {
 	let io = handles::named(interp, "ARGV").unwrap_or_else(|| {
 		let io = Rc::new(RefCell::new(Handle::closed()));
@@ -320,16 +330,21 @@ fn install_argv(interp: &mut Interp<'_>, mut h: Handle) -> Io {
 	io
 }
 
-fn finish_current(interp: &mut Interp<'_>) -> PResult<()> {
+fn finish_current(interp: &mut Interp<'_>, publish: bool) -> PResult<()> {
+	interp.sys.argv_defer_output = false;
 	if let Some(current) = interp.argv_state().current.take() {
 		let line = current.borrow().line_no();
 		if current.borrow().is_open() { let _ = handles::close(interp, &current); }
 		current.borrow_mut().set_line_no(line);
 	}
 	if let Some(inplace) = interp.argv_state().inplace.as_mut() {
-		if let Err(e) = inplace.finish() {
-			set_io_errno(interp, &e);
-			return Err(interp.die_msg(format!("Can't rename in-place work file: {e}")));
+		if publish {
+			if let Err(e) = inplace.finish() {
+				set_io_errno(interp, &e);
+				return Err(interp.die_msg(format!("Can't rename in-place work file: {e}")));
+			}
+		} else {
+			inplace.discard();
 		}
 	}
 	if let Some(saved) = interp.sys.argv_select_saved.take()
@@ -341,4 +356,19 @@ fn finish_current(interp: &mut Interp<'_>) -> PResult<()> {
 }
 
 /// Publish pending `-i` edits and restore the normal default output handle.
-pub(in crate::perl) fn finish_argv(interp: &mut Interp<'_>) -> PResult<()> { finish_current(interp) }
+pub(in crate::perl) fn finish_argv(interp: &mut Interp<'_>) -> PResult<()> { finish_current(interp, true) }
+
+/// Discard an unfinished `-i` edit and restore the normal default output handle.
+pub(in crate::perl) fn discard_argv(interp: &mut Interp<'_>) -> PResult<()> { finish_current(interp, false) }
+
+/// Restore the normal default output handle while leaving an unfinished `-i`
+/// transaction pending for finalization after END blocks.
+pub(in crate::perl) fn restore_argv_output(interp: &mut Interp<'_>) {
+	interp.sys.argv_defer_output = false;
+	if let Some(saved) = interp.sys.argv_select_saved.clone()
+		&& handles::named(interp, "ARGVOUT").is_some_and(|out| Rc::ptr_eq(&out, &interp.selected()))
+	{
+		interp.set_selected(saved);
+		interp.sys.argv_defer_output = true;
+	}
+}

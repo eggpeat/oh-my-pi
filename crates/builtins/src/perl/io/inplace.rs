@@ -85,6 +85,16 @@ impl InPlace {
 		}
 		Ok(())
 	}
+
+	/// Discard the staged output without replacing the input.
+	pub fn discard(&mut self) {
+		self.pending = None;
+	}
+
+	/// The staged output handle, if an edit is still pending.
+	pub(in crate::perl) fn output(&self) -> Option<Io> {
+		self.pending.as_ref().map(|pending| Rc::clone(&pending.output))
+	}
 }
 
 fn backup_name(spelling: &[u8], ext: &[u8]) -> Option<Vec<u8>> {
