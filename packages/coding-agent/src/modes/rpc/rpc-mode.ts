@@ -1982,7 +1982,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	 * Releases what would hold the drain of accepted commands. A waiting
 	 * `/reload` is dropped, since only the dispose after the drain ends the turn it waits for. A project move holds
 	 * commands without a limit of their own, so it gets one here; one that never lets go leaves nothing that could
-	 * still finish, which is reported before the process ends.
+	 * still finish, which is reported before the process ends. Once no move holds the session, a paused run is
+	 * stopped without lifting the pause so prompts waiting on it settle instead of parking shutdown.
 	 */
 	const releaseForExit = async (): Promise<void> => {
 		exiting.abort();
@@ -1994,6 +1995,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			output({ type: "notice", level: "error", message: toError(error).message, source: "project-move" });
 			await outputWriter.close();
 			process.exit(1);
+		}
+		if (agentPauseGate.paused) {
+			goalController.stopForHostAbort();
+			loopController.dispose();
+			session.stopHeldRunForExit();
 		}
 	};
 	let exit: Promise<void> | undefined;
