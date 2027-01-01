@@ -194,4 +194,53 @@ try { throw 0; } catch (ompCaught) { var ompCaught = 1; var ompAfterCatch = ompC
 				expect(indirectEval("readBranch()")).toBe(48);
 			},
 		));
+
+	it("persists bindings from strict sync cells while preserving strict mode", async () => {
+		const globals = [
+			"ompStrictConst",
+			"ompStrictLet",
+			"ompStrictVar",
+			"ompStrictFn",
+			"ompStrictClass",
+			"ompStrictNested",
+		];
+		const wrapped = await wrapCode(
+			`"use strict";
+const ompStrictConst = 7;
+let ompStrictLet = 10;
+var ompStrictVar = 3;
+function ompStrictFn() { return this; }
+class ompStrictClass { value() { return ompStrictConst; } }
+if (true) { var ompStrictNested = 5; }`,
+		);
+		expect(wrapped.asyncWrapped).toBe(false);
+		try {
+			indirectEval(wrapped.source);
+			expect(indirectEval("ompStrictConst + 1")).toBe(8);
+			expect(indirectEval("[ompStrictLet, ompStrictVar, ompStrictNested, new ompStrictClass().value()]")).toEqual([
+				10, 3, 5, 7,
+			]);
+			expect(indirectEval("ompStrictFn()")).toBeUndefined();
+		} finally {
+			for (const name of globals) Reflect.deleteProperty(globalThis, name);
+		}
+	});
+
+	it("keeps strict mode active in async-wrapped cells with top-level declarations", async () => {
+		const wrapped = await wrapCode(
+			`"use strict";
+await Promise.resolve();
+const ompAsyncStrict = 7;
+const ompAsyncStrictThis = (function () { return this; })();`,
+		);
+		expect(wrapped.asyncWrapped).toBe(true);
+		try {
+			await indirectEval(wrapped.source);
+			expect(indirectEval("ompAsyncStrict + 1")).toBe(8);
+			expect(indirectEval("ompAsyncStrictThis")).toBeUndefined();
+		} finally {
+			Reflect.deleteProperty(globalThis, "ompAsyncStrict");
+			Reflect.deleteProperty(globalThis, "ompAsyncStrictThis");
+		}
+	});
 });

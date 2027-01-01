@@ -111,8 +111,10 @@ export async function loadBabelParser(): Promise<typeof BabelParser> {
 	return babelParser;
 }
 
+type BabelDirective = { start: number; end: number; value?: { value?: string } };
+
 type ParsedProgram = {
-	program: { body: ReadonlyArray<BabelProgramNode>; directives?: ReadonlyArray<{ start: number; end: number }> };
+	program: { body: ReadonlyArray<BabelProgramNode>; directives?: ReadonlyArray<BabelDirective> };
 };
 
 async function tryParseProgram(
@@ -377,14 +379,17 @@ function applySourceEdits(code: string, edits: SourceEdit[]): string {
 	return result;
 }
 
+function hasUseStrictDirective(directives: ReadonlyArray<BabelDirective> | undefined): boolean {
+	return directives?.some(directive => directive.value?.value === "use strict") === true;
+}
+
 /** `text` on its own line after the program's leading directives (`"use strict"`), which must stay first to take effect. */
-function insertAfterDirectives(code: string, body: ReadonlyArray<BabelProgramNode>, text: string): string {
-	let directiveEnd = 0;
-	for (const node of body) {
-		if (node.type !== "ExpressionStatement" || typeof (node as BabelExpressionStatement).directive !== "string")
-			break;
-		directiveEnd = (node as BabelExpressionStatement).end;
-	}
+function insertAfterDirectives(
+	code: string,
+	directives: ReadonlyArray<BabelDirective> | undefined,
+	text: string,
+): string {
+	const directiveEnd = directives?.at(-1)?.end ?? 0;
 	const separator = directiveEnd > 0 ? "\n" : "";
 	return `${code.slice(0, directiveEnd)}${separator}${text}\n${code.slice(directiveEnd)}`;
 }
@@ -565,7 +570,7 @@ function renderGlobalVariableDeclaration(
 
 function globalizeTopLevelDeclarations(
 	code: string,
-	ast: { program: { body: ReadonlyArray<BabelProgramNode> } },
+	ast: ParsedProgram,
 	targets: ReadonlyArray<{ node: BabelPublishableDecl }>,
 	nestedVars: readonly NestedVarDeclaration[],
 	bindingNames: readonly string[],
@@ -606,7 +611,7 @@ function globalizeTopLevelDeclarations(
 
 	const result = applySourceEdits(code, edits);
 	const initialization = [...prelude, ...functions].join("\n");
-	return initialization ? insertAfterDirectives(result, ast.program.body, initialization) : result;
+	return initialization ? insertAfterDirectives(result, ast.program.directives, initialization) : result;
 }
 
 function addBindingNames(pattern: unknown, names: Set<string>): void {
@@ -812,11 +817,7 @@ function renderBindingAssignmentEdit(
 	return `(${valueName} = (${expression}), ${publications}, ${valueName})`;
 }
 
-function instrumentBindingAssignments(
-	code: string,
-	ast: { program: { body: ReadonlyArray<BabelProgramNode> } },
-	names: readonly string[],
-): string {
+function instrumentBindingAssignments(code: string, ast: ParsedProgram, names: readonly string[]): string {
 	if (names.length === 0) return code;
 	const edits: BindingAssignmentEdit[] = [];
 	const tracked = new Set(names);
@@ -836,7 +837,7 @@ function instrumentBindingAssignments(
 			text: renderBindingAssignmentEdit(code, assignment, valueName, globalName),
 		})),
 	);
-	return insertAfterDirectives(result, ast.program.body, `var ${valueName}, ${globalName} = this;`);
+	return insertAfterDirectives(result, ast.program.directives, `var ${valueName}, ${globalName} = this;`);
 }
 
 /**
@@ -849,19 +850,23 @@ function instrumentBindingAssignments(
  *   let { a, b } = obj;      -> var { a, b } = obj;
  *   class Foo extends Bar {} -> var Foo = class extends Bar {};
  *
- * When the source must run inside the async wrapper (top-level `await`), local declarations
- * would die with the cell and published functions would keep closing over stale wrapper
- * variables. In that mode declarations become assignments on the wrapper's lexical `this`
- * (the worker global object), while function declarations are installed at wrapper entry to
- * preserve hoisting. Bare references — including references captured by persisted functions —
- * then resolve the same retained global binding that later cells update.
+ * When the source must run inside the async wrapper (top-level `await`) or begins with a
+ * `"use strict"` directive, `var` and function declarations stay scoped to the cell instead
+ * of landing on the worker global object. In those modes declarations become assignments on
+ * the cell's lexical `this` (the worker global object), while function declarations are
+ * installed right after leading directives to preserve hoisting and strict mode. Bare
+ * references — including references captured by persisted functions — then resolve the same
+ * retained global binding that later cells update.
  *
  * `var` inside top-level control flow belongs to the cell's function scope and is
  * published too; function-local variables and block-scoped `let`/`const` stay local.
  */
 async function demoteTopLevelLexicals(code: string, options: { publishGlobals?: boolean } = {}): Promise<string> {
-	const publishGlobals = options.publishGlobals === true;
-	const fastPath = publishGlobals ? /\b(?:const|let|class|var|function)\b/ : /\b(?:const|let|class)\b/;
+	const asyncPublishGlobals = options.publishGlobals === true;
+	const fastPath =
+		asyncPublishGlobals || /["']use strict["']/.test(code)
+			? /\b(?:const|let|class|var|function)\b/
+			: /\b(?:const|let|class)\b/;
 	if (!fastPath.test(code)) return code;
 
 	const ast = await parseProgram(code);
@@ -869,6 +874,7 @@ async function demoteTopLevelLexicals(code: string, options: { publishGlobals?: 
 		return code;
 	}
 
+	const publishGlobals = asyncPublishGlobals || hasUseStrictDirective(ast.program.directives);
 	const targets: Array<{ node: BabelPublishableDecl; demote: boolean }> = [];
 	for (const node of ast.program.body) {
 		if (node.type === "VariableDeclaration") {
