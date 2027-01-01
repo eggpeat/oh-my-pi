@@ -1826,6 +1826,31 @@ async function virtualEnvOverlay(dir: string): Promise<Record<string, string> | 
 }
 
 /**
+ * Wait on a startup another caller already owns without imposing this caller's
+ * deadline or cancellation on that shared initialization.
+ */
+async function joinPendingClient(
+	promise: Promise<LspClient>,
+	initTimeoutMs?: number,
+	signal?: AbortSignal,
+): Promise<LspClient> {
+	throwIfAborted(signal);
+	let timer: NodeJS.Timeout | undefined;
+	try {
+		const shared = untilAborted(signal, promise);
+		if (initTimeoutMs === undefined) return await shared;
+		const timeout = Promise.withResolvers<never>();
+		timer = setTimeout(() => timeout.reject(new LspRequestTimeoutError("initialize", initTimeoutMs)), initTimeoutMs);
+		return await Promise.race([shared, timeout.promise]);
+	} catch (error) {
+		throwIfAborted(signal);
+		throw error;
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
+	}
+}
+
+/**
  * Get or create an LSP client for the given server configuration and working directory.
  * @param config - Server configuration
  * @param cwd - Working directory
@@ -1850,7 +1875,7 @@ export async function getOrCreateClient(
 	// Check if another coroutine is already creating this client
 	const existingLock = clientLocks.get(key);
 	if (existingLock) {
-		return existingLock.promise;
+		return joinPendingClient(existingLock.promise, initTimeoutMs, signal);
 	}
 	if (invalidatedClientKeys.has(key)) {
 		throw new Error(`LSP configuration was superseded during reload: ${config.command}`);
@@ -1872,7 +1897,7 @@ export async function getOrCreateClient(
 			return clientAfterReload;
 		}
 		const lockAfterReload = clientLocks.get(key);
-		if (lockAfterReload) return lockAfterReload.promise;
+		if (lockAfterReload) return joinPendingClient(lockAfterReload.promise, initTimeoutMs, signal);
 		if (invalidatedClientKeys.has(key)) {
 			throw new Error(`LSP configuration was superseded during reload: ${config.command}`);
 		}
