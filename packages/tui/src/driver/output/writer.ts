@@ -598,7 +598,14 @@ export class FrameWriter {
 	 * not written again.
 	 */
 	#pushedBy(by: number): void {
-		if (!this.#topKnown() || this.#shown.length === 0 || this.#pendingClear || this.#options.multiplexer()) return;
+		if (
+			!this.#topKnown() ||
+			this.#shown.length === 0 ||
+			this.#pendingClear ||
+			this.#options.multiplexer() ||
+			(this.#options.hostOwnsGrid?.() && !this.#resize?.inPlace)
+		)
+			return;
 		let blank = Math.max(0, this.#rows + by - (this.#topLo + this.#shown.length));
 		for (let row = this.#shown.length - 1; row > this.#cursorRow && this.#shown[row] === ""; row--) blank++;
 		const pushed = Math.max(0, by - blank);
@@ -830,6 +837,7 @@ export class FrameWriter {
 			lead += CLEAR_ALL;
 			this.#options.images?.cleared?.();
 			this.#pendingClear = false;
+			this.#dropPushed();
 			this.#shown = [];
 			this.#cursorRow = 0;
 			this.#topLo = this.#topHi = 0;
@@ -845,8 +853,11 @@ export class FrameWriter {
 		let viewport = framed.rows;
 		let viewportWidths: (number | undefined)[] = framed.widths;
 		const cursor = framed.cursor;
-		if (history?.kind === "replay" && this.#topKnown() && this.#fills(history, viewport.length)) {
-			return this.#beginFill(clearing ? "rebuild" : "append", history, viewport, cursor, lead);
+		if (history?.kind === "replay") {
+			this.#dropPushed();
+			if (this.#topKnown() && this.#fills(history, viewport.length)) {
+				return this.#beginFill(clearing ? "rebuild" : "append", history, viewport, cursor, lead);
+			}
 		}
 		const past: string[] = [];
 		const pastWidths: (number | undefined)[] = [];
@@ -862,7 +873,6 @@ export class FrameWriter {
 			}
 		}
 		let skipped = 0;
-		if (this.#pushed.length > 0 && (this.#pendingClear || history?.kind === "replay")) this.#pushed = [];
 		if (this.#pushed.length > 0 && past.length > 0) {
 			// Rows a height shrink already pushed into scrollback are not written twice. Compare the
 			// original identity of rows whose cut image was replaced, not the replacement's bytes.
