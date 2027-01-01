@@ -161,15 +161,18 @@ impl Interp<'_> {
 
 	async fn compile_diagnostic(&mut self, flow: Flow) -> PStr {
 		if self.compile_interrupted && !matches!(&flow, Flow::Cancelled) {
-			let clean_exit = !self.vanished && matches!(&flow, Flow::Exit(0));
+			let exit_zero = matches!(&flow, Flow::Exit(0));
 			let status = self.flow_status(flow);
 			self.compile_status = if self.special_value("main::^C").truthy() { status }
 			else {
 				self.pop_scope();
-				let finish = if clean_exit { func::sys::finish_argv(self) } else { func::sys::discard_argv(self) };
+				// Host cancellation takes the normal path so finish_current owns it.
+				let cancelled = self.is_cancelled();
+				let publish = cancelled || (!self.vanished && exit_zero);
+				let finish = if publish { func::sys::finish_argv(self) } else { func::sys::discard_argv(self) };
 				let status = match finish {
-					Ok(()) => status,
-					Err(flow) => self.flow_status(flow),
+					Err(flow) if !cancelled => self.flow_status(flow),
+					_ => status,
 				};
 				self.finish_main(status).await
 			};
@@ -261,11 +264,17 @@ impl Interp<'_> {
 		self.pop_scope();
 		let cleanup = self.drain_destructors(false);
 		let result = main.and(cleanup);
-		let publish = !self.vanished && matches!(&result, Ok(()) | Err(Flow::Exit(0)));
+		// Host cancellation takes the normal path so finish_current owns it.
+		let cancelled = self.is_cancelled();
+		let publish = cancelled || (!self.vanished && matches!(&result, Ok(()) | Err(Flow::Exit(0))));
 		let finish = if publish { func::sys::finish_argv(self) } else { func::sys::discard_argv(self) };
-		let status = match finish {
-			Ok(()) => result.err().map_or(0, |flow| self.flow_status(flow)),
-			Err(flow) => self.flow_status(flow),
+		let status = if cancelled {
+			result.and(finish).err().map_or(0, |flow| self.flow_status(flow))
+		} else {
+			match finish {
+				Ok(()) => result.err().map_or(0, |flow| self.flow_status(flow)),
+				Err(flow) => self.flow_status(flow),
+			}
 		};
 		self.finish_main(status).await
 	}

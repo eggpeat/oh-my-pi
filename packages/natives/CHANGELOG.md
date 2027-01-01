@@ -4,8 +4,8 @@
 
 ### Fixed
 
-- The built-in `perl` keeps the original file when an in-place edit dies or exits nonzero before EOF, while a clean `exit 0` saves the output written so far ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 - Fixed a hang on macOS when stopping the system appearance observer immediately after starting it ([#25228](https://github.com/can1357/oh-my-pi/pull/25228) by [@lanzhi-lee](https://github.com/lanzhi-lee)).
+- The built-in `perl` keeps the original file when an in-place edit dies or exits nonzero before EOF, while a clean `exit 0` saves the output written so far ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.9.1] - 2026-12-30
 
