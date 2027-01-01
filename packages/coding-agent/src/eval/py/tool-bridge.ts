@@ -123,6 +123,10 @@ async function startServer(): Promise<BridgeServer> {
 	const server = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
+		// Bridge calls block with no response bytes while host tools, sh(), and
+		// wait() run past Bun's 10s default; cell abort/timeout and tool deadlines
+		// govern request lifetime.
+		idleTimeout: 0,
 		async fetch(req) {
 			const url = new URL(req.url);
 			if (req.method !== "POST" || url.pathname !== "/v1/tool") {
