@@ -301,10 +301,16 @@ impl Interp<'_> {
 			self.sv("main::?").replace(Value::Int(130));
 		}
 		if self.vanished { publish = false; }
+		let saved_child_error = self.special_value("main::?");
+		let saved_native_error = self.special_value("main::^CHILD_ERROR_NATIVE");
+		if (saved_child_error.to_i64() as i32 & 255) != 0 { publish = false; }
 		let finish = if publish && !cancelled { func::sys::finish_argv(self) } else { func::sys::discard_argv(self) };
 		if let Err(flow) = finish {
 			let status = self.flow_status(flow);
 			self.sv("main::?").replace(Value::Int(i64::from(status)));
+		} else {
+			self.sv("main::?").replace(saved_child_error);
+			self.sv("main::^CHILD_ERROR_NATIVE").replace(saved_native_error);
 		}
 		self.phase = "DESTRUCT";
 		if let Err(flow) = self.drain_destructors(true) {

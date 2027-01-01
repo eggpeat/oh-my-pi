@@ -177,4 +177,38 @@ describe("Perl in-place termination", () => {
 		expect(output).toBe("");
 		expect(await fs.readFile(file, "utf8")).toBe("changed:one\nchanged:two\nchanged:three\n");
 	});
+
+	it("preserves unread input when an END block sets a failing status", async () => {
+		const cwd = tempDir("pi-perl-in-place-end-status-");
+		const file = path.join(cwd, "inventory");
+		await fs.writeFile(file, original);
+		const code = "$_ = <>; s/^draft:/changed:/; print; END { $? = 41 }";
+
+		const { result } = await runPerl(cwd, ["-i", "-e", code, "inventory"]);
+
+		expect(result.exitCode).toBe(41);
+		expect(await fs.readFile(file, "utf8")).toBe(original);
+	});
+
+	it("keeps a selected output handle when END reads remaining ARGV records", async () => {
+		const cwd = tempDir("pi-perl-in-place-end-select-");
+		const file = path.join(cwd, "inventory");
+		await fs.writeFile(file, original);
+		const code = "$_ = <>; print; END { select STDERR; while (<>) { print qq(log:$_); print ARGVOUT $_ } }";
+
+		const { result, output } = await runPerl(cwd, ["-i", "-e", code, "inventory"]);
+
+		expect(result.exitCode).toBe(0);
+		expect(output).toBe("log:draft:two\nlog:draft:three\n");
+		expect(await fs.readFile(file, "utf8")).toBe(original);
+	});
+
+	it("preserves the exit status when closing a command pipe input", async () => {
+		const cwd = tempDir("pi-perl-pipe-status-");
+
+		const { result, output } = await runPerl(cwd, ["-e", "$_ = <>; print; exit 41", "echo test|"]);
+
+		expect(result.exitCode).toBe(41);
+		expect(output).toBe("test\n");
+	});
 });
