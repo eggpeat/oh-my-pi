@@ -161,11 +161,16 @@ impl Interp<'_> {
 
 	async fn compile_diagnostic(&mut self, flow: Flow) -> PStr {
 		if self.compile_interrupted && !matches!(&flow, Flow::Cancelled) {
+			let clean_exit = !self.vanished && matches!(&flow, Flow::Exit(0));
 			let status = self.flow_status(flow);
 			self.compile_status = if self.special_value("main::^C").truthy() { status }
 			else {
 				self.pop_scope();
-				let _ = func::sys::discard_argv(self);
+				let finish = if clean_exit { func::sys::finish_argv(self) } else { func::sys::discard_argv(self) };
+				let status = match finish {
+					Ok(()) => status,
+					Err(flow) => self.flow_status(flow),
+				};
 				self.finish_main(status).await
 			};
 			return PStr::default();
@@ -256,8 +261,12 @@ impl Interp<'_> {
 		self.pop_scope();
 		let cleanup = self.drain_destructors(false);
 		let result = main.and(cleanup);
-		let finish = if result.is_err() { func::sys::discard_argv(self) } else { func::sys::finish_argv(self) };
-		let status = result.and(finish).err().map_or(0, |flow| self.flow_status(flow));
+		let publish = !self.vanished && matches!(&result, Ok(()) | Err(Flow::Exit(0)));
+		let finish = if publish { func::sys::finish_argv(self) } else { func::sys::discard_argv(self) };
+		let status = match finish {
+			Ok(()) => result.err().map_or(0, |flow| self.flow_status(flow)),
+			Err(flow) => self.flow_status(flow),
+		};
 		self.finish_main(status).await
 	}
 
