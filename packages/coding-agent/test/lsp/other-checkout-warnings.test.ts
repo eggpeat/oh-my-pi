@@ -1,21 +1,24 @@
-import { afterEach, beforeEach, expect, it } from "bun:test";
+import { afterEach, beforeEach, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { LspTool } from "@oh-my-pi/pi-coding-agent/lsp";
 import {
+	getClientForFile,
 	getOrCreateClient,
 	notifyWorkspaceWatchedFiles,
 	sendRequest,
 	shutdownAll,
 } from "@oh-my-pi/pi-coding-agent/lsp/client";
+import * as lspConfig from "@oh-my-pi/pi-coding-agent/lsp/config";
 import { configCache, getConfig } from "@oh-my-pi/pi-coding-agent/lsp/config";
 import {
 	type CodeAction,
 	FileChangeType,
 	type Location,
 	type LocationLink,
+	type ServerConfig,
 	type WorkspaceEdit,
 } from "@oh-my-pi/pi-coding-agent/lsp/types";
 import { fileToUri } from "@oh-my-pi/pi-coding-agent/lsp/uri";
@@ -56,6 +59,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+	vi.restoreAllMocks();
 	await shutdownAll();
 	configCache.delete(cwd);
 	await dir.remove();
@@ -69,21 +73,21 @@ function location(file: string, line: number, character: number): Location {
 }
 
 async function configureServer(initOptions: FakeLspOptions): Promise<void> {
-	await Bun.write(
-		path.join(cwd, "lsp.json"),
-		JSON.stringify({
-			servers: {
-				[SERVER_NAME]: {
-					command: process.execPath,
-					args: ["run", FIXTURE],
-					fileTypes: [EXT],
-					rootMarkers: ["lsp.json"],
-					isLinter: true,
-					initOptions,
-				},
-			},
-		}),
-	);
+	// Stub getConfig directly because lsp.json rejects empty rootMarkers, while this suite checks
+	// warnings for a server asked about a checkout it cannot load.
+	const server: ServerConfig = {
+		command: process.execPath,
+		resolvedCommand: process.execPath,
+		args: ["run", FIXTURE],
+		fileTypes: [EXT],
+		rootMarkers: [],
+		isLinter: true,
+		initOptions: { ...initOptions },
+	};
+	vi.spyOn(lspConfig, "getConfig").mockReturnValue({
+		servers: { [SERVER_NAME]: server },
+		nested: { cwd, servers: {}, candidates: {}, activationFiles: new Set(), external: new Map() },
+	});
 }
 
 async function executeConfigured(params: LspParams): Promise<string> {
@@ -249,7 +253,7 @@ it("keeps the checkout note for code actions that only return commands", async (
 });
 
 it.each(["a linked worktree", "a copy borrowing the repository's objects"] as const)(
-	"serves %s of the session's repository from a server rooted there",
+	"serves %s of the session's repository from a server whose workspace is that checkout",
 	async kind => {
 		const gitDir = path.join(cwd, ".git");
 		await Bun.write(path.join(gitDir, "HEAD"), "ref: refs/heads/main\n");
@@ -266,12 +270,23 @@ it.each(["a linked worktree", "a copy borrowing the repository's objects"] as co
 			await Bun.write(path.join(copyGitDir, "objects", "info", "alternates"), `${path.join(gitDir, "objects")}\n`);
 		}
 
+		await Bun.write(path.join(checkout, ".venv", "pyvenv.cfg"), "");
 		const output = await references([location(queriedFile, 0, 4)], false);
 		expect(output).toContain(`${FILE}:1:5`);
 		expect(output).not.toContain("cannot load the checkout");
-		const checkoutClient = await getOrCreateClient(getConfig(cwd).servers[SERVER_NAME]!, checkout);
-		const state = (await sendRequest(checkoutClient, "test/state", {})) as { didOpen: Record<string, number> };
+		const checkoutClient = await getClientForFile(getConfig(cwd).servers[SERVER_NAME]!, cwd, queriedFile);
+		const state = (await sendRequest(checkoutClient, "test/state", {})) as {
+			didOpen: Record<string, number>;
+			processCwd: string;
+			initialize: { rootPath?: string } | null;
+			env: { VIRTUAL_ENV: string | null };
+		};
 		expect(Object.keys(state.didOpen)).toEqual([fileToUri(path.join(checkout, "src", FILE))]);
+		// The checkout outside the session is only the workspace: the server launches in the session
+		// folder and never loads that checkout's Python environment.
+		expect(state.initialize?.rootPath).toBe(checkout);
+		expect(state.processCwd).toBe(cwd);
+		expect(state.env.VIRTUAL_ENV).not.toBe(path.join(checkout, ".venv"));
 		expect(Object.keys((await serverState()).didOpen)).toEqual([]);
 	},
 );

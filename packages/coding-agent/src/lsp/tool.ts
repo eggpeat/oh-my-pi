@@ -23,6 +23,7 @@ import { clampTimeout, resolveLspTimeouts, TOOL_TIMEOUTS } from "../tools/tool-t
 import {
 	applyWorkspaceEditWithLsp,
 	clearInitializationFailure,
+	clientRoot,
 	describeActiveProgress,
 	ensureWorkspaceFolders,
 	executeCommand,
@@ -904,11 +905,16 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			// language servers and hit the wall-clock timeout. A server only has
 			// something useful to say about a rename if it understands one of the
 			// affected file extensions.
-			const allLspServers = getLspServers(config);
 			const relevantNames = new Set<string>();
+			const externalTargets = new Map<string, [string, ServerConfig]>();
 			const collectRelevant = (filePath: string) => {
-				for (const [name] of getLspServersForFile(config, filePath)) {
-					relevantNames.add(name);
+				for (const [name, serverConfig] of getLspServersForFile(config, filePath)) {
+					if (config.servers[name] === serverConfig) {
+						relevantNames.add(name);
+					} else {
+						const key = `${name}\0${serverConfig.rootDir ?? ""}`;
+						if (!externalTargets.has(key)) externalTargets.set(key, [name, serverConfig]);
+					}
 				}
 			};
 			collectRelevant(source);
@@ -917,7 +923,23 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				collectRelevant(uriToFile(pair.oldUri));
 				collectRelevant(uriToFile(pair.newUri));
 			}
-			const servers = allLspServers.filter(([name]) => relevantNames.has(name));
+			// Taken after every source and destination was looked up: those lookups activate the
+			// servers whose marker sits above the session folder, which belong in this list too.
+			const allLspServers = getLspServers(config);
+			// Outside projects always use their own per-root target, so a rename across project
+			// roots reaches each of them.
+			const servers: Array<[string, ServerConfig]> = [];
+			const seen = new Set<string>();
+			for (const entry of allLspServers) {
+				if (!relevantNames.has(entry[0])) continue;
+				const key = `${entry[0]}\0${entry[1].rootDir ?? ""}`;
+				if (seen.has(key)) continue;
+				seen.add(key);
+				servers.push(entry);
+			}
+			for (const [key, entry] of externalTargets) {
+				if (!seen.has(key)) servers.push(entry);
+			}
 			const respondingServers = new Set<string>();
 			const perServerEdits: Array<{ serverName: string; edit: WorkspaceEdit }> = [];
 			const serverNotes: string[] = [];
@@ -930,67 +952,95 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			// Relevant servers that do not implement workspace/willRenameFiles: they rewrite no imports.
 			const nonRenamingServers: string[] = [];
 
-			for (const [serverName, serverConfig] of servers) {
-				throwIfAborted(signal);
-				let client: LspClient;
-				// A server that never received the rename's checkouts answers without them.
-				let folderError: unknown;
-				try {
-					client = await getOrCreateClient(serverConfig, this.session.cwd, undefined, signal);
-					// Per renamed file, both sides, not per directory: a rename can span checkouts.
-					// One file per directory is enough, and one notification adds them all.
+			// Ask every matching server in parallel so cold starts, project loads, and the
+			// willRenameFiles round trips overlap instead of adding up past the tool timeout.
+			// Outcomes are folded in server order below, so combined edits, notes, and failure
+			// lists keep the order they had when the servers answered one after another.
+			interface RenameServerOutcome {
+				serverName: string;
+				kind: "unreachable" | "not-found" | "failed" | "answered";
+				message?: string;
+				folderError?: unknown;
+				edit?: WorkspaceEdit | null;
+			}
+			const outcomes: RenameServerOutcome[] = await Promise.all(
+				servers.map(async ([serverName, serverConfig]): Promise<RenameServerOutcome> => {
+					throwIfAborted(signal);
+					let client: LspClient;
+					// A server that never received the rename's checkouts answers without them.
+					let folderError: unknown;
 					try {
-						await ensureWorkspaceFolders(client, workspaceProbes, signal, { canonical: true });
+						client = await getOrCreateClient(serverConfig, this.session.cwd, undefined, signal);
+						// Per renamed file, both sides, not per directory: a rename can span checkouts.
+						// One file per directory is enough, and one notification adds them all.
+						try {
+							await ensureWorkspaceFolders(client, workspaceProbes, signal, { canonical: true });
+						} catch (err) {
+							if (err instanceof ToolAbortError || signal?.aborted) throw err;
+							folderError = err;
+						}
+						if (isProjectAwareLspServer(serverConfig)) {
+							await waitForProjectLoaded(client, signal);
+						}
 					} catch (err) {
-						if (err instanceof ToolAbortError || signal?.aborted) throw err;
-						folderError = err;
+						if (err instanceof ToolAbortError || signal?.aborted) {
+							throw err;
+						}
+						// Could not reach the server at all; note it but don't block —
+						// this is not a willRenameFiles failure.
+						const msg = err instanceof Error ? err.message : String(err);
+						return { serverName, kind: "unreachable", message: msg };
 					}
-					if (isProjectAwareLspServer(serverConfig)) {
-						await waitForProjectLoaded(client, signal);
+					try {
+						// Edits are computed against the server's documents: sync any changed on disk first.
+						await reconcileOpenFilesFromDisk(client, signal, undefined, "throw");
+						const result = (await sendRequest(
+							client,
+							"workspace/willRenameFiles",
+							lspParams,
+							signal,
+						)) as WorkspaceEdit | null;
+						return { serverName, kind: "answered", folderError, edit: result };
+					} catch (err) {
+						if (err instanceof ToolAbortError || signal?.aborted) {
+							throw err;
+						}
+						// method-not-found means the server doesn't implement the request.
+						// Any other error is a genuine failure from a server that supports
+						// willRenameFiles.
+						const msg = err instanceof Error ? err.message : String(err);
+						return {
+							serverName,
+							kind: isMethodNotFoundError(err) ? "not-found" : "failed",
+							message: msg,
+						};
 					}
-				} catch (err) {
-					if (err instanceof ToolAbortError || signal?.aborted) {
-						throw err;
-					}
-					// Could not reach the server at all; note it but don't block —
-					// this is not a willRenameFiles failure.
-					const msg = err instanceof Error ? err.message : String(err);
-					serverNotes.push(`  ${serverName}: ${msg}`);
+				}),
+			);
+
+			for (const { serverName, kind, message, folderError, edit } of outcomes) {
+				if (kind === "unreachable") {
+					serverNotes.push(`  ${serverName}: ${message}`);
 					continue;
 				}
-				try {
-					// Edits are computed against the server's documents: sync any changed on disk first.
-					await reconcileOpenFilesFromDisk(client, signal, undefined, "throw");
-					const result = (await sendRequest(
-						client,
-						"workspace/willRenameFiles",
-						lspParams,
-						signal,
-					)) as WorkspaceEdit | null;
-					respondingServers.add(serverName);
-					if (folderError !== undefined) {
-						// Its edits leave out the checkout it never loaded; method-not-found
-						// (below) means it has no rename edits to miss.
-						const msg = folderError instanceof Error ? folderError.message : String(folderError);
-						serverNotes.push(`  ${serverName}: could not add the rename's checkout to its workspace: ${msg}`);
-						hardFailures.push(serverName);
-					} else if (result && (result.changes || result.documentChanges)) {
-						perServerEdits.push({ serverName, edit: result });
-					}
-				} catch (err) {
-					if (err instanceof ToolAbortError || signal?.aborted) {
-						throw err;
-					}
-					// method-not-found means the server doesn't implement the request.
-					// Any other error is a genuine failure from a server that supports
-					// willRenameFiles.
-					if (isMethodNotFoundError(err)) {
-						nonRenamingServers.push(serverName);
-					} else {
-						const msg = err instanceof Error ? err.message : String(err);
-						serverNotes.push(`  ${serverName}: ${msg}`);
-						hardFailures.push(serverName);
-					}
+				if (kind === "not-found") {
+					if (!nonRenamingServers.includes(serverName)) nonRenamingServers.push(serverName);
+					continue;
+				}
+				if (kind === "failed") {
+					serverNotes.push(`  ${serverName}: ${message}`);
+					if (!hardFailures.includes(serverName)) hardFailures.push(serverName);
+					continue;
+				}
+				respondingServers.add(serverName);
+				if (folderError !== undefined) {
+					// Its edits leave out the checkout it never loaded; method-not-found
+					// (above) means it has no rename edits to miss.
+					const msg = folderError instanceof Error ? folderError.message : String(folderError);
+					serverNotes.push(`  ${serverName}: could not add the rename's checkout to its workspace: ${msg}`);
+					hardFailures.push(serverName);
+				} else if (edit && (edit.changes || edit.documentChanges)) {
+					perServerEdits.push({ serverName, edit });
 				}
 			}
 
@@ -1573,7 +1623,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			[serverName, serverConfig] = [selected.name, selected.config];
 			const { client } = selected;
 			unsupportedNotes = selected.skipped;
-			const targetFile = resolvedFile ? await workspaceDocumentPath(client.cwd, resolvedFile) : null;
+			const targetFile = resolvedFile ? await workspaceDocumentPath(clientRoot(client), resolvedFile) : null;
 			const isRustAnalyzerServer = isRustAnalyzerClient(client) || serverName === "rust-analyzer";
 			const isProjectIndexed = PROJECT_INDEXED_ACTIONS.has(action);
 			const isCrossFile = isProjectIndexed || action === "code_actions";
@@ -2086,7 +2136,8 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			if (targetFile && isCrossFile) {
 				const checkout = await unservedCheckout(client, targetFile);
 				if (checkout && (!answer || !(await answerShowsCheckout(answer, targetFile, checkout)))) {
-					output += `\nnote: ${serverName} indexes ${client.cwd} only and cannot load the checkout ${checkout}; these results may describe ${client.cwd}'s copy of the code`;
+					const root = clientRoot(client);
+					output += `\nnote: ${serverName} indexes ${root} only and cannot load the checkout ${checkout}; these results may describe ${root}'s copy of the code`;
 				}
 			}
 			return {

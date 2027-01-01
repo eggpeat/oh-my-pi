@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `lsp` rename previews now ask every matching language server at once, so a rename across projects gets each project's import edits without waiting for the servers one after another ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- `lsp` now uses each file's project folder as the language server workspace for subfolder sessions and outside files, without launching from or loading startup code from an untrusted outside folder ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+
 ### Added
 
 - RPC clients can pause and resume every agent with `set_paused`, as `/pause` does in the terminal. `paused` in `get_state` and the `paused_changed` event report it. ([#25252](https://github.com/can1357/oh-my-pi/pull/25252) by [@pasquale95](https://github.com/pasquale95))

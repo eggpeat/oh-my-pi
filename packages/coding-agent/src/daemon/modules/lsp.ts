@@ -92,6 +92,7 @@ const ServerParams = type({
 	command: "string",
 	args: "string[]",
 	cwd: "string",
+	"spawnCwd?": "string",
 	"env?": "Record<string, string>",
 	"initializationOptions?": "unknown",
 });
@@ -99,6 +100,7 @@ const UnitParams = type({
 	command: "string",
 	args: "string[]",
 	cwd: "string",
+	"spawnCwd?": "string",
 	"env?": "Record<string, string>",
 	"initializationOptions?": "unknown",
 	spawnEnv: "Record<string, string>",
@@ -164,6 +166,7 @@ function identityInputs(params: LspServerParams): LspServerParams {
 		command: params.command,
 		args: params.args,
 		cwd: params.cwd,
+		spawnCwd: params.spawnCwd,
 		env: params.env,
 		initializationOptions: params.initializationOptions,
 	};
@@ -275,7 +278,7 @@ class LspServerUnit implements ModuleUnit {
 	readonly exited: Promise<{ exitCode?: number; reason?: string }>;
 	readonly #child: ManagedChild;
 	readonly #slot: string;
-	/** The server's working directory; plain relative watch globs resolve against it. */
+	/** Workspace root announced to the server and watched for registered relative globs. */
 	readonly #cwd: string;
 	readonly #sessions = new Set<Session>();
 	readonly #documents = new Set<string>();
@@ -969,7 +972,7 @@ export const lspModule: DaemonModule = {
 			application: params.command,
 			args: params.args,
 			env: params.spawnEnv,
-			cwd: params.cwd,
+			cwd: params.spawnCwd ?? params.cwd,
 		});
 		const slot = slotKey(request.scope, request.key);
 		const inputs = identityInputs(params);
