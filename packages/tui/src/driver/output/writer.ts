@@ -141,9 +141,10 @@ export interface FrameWriterOptions {
 	readonly inPlaceResize?: () => boolean;
 	/**
 	 * Settle a resize without borrowing the alternate screen (frames wait for
-	 * the settle; the replay policy still applies). tmux: restoring the
-	 * alternate screen schedules a redraw that ends a synchronized update
-	 * early, exposing a long rebuild replay mid-write.
+	 * the settle; the replay policy still applies). Used when tmux rebuilds
+	 * under synchronized output (restoring the alternate screen ends the update
+	 * early) and when directly attached Warp runs over ConPTY (an alt-screen
+	 * toggle re-reports its size and can loop the resize).
 	 */
 	readonly resizeAvoidsAlternate?: () => boolean;
 	/** The host expires a synchronized update after a deadline (tmux): long writes renew it as they stream. */
