@@ -1993,6 +1993,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			await session.waitForProjectMove();
 		} catch (error) {
 			output({ type: "notice", level: "error", message: toError(error).message, source: "project-move" });
+			await promptResults.flush();
 			await outputWriter.close();
 			process.exit(1);
 		}
@@ -2358,6 +2359,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			await disposeLocalMcpHost();
 			// The notice frame this failure queued must reach the client before the
 			// process ends (review 3983906393).
+			await promptResults.flush();
 			await outputWriter.close();
 			try {
 				await writeStderrLineFlushed(formatPersistenceDurabilityFailure(persistenceFailure.message));
@@ -2368,6 +2370,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		}
 		// A failure that already reported and then recovered still leaves its notice
 		// queued here, so the success path drains the same queue before it exits.
+		await promptResults.flush();
 		await outputWriter.close();
 		process.exit(0);
 	};
