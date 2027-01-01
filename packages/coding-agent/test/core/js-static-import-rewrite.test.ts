@@ -243,4 +243,61 @@ const ompAsyncStrictThis = (function () { return this; })();`,
 			Reflect.deleteProperty(globalThis, "ompAsyncStrictThis");
 		}
 	});
+
+	it("does not return pending promise initializers, keeps function names, rejects invalid strict declarations, and preserves statement boundaries without semicolons", async () => {
+		const globals = [
+			"ompGate",
+			"ompJob",
+			"ompAdd",
+			"ompArrowAdd",
+			"ompUnpacked",
+			"ompCount",
+			"ompCondCount",
+			"ompBumpCount",
+		];
+		try {
+			// Pending promise initializer completes with undefined rather than awaiting the promise.
+			const promiseCell = await wrapCode(
+				`"use strict"; const ompGate = Promise.withResolvers(); const ompJob = ompGate.promise;`,
+			);
+			expect(indirectEval(promiseCell.source)).toBeUndefined();
+			indirectEval("ompGate.resolve(42);");
+			expect(await indirectEval("ompJob")).toBe(42);
+
+			// Function and arrow declarations preserve their inferred names.
+			const fnCell = await wrapCode(`"use strict"; function ompAdd() { return 2; } const ompArrowAdd = () => 3;`);
+			indirectEval(fnCell.source);
+			expect(indirectEval("[ompAdd.name, ompArrowAdd.name, ompAdd(), ompArrowAdd()]")).toEqual([
+				"ompAdd",
+				"ompArrowAdd",
+				2,
+				3,
+			]);
+
+			// Invalid strict declaration named eval is rejected instead of overwriting globalThis.eval.
+			const badEvalCell = await wrapCode(`"use strict"; function eval() { return 42; }`);
+			expect(() => indirectEval(badEvalCell.source)).toThrow(SyntaxError);
+			expect(indirectEval("1 + 1")).toBe(2);
+
+			// Semicolon-free destructuring and standalone updates stay separate statements after calls,
+			// while single-statement if bodies are not split by a leading semicolon.
+			const asiCell = await wrapCode(`"use strict"
+Boolean(1)
+const [ompUnpacked] = [2]
+let ompCount = 0
+Boolean(1)
+ompCount++
+function ompBumpCount() {
+Boolean(1)
+ompCount++
+}
+ompBumpCount()
+let ompCondCount = 0
+if (false) ompCondCount++`);
+			expect(() => indirectEval(asiCell.source)).not.toThrow();
+			expect(indirectEval("[ompUnpacked, ompCount, ompCondCount]")).toEqual([2, 2, 0]);
+		} finally {
+			for (const name of globals) Reflect.deleteProperty(globalThis, name);
+		}
+	});
 });
