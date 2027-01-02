@@ -623,6 +623,12 @@ export class RpcUserInputGate {
 	#sequence = 0;
 	#validFrom = 0;
 	#acceptedAt = new WeakMap<object, number>();
+	#pending = 0;
+
+	/** Whether user input was enqueued whose work has not settled: the session may not have admitted it yet. */
+	get pending(): boolean {
+		return this.#pending > 0;
+	}
 
 	/** Call from {@link RpcInputDispatcher.dispatch} before the handler is queued. */
 	accept(command: RpcCommand): void {
@@ -654,11 +660,12 @@ export class RpcUserInputGate {
 
 	/** Run user-input work in accept order. The tail releases when `work` settles, not when a model turn ends. */
 	enqueue<T>(work: () => Promise<T>): Promise<T> {
+		this.#pending++;
 		const run = this.#tail.then(work, work);
-		this.#tail = run.then(
-			() => {},
-			() => {},
-		);
+		const settled = () => {
+			this.#pending--;
+		};
+		this.#tail = run.then(settled, settled);
 		return run;
 	}
 }
@@ -2246,8 +2253,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	inputRead.then(rejectStartupDialogs, rejectStartupDialogs);
 
 	// Set up extensions with RPC-based UI context
+	const inputGate = new RpcUserInputGate();
 	await initializeExtensions(session, {
 		mode: "rpc",
+		hasPendingWork: () => inputGate.pending || goalController.continuationPending || loopController.iterationPending,
 		// Extension-initiated session changes get the same goal quiesce/reattach as the commands below.
 		wrapSessionChange: <T extends { cancelled: boolean }>(
 			change: () => Promise<T>,
@@ -2384,8 +2393,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		void emitAvailableCommandsUpdate();
 	});
 	await emitAvailableCommandsUpdate();
-
-	const inputGate = new RpcUserInputGate();
 	// A pre-clear hook or queued admission can finish *during* reset (e.g. while session_clear
 	// extensions run). Wait for its outcome before admitting that frame or discarding it.
 	let clearingContext: Promise<void> | undefined;

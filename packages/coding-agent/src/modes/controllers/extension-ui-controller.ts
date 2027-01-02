@@ -423,6 +423,7 @@ export class ExtensionUiController {
 		const contextActions: ExtensionContextActions = {
 			getModel: () => session.model,
 			isIdle: () => !session.isStreaming,
+			canStartTurn: options => this.ctx.canStartTurn(options),
 			abort: () => session.abort({ reason: USER_INTERRUPT_LABEL }),
 			hasPendingMessages: () => session.queuedMessageCount > 0,
 			shutdown: () => this.ctx.requestShutdown(),

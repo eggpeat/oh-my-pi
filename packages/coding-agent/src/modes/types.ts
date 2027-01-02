@@ -25,7 +25,9 @@ import type {
 	ExtensionWidgetOptions,
 	TranscriptEvent,
 } from "../extensibility/extensions";
+import type { BtwHistoryTurn } from "../session/btw-history-model";
 import type {
+	CanStartTurnOptions,
 	CompactOptions,
 	ExtensionLiveSession,
 	ExtensionLiveStartOptions,
@@ -525,6 +527,8 @@ export interface InteractiveModeContext {
 	showEditorAreaDialog(factory: () => JSXNode, options?: OverlayOptions): OverlayHandle;
 	/** Whether a dialog holds the composer's place. */
 	editorAreaDialogOpen(): boolean;
+	/** Backs `ctx.canStartTurn`: the session's own conditions plus the composer, dialogs and scheduled turns. */
+	canStartTurn(options?: CanStartTurnOptions): boolean;
 	/** Show a pin change already written to the pins file; supersedes any in-flight pins-file reload. */
 	applySessionPin(sessionId: string, pinned: boolean): void;
 	syncComposerShape(): void;
@@ -1201,9 +1205,6 @@ export interface InteractiveModeContext {
 	handleTangentEscape(): boolean;
 	/** Draws a `/tan` dispatch's card (Tern) before its agent is named; see {@link TanDispatch}. */
 	dispatchTangent(work: string, start: number): TanDispatch;
-	handleBtwBranchKey(): Promise<boolean>;
-	canBranchBtw(): boolean;
-	handlesBtwBranchKey(): boolean;
 	canCopyBtw(): boolean;
 	handleBtwCopyKey(): Promise<boolean>;
 	canFollowUpBtw(): boolean;
@@ -1216,13 +1217,7 @@ export interface InteractiveModeContext {
 	handleBtwTabKey(): boolean;
 	/** Fold the run's answered mid-turn asides (as an ask or approval prompt opens). */
 	foldAnsweredAside?(): void;
-	handleBtwBranch(
-		question: string,
-		assistantMessage: AssistantMessage,
-		leafId: string,
-		sessionId: string,
-		images?: ImageContent[],
-	): Promise<void>;
+	handleBtwBranch(leafId: string, turns: readonly BtwHistoryTurn[]): Promise<void>;
 	handleOmfgCommand(complaint: string): Promise<void>;
 	hasActiveOmfg(): boolean;
 	handleOmfgEscape(): boolean;

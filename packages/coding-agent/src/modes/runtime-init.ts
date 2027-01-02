@@ -6,7 +6,7 @@
  * behavior, and UI context differ between callers — those stay as
  * caller-supplied hooks.
  */
-import { toError } from "@oh-my-pi/pi-utils";
+import { logger, toError } from "@oh-my-pi/pi-utils";
 import { runExtensionCompact, runExtensionSetModel } from "../extensibility/extensions/compact-handler";
 import { getSessionSlashCommands } from "../extensibility/extensions/get-commands-handler";
 import type { ExtensionError, ExtensionMode, ExtensionUIContext } from "../extensibility/extensions/types";
@@ -34,6 +34,8 @@ export interface InitializeExtensionsOptions {
 	trackAgentInvokingMessage?: (task: Promise<unknown>) => void;
 	/** Optional observer of every extension-originated send, turn-triggering or not. */
 	trackExtensionSend?: (task: Promise<unknown>) => void;
+	/** Work the host will hand to the session that the session cannot see yet; `ctx.canStartTurn()` is false meanwhile. */
+	hasPendingWork?: () => boolean;
 	/** Optional filter applied to tool names an extension activates. */
 	filterActiveTools?: (toolNames: string[]) => string[];
 	/**
@@ -68,6 +70,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 		markAgentInvokingMessage,
 		trackAgentInvokingMessage,
 		trackExtensionSend,
+		hasPendingWork,
 		filterActiveTools,
 		wrapSessionChange = change => change(),
 	} = options;
@@ -144,6 +147,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 		{
 			getModel: () => session.model,
 			isIdle: () => !session.isStreaming,
+			canStartTurn: turnOptions => !hasPendingWork?.() && session.canStartTurn(turnOptions),
 			abort: () => session.abort({ reason: USER_INTERRUPT_LABEL }),
 			hasPendingMessages: () => session.queuedMessageCount > 0,
 			shutdown,
@@ -216,4 +220,25 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 
 	runner.onError(reportRuntimeError);
 	await runner.emit({ type: "session_start" });
+}
+
+/**
+ * {@link initializeExtensions} for a background agent about to get its first prompt (a task subagent, a `/tan` clone):
+ * failures go to the log, and it resolves only once the messages extensions sent meanwhile, and any turn they
+ * started, are done, so the prompt does not meet a busy session.
+ */
+export async function initializeBackgroundExtensions(
+	session: AgentSession,
+	options: Pick<InitializeExtensionsOptions, "filterActiveTools"> = {},
+): Promise<void> {
+	const pendingSends: Array<Promise<unknown>> = [];
+	await initializeExtensions(session, {
+		...options,
+		reportSendError: (action, err) => logger.error("Extension send failed", { action, error: err.message }),
+		reportRuntimeError: err => logger.error("Extension error", { path: err.extensionPath, error: err.error }),
+		trackExtensionSend: task => {
+			pendingSends.push(task.catch(() => {}));
+		},
+	});
+	while (pendingSends.length > 0) await Promise.all(pendingSends.splice(0));
 }

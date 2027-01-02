@@ -20,6 +20,21 @@ function deps(handleCommand: RpcInputFrameDeps["handleCommand"]): RpcInputFrameD
 	};
 }
 
+test("the gate reads as pending from enqueue until the last work settles, failures included", async () => {
+	const gate = new RpcUserInputGate();
+	const first = Promise.withResolvers<void>();
+	expect(gate.pending).toBe(false);
+	const done = gate.enqueue(() => first.promise);
+	const failed = gate.enqueue(() => Promise.reject(new Error("refused"))).catch(() => {});
+	expect(gate.pending).toBe(true);
+	first.resolve();
+	await done;
+	expect(gate.pending).toBe(true);
+	await failed;
+	await flush();
+	expect(gate.pending).toBe(false);
+});
+
 test("an abort accepted while an earlier frame is blocked invalidates a prompt accepted before it", async () => {
 	const gate = new RpcUserInputGate();
 	const blocked = Promise.withResolvers<void>();
