@@ -1225,6 +1225,161 @@ describe("BtwController", () => {
 			});
 		});
 
+		it("keeps the fold key on the subagent card while a Main follow-up saves off-screen", async () => {
+			await withManager(async manager => {
+				const { ctx, controller, main, a } = crew(manager, true);
+				expect(await controller.start("Main topic?")).toBe(true);
+				await waitFor(() => main.turn.mock.calls.length === 1);
+				main.pending.resolve(reply("Main answer"));
+				await drain();
+				await controller.flush();
+				const mainRecord = (await BtwHistoryStore.open(manager.getArtifactsDir()!))
+					.getRecords()
+					.find(record => record.question === "Main topic?")!;
+
+				// Main's exact transcript is parked while Alpha answers, then restored on return.
+				Object.assign(ctx, { focusedAgentId: a.id, viewSession: a.session });
+				ctx.shell.transcript.stage();
+				ctx.shell.transcript.commit({ parkExcept: new Set() });
+				await controller.placeNotes();
+				expect(await controller.start("Alpha question?")).toBe(true);
+				await waitFor(() => a.turn.mock.calls.length === 1);
+				a.pending.resolve(reply("Alpha answer"));
+				await drain();
+				await controller.flush();
+				Object.assign(ctx, { focusedAgentId: undefined, viewSession: ctx.session });
+				ctx.shell.transcript.unpark();
+				await controller.placeNotes();
+
+				const followTurn = held();
+				main.turn.mockImplementationOnce((_args: TurnArgs) => followTurn.pending.promise);
+				const entered = Promise.withResolvers<void>();
+				const disk = Promise.withResolvers<void>();
+				const ensureOnDisk = manager.ensureOnDisk.bind(manager);
+				vi.spyOn(manager, "ensureOnDisk").mockImplementationOnce(async () => {
+					entered.resolve();
+					await disk.promise;
+					await ensureOnDisk();
+				});
+				const followUp = controller.startFollowUp(mainRecord.id, "Main follow-up?");
+				await entered.promise;
+
+				// Alpha's discarded screen is rebuilt while Main's follow-up waits on disk setup.
+				Object.assign(ctx, { focusedAgentId: a.id, viewSession: a.session });
+				ctx.shell.transcript.stage();
+				ctx.shell.transcript.commit({ parkExcept: new Set() });
+				await controller.placeNotes();
+				const alphaCard = notesIn(ctx.shell).find(note => note.text().includes("Alpha question?"))!;
+				expect(alphaCard.folded).toBe(false);
+
+				disk.resolve();
+				expect(await followUp).toBe(true);
+				followTurn.pending.resolve(reply("Main follow-up answer"));
+				await drain();
+				await controller.flush();
+				expect(controller.handleFoldKey()).toBe(true);
+				expect(alphaCard.folded).toBe(true);
+			});
+		});
+
+		it("keeps the fold key on the Main card while an Alpha follow-up saves off-screen", async () => {
+			await withManager(async manager => {
+				const { ctx, controller, main, a } = crew(manager, true);
+				expect(await controller.start("Main topic?")).toBe(true);
+				await waitFor(() => main.turn.mock.calls.length === 1);
+				main.pending.resolve(reply("Main answer"));
+				await drain();
+				await controller.flush();
+
+				// Main's exact transcript is parked while Alpha answers and starts its follow-up.
+				Object.assign(ctx, { focusedAgentId: a.id, viewSession: a.session });
+				ctx.shell.transcript.stage();
+				ctx.shell.transcript.commit({ parkExcept: new Set() });
+				await controller.placeNotes();
+				expect(await controller.start("Alpha topic?")).toBe(true);
+				await waitFor(() => a.turn.mock.calls.length === 1);
+				a.pending.resolve(reply("Alpha answer"));
+				await drain();
+				await controller.flush();
+				const alphaManager = a.session.sessionManager;
+				const alphaRecord = (
+					await BtwHistoryStore.open(alphaManager.getArtifactsDir()!, alphaManager.getSessionId())
+				)
+					.getRecords()
+					.find(record => record.question === "Alpha topic?")!;
+
+				const followTurn = held();
+				a.turn.mockImplementationOnce((_args: TurnArgs) => followTurn.pending.promise);
+				const entered = Promise.withResolvers<void>();
+				const disk = Promise.withResolvers<void>();
+				const ensureOnDisk = alphaManager.ensureOnDisk.bind(alphaManager);
+				vi.spyOn(alphaManager, "ensureOnDisk").mockImplementationOnce(async () => {
+					entered.resolve();
+					await disk.promise;
+					await ensureOnDisk();
+				});
+				const followUp = controller.startFollowUp(alphaRecord.id, "Alpha follow-up?");
+				await entered.promise;
+
+				// Returning Main unparks its card while Alpha's follow-up waits on disk setup.
+				Object.assign(ctx, { focusedAgentId: undefined, viewSession: ctx.session });
+				ctx.shell.transcript.unpark();
+				await controller.placeNotes();
+				const mainCard = notesIn(ctx.shell).find(note => note.text().includes("Main topic?"))!;
+				expect(mainCard.folded).toBe(false);
+
+				disk.resolve();
+				expect(await followUp).toBe(true);
+				followTurn.pending.resolve(reply("Alpha follow-up answer"));
+				await drain();
+				await controller.flush();
+				expect(controller.handleFoldKey()).toBe(true);
+				expect(mainCard.folded).toBe(true);
+			});
+		});
+
+		it("places a delayed Main question after earlier Main messages across a shared head block", async () => {
+			await withManager(async manager => {
+				const { ctx, controller, main, a } = crew(manager, true);
+				const welcome = ctx.shell.transcript.append(() => jsx("text", { text: "Welcome" }), { head: true });
+				manager.appendMessage({ role: "user", content: "Earlier Main", timestamp: 1_000 });
+				const [entry] = manager.getBranch();
+				if (entry?.type !== "message") throw new Error("expected a message entry");
+				const earlier = ctx.present(() => jsx("text", { text: "Earlier Main" }));
+				ctx.transcriptBlocks.set(entry.message, earlier);
+
+				const entered = Promise.withResolvers<void>();
+				const disk = Promise.withResolvers<void>();
+				const ensureOnDisk = manager.ensureOnDisk.bind(manager);
+				vi.spyOn(manager, "ensureOnDisk").mockImplementationOnce(async () => {
+					entered.resolve();
+					await disk.promise;
+					await ensureOnDisk();
+				});
+
+				const ask = controller.start("Delayed Main?");
+				await entered.promise;
+				Object.assign(ctx, { focusedAgentId: a.id, viewSession: a.session });
+				ctx.shell.transcript.stage();
+				ctx.shell.transcript.commit({ parkExcept: new Set() });
+				await controller.placeNotes();
+				expect(ctx.shell.transcript.blocks()).toEqual([welcome]);
+
+				disk.resolve();
+				expect(await ask).toBe(true);
+				main.pending.resolve(reply("Delayed answer"));
+				await drain();
+				await controller.flush();
+
+				Object.assign(ctx, { focusedAgentId: undefined, viewSession: ctx.session });
+				ctx.shell.transcript.unpark();
+				await controller.placeNotes();
+
+				const card = notesIn(ctx.shell).find(note => note.text().includes("Delayed Main?"))!;
+				expect(ctx.shell.transcript.blocks()).toEqual([welcome, earlier, card.block!]);
+			});
+		});
+
 		it("folds an agent's answers only when that agent finishes a turn", async () => {
 			await withManager(async manager => {
 				const { ctx, controller, a, view } = crew(manager, true);
