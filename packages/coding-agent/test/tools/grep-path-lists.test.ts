@@ -176,6 +176,16 @@ describe("tool path arrays", () => {
 		expect(details.missingPaths).toEqual(["missing.txt"]);
 	});
 
+	it("grep keeps a ranged path skipped before filename-variant lookup", async () => {
+		const dir = await freshDir({ "ok.txt": "needle\n" });
+		await fs.mkdir(path.join(dir, "don\u2019t"));
+		const { text, details } = await run("grep", { pattern: "needle", path: "ok.txt;don't:1-1" }, dir);
+		expect(text).toContain("needle");
+		expect(text).toContain("Skipped missing paths: don't");
+		expect(details.fileCount).toBe(1);
+		expect(details.missingPaths).toEqual(["don't"]);
+	});
+
 	it("grep keeps a missing `;` entry whole instead of re-splitting it on whitespace (#23568)", async () => {
 		const dir = await freshDir({
 			"one.md": "MARK one\n",

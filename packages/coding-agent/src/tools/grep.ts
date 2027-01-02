@@ -44,6 +44,7 @@ import {
 	formatPathRelativeToCwd,
 	hasGlobPathChars,
 	isLineInRanges,
+	normalizePathLikeInput,
 	parseSearchPath,
 	probeLiteralPathExists,
 	relativeSearchResultPath,
@@ -634,11 +635,15 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				// archive entries are keyed by scratch path, external URL entries by read-cache
 				// content path, internal URLs by their URL, and ordinary files by their resolved path.
 				const router = InternalUrlRouter.instance();
+				const missing = new Set(missingPaths);
 				for (let idx = 0; idx < pathSpecs.length; idx++) {
 					const spec = pathSpecs[idx];
 					if (!spec.ranges) continue;
 					const resolved = resolvedPaths[idx];
 					if (!resolved) continue;
+					// Scope resolution already reported this entry missing; do not let
+					// read-path filename variants reinterpret it during range validation.
+					if (missing.has(router.normalize(normalizePathLikeInput(resolved)))) continue;
 					const urlFile = scope.urlFiles.get(spec.clean);
 					if (urlFile) {
 						mergeRangesInto(rangesByAbsPath, urlFile, spec.ranges);
