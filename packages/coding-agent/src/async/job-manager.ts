@@ -486,6 +486,15 @@ export type AsyncJobRun = (ctx: AsyncJobRunContext) => Promise<string | AsyncJob
  * holds a remote implementation (`thread/services/async-jobs-remote.ts`) whose
  * job ids, rows and deliveries stay on the root's manager.
  */
+export interface AsyncJobWatchOptions {
+	/**
+	 * Keep settled job rows from expiring while watched. Defaults to true.
+	 * Long-lived watchers that only silence deliveries (and keep their own
+	 * results) should pass false so finished jobs retain normally.
+	 */
+	holdEviction?: boolean;
+}
+
 export interface AsyncJobManagerApi {
 	/** Refuse if this owner's jobs (or their retained cleanups) can still write; otherwise fence new jobs. */
 	freezeProjectJobs(ownerId?: string): void;
@@ -551,9 +560,9 @@ export interface AsyncJobManagerApi {
 	 */
 	getDeliveryState(filter?: AsyncJobFilter, holdingOnly?: boolean): AsyncJobDeliveryState;
 	hasPendingDeliveries(filter?: AsyncJobFilter): boolean;
-	watchJobs(jobIds: string[]): number;
+	watchJobs(jobIds: string[], options?: AsyncJobWatchOptions): number;
 	/** Stop watching jobs, re-enqueueing skipped deliveries. */
-	unwatchJobs(jobIds: string[]): number;
+	unwatchJobs(jobIds: string[], options?: AsyncJobWatchOptions): number;
 	acknowledgeDeliveries(jobIds: string[]): number;
 	/** Mark settled job results as recovered by a foreground snapshot. */
 	consumeJobResults(jobIds: string[]): number;
@@ -654,6 +663,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 */
 	readonly #supersededDeliveries = new Set<string>();
 	readonly #watchedJobs = new Map<string, number>();
+	readonly #evictionWatchedJobs = new Map<string, number>();
 	readonly #consumedJobResults = new Set<string>();
 	readonly #evictionTimers = new Map<string, NodeJS.Timeout>();
 	readonly #evicted = new Map<string, EvictedJob>();
@@ -1130,10 +1140,14 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return this.getDeliveryState(filter).queued > 0;
 	}
 
-	watchJobs(jobIds: string[]): number {
+	watchJobs(jobIds: string[], options?: AsyncJobWatchOptions): number {
 		const uniqueJobIds = distinctJobIds(jobIds);
+		const holdEviction = options?.holdEviction ?? true;
 		for (const jobId of uniqueJobIds) {
 			this.#watchedJobs.set(jobId, (this.#watchedJobs.get(jobId) ?? 0) + 1);
+			if (holdEviction) {
+				this.#evictionWatchedJobs.set(jobId, (this.#evictionWatchedJobs.get(jobId) ?? 0) + 1);
+			}
 			const job = this.#jobs.get(jobId);
 			if (job?.quietEligible) job.quietEligible = false;
 		}
@@ -1145,12 +1159,18 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * Stop watching jobs. Settled jobs whose delivery was skipped while watched
 	 * and not consumed are re-enqueued.
 	 */
-	unwatchJobs(jobIds: string[]): number {
+	unwatchJobs(jobIds: string[], options?: AsyncJobWatchOptions): number {
 		const uniqueJobIds = distinctJobIds(jobIds);
+		const holdEviction = options?.holdEviction ?? true;
 		let removed = 0;
 		for (const jobId of uniqueJobIds) {
 			const watchers = this.#watchedJobs.get(jobId);
 			if (!watchers) continue;
+			if (holdEviction) {
+				const evictionWatchers = this.#evictionWatchedJobs.get(jobId) ?? 0;
+				if (evictionWatchers > 1) this.#evictionWatchedJobs.set(jobId, evictionWatchers - 1);
+				else this.#evictionWatchedJobs.delete(jobId);
+			}
 			if (watchers > 1) {
 				this.#watchedJobs.set(jobId, watchers - 1);
 				continue;
@@ -1173,8 +1193,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				this.#enqueueDelivery(jobId, job.errorText ?? job.resultText ?? "");
 			}
 		}
-		// Wave rows stayed for this watch (see #waveRowOwed); arm the eviction of those nothing else takes now.
-		for (const jobId of uniqueJobIds) this.#armWaveEviction(jobId);
+		// Rows stayed for this watch (see #scheduleEviction / #waveRowOwed); arm the eviction of those nothing else takes now.
+		for (const jobId of uniqueJobIds) this.#armDeferredEviction(jobId);
 		return removed;
 	}
 
@@ -1252,6 +1272,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			job.ownerId = ownerId;
 			job.quietEligible = false;
 			this.#watchedJobs.delete(job.id);
+			this.#evictionWatchedJobs.delete(job.id);
 			moved.push({ id: job.id, label: job.label, deadlineAt: job.deadlineAt, observeOnly: job.holdsRun === false });
 		}
 		for (const job of moved) this.#notifyJobsChanged(job.id);
@@ -1491,6 +1512,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#suppressedDeliveries.clear();
 		this.#supersededDeliveries.clear();
 		this.#watchedJobs.clear();
+		this.#evictionWatchedJobs.clear();
 		this.#consumedJobResults.clear();
 		this.#releasedForegroundJobs.clear();
 		this.#usedAutoIds.clear();
@@ -1702,6 +1724,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#suppressedDeliveries.delete(jobId);
 		this.#supersededDeliveries.delete(jobId);
 		this.#watchedJobs.delete(jobId);
+		this.#evictionWatchedJobs.delete(jobId);
 		const delivered = this.#consumedJobResults.delete(jobId);
 		const job = this.#jobs.get(jobId);
 		if (job) {
@@ -1761,7 +1784,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	#scheduleEviction(jobId: string, delayMs: number = this.#retentionMs): void {
 		if (this.#disposed) return;
 		const row = this.#jobs.get(jobId);
-		if (row && this.#waveRowOwed(row)) return;
+		if (row && (this.#waveRowOwed(row) || this.#evictionWatchedJobs.has(jobId))) {
+			clearTimeout(this.#evictionTimers.get(jobId));
+			this.#evictionTimers.delete(jobId);
+			return;
+		}
 		if (this.#retentionMs <= 0) {
 			this.#evictJob(jobId, "expired");
 			return;
@@ -1770,8 +1797,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		clearTimeout(this.#evictionTimers.get(jobId));
 		const timer = setTimeout(() => {
 			const current = this.#jobs.get(jobId);
-			if (current && this.#waveRowOwed(current)) {
-				// Owed again since this timer was armed: whoever takes the result arms it anew.
+			if (current && (this.#waveRowOwed(current) || this.#evictionWatchedJobs.has(jobId))) {
+				// Owed or watched since this timer was armed: whoever releases it arms eviction anew.
 				this.#evictionTimers.delete(jobId);
 				return;
 			}
@@ -2159,7 +2186,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		if (this.#consumedJobResults.has(row.id)) return false;
 		return (
 			this.#deliveries.some(delivery => delivery.jobId === row.id && delivery.attempt === 0) ||
-			this.#watchedJobs.has(row.id)
+			this.#evictionWatchedJobs.has(row.id)
 		);
 	}
 
@@ -2170,6 +2197,18 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	#armWaveEviction(jobId: string): void {
 		const row = this.#jobs.get(jobId);
 		if (row?.deliveryGroup === undefined || row.endTime === undefined || this.#evictionTimers.has(jobId)) return;
+		this.#scheduleEviction(
+			jobId,
+			this.#consumedJobResults.has(jobId) && this.#consumedResultMayShorten(row)
+				? this.#consumedResultEvictionMs
+				: undefined,
+		);
+	}
+
+	#armDeferredEviction(jobId: string): void {
+		const row = this.#jobs.get(jobId);
+		if (!row || row.endTime === undefined || this.#evictionWatchedJobs.has(jobId) || this.#evictionTimers.has(jobId))
+			return;
 		this.#scheduleEviction(
 			jobId,
 			this.#consumedJobResults.has(jobId) && this.#consumedResultMayShorten(row)
