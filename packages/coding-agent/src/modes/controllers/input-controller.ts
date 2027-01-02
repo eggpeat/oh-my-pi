@@ -2,6 +2,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
+import { CredentialVaultLockedError } from "@oh-my-pi/pi-ai/auth/credential-cipher";
 import { createRoot, effect, type KeyEvent, type PasteEvent, type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
 import { emergencyTerminalRestore } from "@oh-my-pi/pi-tui/driver/session";
@@ -40,6 +41,7 @@ import { agentMesh } from "../../irc/mesh";
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/skill-command";
 import type { InteractiveModeContext, SubmittedUserInput } from "../../modes/types";
 import type { BtwSpanMessage } from "./btw-controller";
+import { isPersistentShellCdCommand } from "../../exec/bash-executor";
 import { PromptDroppedError } from "../../session/agent-session";
 import {
 	type AgentViewSession,
@@ -397,6 +399,8 @@ export class InputController {
 	#submissionHookOrder: Promise<void> = Promise.resolve();
 	/** Submissions (Enter or the follow-up key) the session has not admitted yet and that still dispatch locally. */
 	readonly #submissionDispatches = new Set<Promise<void>>();
+	/** How many of {@link #submissionDispatches} only wait for the `!` or `$` command they run. */
+	#shellDispatches = 0;
 
 	/** Return the last full editor snapshot delivered by its change contract. */
 	getDraftText(): string {
@@ -557,8 +561,9 @@ export class InputController {
 		this.#secretPastes++;
 		try {
 			return await operation();
-		} catch {
-			this.ctx.showWarning("The paste could not be protected and was not inserted");
+		} catch (error) {
+			const reason = error instanceof CredentialVaultLockedError ? `: ${error.message}` : "";
+			this.ctx.showWarning(`The paste could not be protected and was not inserted${reason}`);
 			return undefined;
 		} finally {
 			if (--this.#secretPastes === 0) this.#replayHeldInput();
@@ -803,10 +808,6 @@ export class InputController {
 			return true;
 		}
 		if (empty && key.kind === "press") {
-			if (key.id === "b" && this.ctx.handlesBtwBranchKey()) {
-				void this.ctx.handleBtwBranchKey();
-				return true;
-			}
 			if (key.id === "f" && this.ctx.canFollowUpBtw()) {
 				this.ctx.handleBtwFollowUpKey();
 				return true;
@@ -2031,7 +2032,14 @@ export class InputController {
 						return;
 					}
 					this.ctx.composer.addToHistory(text);
-					await this.ctx.handleBashCommand(command, isExcluded);
+					// `!cd` moves the session, so no turn may start meanwhile: it stays a plain submission.
+					const shellDispatch = isPersistentShellCdCommand(command) ? 0 : 1;
+					this.#shellDispatches += shellDispatch;
+					try {
+						await this.ctx.handleBashCommand(command, isExcluded);
+					} finally {
+						this.#shellDispatches -= shellDispatch;
+					}
 					this.ctx.isBashMode = false;
 					this.ctx.updateEditorBorderColor();
 					return;
@@ -2052,7 +2060,12 @@ export class InputController {
 						return;
 					}
 					this.ctx.composer.addToHistory(text);
-					await this.ctx.handlePythonCommand(code, isExcluded);
+					this.#shellDispatches++;
+					try {
+						await this.ctx.handlePythonCommand(code, isExcluded);
+					} finally {
+						this.#shellDispatches--;
+					}
 					this.ctx.isPythonMode = false;
 					this.ctx.updateEditorBorderColor();
 					return;
@@ -3293,6 +3306,16 @@ export class InputController {
 		if (this.ctx.yieldCompaction) {
 			this.restoreCompactionQueueToEditor("Run stopped: queued compaction returned to the editor");
 		}
+	}
+
+	/** Whether a submission was taken from the composer and has not reached the session, a shell or its local end yet. */
+	get hasSubmissionDispatch(): boolean {
+		return this.#submissionDispatches.size > this.#shellDispatches;
+	}
+
+	/** Whether a `!` or `$` command sent from the composer is still going. */
+	get hasShellDispatch(): boolean {
+		return this.#shellDispatches > 0;
 	}
 
 	/**

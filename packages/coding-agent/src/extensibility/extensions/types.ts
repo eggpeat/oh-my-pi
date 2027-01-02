@@ -1045,8 +1045,24 @@ export interface ExtensionContext {
 	model: Model | undefined;
 	/** Read-only model query facade: list / current / resolve / family. */
 	models: ExtensionModelQuery;
-	/** Whether the agent is idle (not streaming) */
+	/** Whether the agent is idle (not streaming). Other work can still hold the session; see {@link canStartTurn}. */
 	isIdle(): boolean;
+	/**
+	 * Whether a message sent right now with `triggerTurn` would start a turn of its own without cutting
+	 * across the user. Call it immediately before `pi.sendMessage(...)`, with no `await` in between.
+	 *
+	 * Always false while a run is open or paused, input is queued or still being prepared, a compaction holds
+	 * new turns, the session is retrying, switching, moving or reloading, a continuation is scheduled, or the
+	 * host starts no turns for extensions (ACP, collab guests). A slash command counts as input being
+	 * prepared, so this is false inside the command's own handler: send from there with
+	 * `{ triggerTurn: true, deliverAs: "followUp" }`, which waits for a running turn instead of steering it.
+	 *
+	 * True means the message claims the session at once, not that its turn completes: an abort right after
+	 * can still cancel or delay it. Watch `agent_start` to confirm.
+	 *
+	 * Also false for each {@link TurnCourtesy} not listed in `options.ignore`.
+	 */
+	canStartTurn(options?: CanStartTurnOptions): boolean;
 	/** Abort the current agent operation */
 	abort(): void;
 	/** Whether there are queued messages waiting */
@@ -2877,6 +2893,21 @@ export interface ExtensionRuntimeState {
 	getShortcutConflict(shortcut: KeyId, extensionPath: string): ShortcutConflict | undefined;
 }
 
+/**
+ * A reason to leave an otherwise free session to the user:
+ * - `draft`: the composer holds unsent text or attachments (interactive TUI only; RPC hosts track their own)
+ * - `dialog`: a question, picker, plan review or other overlay is open
+ * - `interrupt`: the user stopped the last run, and no turn has finished since (also across `/new`)
+ * - `planMode`: plan mode is on, where turns are the user's to start
+ * - `shell`: a `!` or `$` command the user ran is still going
+ */
+export type TurnCourtesy = "draft" | "dialog" | "interrupt" | "planMode" | "shell";
+
+export interface CanStartTurnOptions {
+	/** Courtesies to skip, e.g. `["draft"]` once a deadline has passed. */
+	ignore?: readonly TurnCourtesy[];
+}
+
 /** Action implementations for ExtensionAPI methods. */
 export interface ExtensionActions {
 	sendMessage: SendMessageHandler;
@@ -2900,6 +2931,8 @@ export interface ExtensionActions {
 export interface ExtensionContextActions {
 	getModel: () => Model | undefined;
 	isIdle: () => boolean;
+	/** Omitted by hosts that start no turns for extensions: `ctx.canStartTurn()` is then always false. */
+	canStartTurn?: (options?: CanStartTurnOptions) => boolean;
 	abort: () => void;
 	hasPendingMessages: () => boolean;
 	shutdown: () => void;

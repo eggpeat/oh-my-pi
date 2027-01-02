@@ -70,6 +70,7 @@ import type {
 	TranscriptEvent,
 } from "../extensibility/extensions";
 import type {
+	CanStartTurnOptions,
 	CompactOptions,
 	ExtensionLiveSession,
 	ExtensionLiveStartOptions,
@@ -132,6 +133,7 @@ import {
 	localObfuscator,
 } from "../session/agent-session-handle";
 import { type AiuTotals, sessionAiu } from "../session/aiu-billing";
+import type { BtwHistoryTurn } from "../session/btw-history-model";
 import { formatScheduledStatus, scheduledStatusRefreshMs } from "../session/scheduled-prompts";
 import type { TranscriptEntryLike } from "../session/transcript/transcript-entry";
 import type { AsyncJobSnapshotItem } from "../session/agent-session-types";
@@ -1933,6 +1935,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			},
 			get tangents() {
 				return host.#tangents.view;
+			},
+			get asides() {
+				return host.#btwController;
 			},
 		};
 		this.#presenter = new TranscriptPresenter({
@@ -7257,6 +7262,23 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#editorAreaDialog !== undefined;
 	}
 
+	canStartTurn(options?: CanStartTurnOptions): boolean {
+		const activity = this.#idleMaintenanceActivity;
+		if (this.collabGuest || !activity.ready || activity.scheduledTurn?.(this.session)) return false;
+		// Enter has cleared the composer, but the session has not admitted the prompt yet.
+		if (this.hasPendingSubmission() || this.#inputController.hasSubmissionDispatch) return false;
+		const ignored = options?.ignore;
+		if (!ignored?.includes("draft") && untrack(() => this.#composerHasDraft())) return false;
+		if (!ignored?.includes("shell") && this.#inputController.hasShellDispatch) return false;
+		if (
+			!ignored?.includes("dialog") &&
+			(untrack(this.shell.overlays.open) || this.editorAreaDialogOpen() || this.#pendingPlanReview !== undefined)
+		) {
+			return false;
+		}
+		return this.session.canStartTurn(options);
+	}
+
 	/** Show `factory` in the composer's place, as the shell's home focus while open (#3349). */
 	showEditorAreaDialog(factory: () => JSXNode, options?: OverlayOptions): OverlayHandle {
 		this.#editorAreaDialog?.close();
@@ -8334,19 +8356,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#btwController.askWhileWorking(message);
 	}
 
-	canBranchBtw(): boolean {
-		return this.#btwController.canBranch();
-	}
-
-	/** Reserves plain `b` only after /btw has a completed branch action to handle. */
-	handlesBtwBranchKey(): boolean {
-		return this.#btwController.handlesBranchKey();
-	}
-
-	handleBtwBranchKey(): Promise<boolean> {
-		return this.#btwController.handleBranch();
-	}
-
 	canCopyBtw(): boolean {
 		return this.#btwController.canCopy();
 	}
@@ -8383,15 +8392,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#btwController.foldAnsweredAside();
 	}
 
-	async handleBtwBranch(
-		question: string,
-		assistantMessage: AssistantMessage,
-		leafId: string,
-		sessionId: string,
-		images?: ImageContent[],
-	): Promise<void> {
+	async handleBtwBranch(leafId: string, turns: readonly BtwHistoryTurn[]): Promise<void> {
 		try {
-			const result = await this.session.branchFromBtw(question, assistantMessage, leafId, sessionId, images);
+			if (await this.#commandController.openBtwBranch(leafId, turns)) return;
+			const result = await this.session.branchFromBtw(leafId, turns);
 			if (result.cancelled) return;
 			await this.#disposeSideRequests();
 			await this.renderInitialMessages({ clearTerminalHistory: true });

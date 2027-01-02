@@ -52,6 +52,7 @@ import type { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPDroppedServer } from "@oh-my-pi/pi-coding-agent/mcp/transforms";
 import type { MCPServerConnection } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { AppFrame } from "../../src/modes/interactive/frame";
+import type { MessageFaceEnv } from "../../src/modes/interactive/messages";
 import { TranscriptPresenter } from "../../src/modes/interactive/transcript";
 import { OAuthManualInputManager } from "@oh-my-pi/pi-coding-agent/modes/oauth-manual-input";
 import {
@@ -325,6 +326,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 			return editorAreaDialog;
 		}),
 		editorAreaDialogOpen: vi.fn(() => editorAreaDialog !== undefined && !editorAreaDialog.closed),
+		canStartTurn: vi.fn(() => false),
 		closeLinkBrowser: vi.fn(),
 		syncComposerShape: vi.fn(),
 		syncComposerState: vi.fn(),
@@ -547,6 +549,9 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 				promptZones: () => false,
 				magicKeywords: () => [],
 				onUserAction: () => {},
+				get asides() {
+					return (ctx as { asides?: MessageFaceEnv["asides"] }).asides;
+				},
 			},
 		});
 		return transcriptPresenter;
