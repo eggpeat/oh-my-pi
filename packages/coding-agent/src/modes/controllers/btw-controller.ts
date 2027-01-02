@@ -518,17 +518,9 @@ export class BtwController {
 	 * belongs to it, so its answer is waited for too. Undefined when it was called off or the session moved on.
 	 */
 	async #branchOnceSettled(record: BtwHistoryRecord): Promise<BtwHistoryRecord | undefined> {
-		const latest = () => {
-			const stored = this.#store?.getRecords().find(candidate => candidate.id === record.id);
-			const card = this.#cards.get(record.id)?.record.peek();
-			const request = this.#requestFor(record.id)?.record;
-			let newest = record;
-			// Later sources win an equal turn count, keeping an active request's streaming state visible.
-			if (stored && !isBehind(stored, newest)) newest = stored;
-			if (card && !isBehind(card, newest)) newest = card;
-			if (request && !isBehind(request, newest)) newest = request;
-			return newest;
-		};
+		// From the history: a question on another topic takes this one's place as the session's request.
+		const store = this.#requestFor(record.id)?.store ?? this.#store;
+		const latest = () => (store && this.#historyRecords(store).find(({ id }) => id === record.id)) ?? record;
 		// An earlier card of the topic branches it as of that card.
 		const current = isBehind(record, latest()) ? () => record : latest;
 		const queued = { recordId: record.id };
