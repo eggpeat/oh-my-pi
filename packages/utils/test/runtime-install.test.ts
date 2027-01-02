@@ -64,6 +64,62 @@ test.each([
 	expect(splitBareSpecifier(request)).toEqual({ packageName, subpath });
 });
 
+test("resolves import entries through ESM conditions and module before main", async () => {
+	const nodeModules = await makeNodeModules({
+		dual: {
+			manifest: {
+				exports: { ".": { import: { default: "./esm.js" }, require: { default: "./cjs.js" } } },
+				main: "./fallback.js",
+				module: "./module.js",
+			},
+			files: ["esm.js", "cjs.js", "fallback.js", "module.js"],
+		},
+		"module-only": {
+			manifest: { module: "./dist/esm.js", main: "./dist/cjs.js" },
+			files: ["dist/esm.js", "dist/cjs.js"],
+		},
+	});
+	for (const [request, kind, result] of [
+		["dual", "import", "dual/esm.js"],
+		["dual", "require", "dual/cjs.js"],
+		["module-only", "import", "module-only/dist/esm.js"],
+		["module-only", "require", "module-only/dist/cjs.js"],
+	] as const) {
+		expect(resolveRuntimeModule(nodeModules, request, kind), `${kind} ${request}`).toBe(
+			path.join(nodeModules, result),
+		);
+	}
+});
+
+test("resolves star export patterns to the declared file, preferring the most specific pattern", async () => {
+	const nodeModules = await makeNodeModules({
+		"@oh-my-pi/pi-utils": {
+			manifest: { exports: { "./*": "./src/*.ts" } },
+			files: ["src/env.ts", "env.js"],
+		},
+		"star-pkg": {
+			manifest: {
+				exports: {
+					"./*": "./fallback/*.js",
+					"./utils/*": { import: "./src/utils/*.js", require: "./lib/utils/*.cjs" },
+				},
+			},
+			files: ["fallback/utils/env.js", "src/utils/env.js", "lib/utils/env.cjs"],
+		},
+	});
+	expect(resolveRuntimeModule(nodeModules, "@oh-my-pi/pi-utils/env", "import")).toBe(
+		path.join(nodeModules, "@oh-my-pi/pi-utils/src/env.ts"),
+	);
+	expect(resolveRuntimeModule(nodeModules, "star-pkg/utils/env", "import")).toBe(
+		path.join(nodeModules, "star-pkg/src/utils/env.js"),
+	);
+	expect(resolveRuntimeModule(nodeModules, "star-pkg/utils/env", "require")).toBe(
+		path.join(nodeModules, "star-pkg/lib/utils/env.cjs"),
+	);
+	// A matched pattern whose file is absent must not fall through to a different file.
+	expect(resolveRuntimeModule(nodeModules, "@oh-my-pi/pi-utils/missing", "import")).toBeNull();
+});
+
 test("resolves runtime-installed entries through require exports, main, or index.js (Bun #1763)", async () => {
 	const nodeModules = await makeNodeModules({
 		fastembed: {

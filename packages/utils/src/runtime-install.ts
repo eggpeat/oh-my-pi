@@ -4,9 +4,12 @@ import * as Module from "node:module";
 import * as path from "node:path";
 import { withFileLock } from "./file-lock";
 import { isEexist, isEnoent } from "./fs-error";
+import { type PackageModuleKind, resolvePackageModule, splitBareSpecifier } from "./package-resolution";
 import * as postmortem from "./postmortem";
 import * as ptree from "./ptree";
 import { isRecord } from "./type-guards";
+
+export { selectConditionalTarget, splitBareSpecifier } from "./package-resolution";
 
 /**
  * On-demand runtime dependency support for native-heavy optional packages
@@ -29,123 +32,20 @@ import { isRecord } from "./type-guards";
  * without a compiled binary.
  */
 
-/** Conditions honored when resolving an `exports` map for a CommonJS `require`. */
-const RUNTIME_CONDITIONS: Record<string, true> = { node: true, require: true, default: true };
-
-/** Extension probes appended to a `main`/`exports` target that lacks one. */
-const RUNTIME_EXTENSIONS: readonly string[] = [".js", ".cjs", ".mjs", ".json", ".node"];
-
-/**
- * Walk a conditional `exports` target (string, array of fallbacks, or a
- * condition object) and return the first relative path that matches a runtime
- * condition in declaration order. Returns `null` when nothing applies (e.g.
- * an `import`-only entry).
- */
-export function selectConditionalTarget(target: unknown): string | null {
-	if (typeof target === "string") return target;
-	if (Array.isArray(target)) {
-		for (const entry of target) {
-			const resolved = selectConditionalTarget(entry);
-			if (resolved) return resolved;
-		}
-		return null;
-	}
-	if (isRecord(target)) {
-		for (const condition in target) {
-			if (!RUNTIME_CONDITIONS[condition]) continue;
-			const resolved = selectConditionalTarget(target[condition]);
-			if (resolved) return resolved;
-		}
-	}
-	return null;
-}
-
-/** Resolve a relative target inside a package to a concrete file path, probing extensions and `index`. */
-function resolveFileTarget(pkgDir: string, relative: string): string | null {
-	const base = path.join(pkgDir, relative);
-	const candidates = [base, ...RUNTIME_EXTENSIONS.map(ext => base + ext)];
-	for (const candidate of candidates) {
-		try {
-			const stat = fs.statSync(candidate);
-			if (stat.isFile()) return candidate;
-			if (stat.isDirectory()) {
-				const indexed = resolveFileTarget(candidate, "index");
-				if (indexed) return indexed;
-			}
-		} catch {
-			// missing candidate — keep probing
-		}
-	}
-	return null;
-}
-
-function resolveExportsEntry(
-	pkgDir: string,
-	exports: Record<string, unknown>,
-	subpath: string | undefined,
-): string | null {
-	let subpathMap = false;
-	for (const key in exports) {
-		subpathMap = key === "." || key.startsWith("./");
-		break;
-	}
-	if (subpathMap) {
-		const key = subpath ? `./${subpath}` : ".";
-		if (!(key in exports)) return null;
-		const target = selectConditionalTarget(exports[key]);
-		return target ? resolveFileTarget(pkgDir, target) : null;
-	}
-	// A bare condition map only describes the package root, so a subpath
-	// request falls through to plain path joining at the call site.
-	if (subpath) return null;
-	const target = selectConditionalTarget(exports);
-	return target ? resolveFileTarget(pkgDir, target) : null;
-}
-
-/**
- * Split a bare specifier into its package name and optional subpath, handling
- * scoped packages (`@scope/name/sub` → `@scope/name` + `sub`).
- */
-export function splitBareSpecifier(specifier: string): { packageName: string; subpath: string | undefined } {
-	const segments = specifier.split("/");
-	const take = specifier.startsWith("@") ? 2 : 1;
-	const packageName = segments.slice(0, take).join("/");
-	const subpath = segments.length > take ? segments.slice(take).join("/") : undefined;
-	return { packageName, subpath };
-}
-
 /**
  * Resolve a bare specifier against an installed `node_modules` directory,
- * honoring `exports` (CommonJS conditions), then `main`, then `index.js`.
- * Returns an absolute file path, or `null` when the package/entry is absent.
+ * honoring `exports` (conditions for `kind`), then `module` (imports), `main`,
+ * then `index.js`. Returns an absolute file path, or `null` when the
+ * package/entry is absent.
  */
-export function resolveRuntimeModule(runtimeNodeModules: string, specifier: string): string | null {
-	const { packageName, subpath } = splitBareSpecifier(specifier);
+export function resolveRuntimeModule(
+	runtimeNodeModules: string,
+	specifier: string,
+	kind: PackageModuleKind = "require",
+): string | null {
+	const { packageName } = splitBareSpecifier(specifier);
 	const pkgDir = path.join(runtimeNodeModules, ...packageName.split("/"));
-	const manifest = readManifest(pkgDir);
-	if (!manifest) return subpath ? resolveFileTarget(pkgDir, subpath) : null;
-
-	const { exports } = manifest;
-	if (typeof exports === "string" || isRecord(exports)) {
-		const map = typeof exports === "string" ? { ".": exports } : exports;
-		const resolved = resolveExportsEntry(pkgDir, map, subpath);
-		if (resolved) return resolved;
-	}
-	if (subpath) return resolveFileTarget(pkgDir, subpath);
-	if (typeof manifest.main === "string") {
-		const resolved = resolveFileTarget(pkgDir, manifest.main);
-		if (resolved) return resolved;
-	}
-	return resolveFileTarget(pkgDir, "index.js");
-}
-
-function readManifest(pkgDir: string): Record<string, unknown> | null {
-	try {
-		const parsed: unknown = JSON.parse(fs.readFileSync(path.join(pkgDir, "package.json"), "utf8"));
-		return isRecord(parsed) ? parsed : null;
-	} catch {
-		return null;
-	}
+	return resolvePackageModule(pkgDir, specifier, kind);
 }
 
 interface ModuleResolver {
