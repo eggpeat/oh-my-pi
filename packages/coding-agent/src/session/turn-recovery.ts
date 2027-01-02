@@ -96,6 +96,7 @@ import {
 	assistantTurnProducedOutput,
 	isEmptyAssistantStop,
 	isEmptyErrorTurn,
+	isPreservedRetryTurn,
 	isUserAuthoredMessage,
 	operatorTitleText,
 } from "./messages";
@@ -247,11 +248,26 @@ function failedTurnStart(messages: readonly AgentMessage[], tail: number): numbe
 	return index;
 }
 
+function sameToolCallIds(left: AssistantMessage, right: AssistantMessage): boolean {
+	const leftIds = new Set<string>();
+	for (const block of left.content) {
+		if (block.type === "toolCall") leftIds.add(block.id);
+	}
+	let rightCount = 0;
+	for (const block of right.content) {
+		if (block.type !== "toolCall") continue;
+		if (!leftIds.has(block.id)) return false;
+		rightCount++;
+	}
+	return rightCount === leftIds.size;
+}
+
 function retryableAssistantTurnEnd(messages: readonly AgentMessage[]): number | undefined {
 	const turnEnd = syntheticToolResultTailStart(messages);
 	const message = messages[turnEnd - 1];
 	if (message?.role !== "assistant") return undefined;
 	if (message.stopReason !== "error" && message.stopReason !== "aborted") return undefined;
+	if (isPreservedRetryTurn(message)) return undefined;
 	return turnEnd;
 }
 /** An assistant turn cut off before any text or tool call; no provider replays it. */
@@ -315,6 +331,7 @@ function toolReplayStart(messages: readonly AgentMessage[]): number | undefined 
 	}
 	const tail = messages[end - 1];
 	if (tail?.role === "assistant") {
+		if (isPreservedRetryTurn(tail)) return undefined;
 		if (tail.stopReason !== "aborted" && tail.stopReason !== "error") return undefined;
 		if (tail.content.some(block => block.type === "toolCall")) return undefined;
 		end -= 1;
@@ -486,6 +503,7 @@ type PendingRetryError = {
 	recovery: AssistantRetryRecoveryKind;
 	attempt: number;
 	note: string;
+	preserved: boolean;
 };
 
 /** How a retry saga's pending error entries are annotated when it closes. */
@@ -910,13 +928,22 @@ export class TurnRecovery {
 		if (message.stopReason !== "error" || this.#retryAttempt === 0 || compaction.continuationScheduled) return;
 		const attempt = this.#retryAttempt;
 		this.#retryAttempt = 0;
-		await this.#host.emitSessionEvent({
-			type: "auto_retry_end",
-			success: false,
-			attempt,
-			finalError: message.errorMessage,
-		});
-		this.#clearPendingRetryErrors();
+		let retryErrors: RetryErrorUpdate[] = [];
+		try {
+			retryErrors = await this.#markPreservedPendingRetryErrors();
+		} finally {
+			try {
+				await this.#host.emitSessionEvent({
+					type: "auto_retry_end",
+					success: false,
+					attempt,
+					finalError: message.errorMessage,
+					...(retryErrors.length > 0 ? { retryErrors } : {}),
+				});
+			} finally {
+				this.#clearPendingRetryErrors();
+			}
+		}
 	}
 
 	/** Persists an otherwise skipped terminal empty error turn. */
@@ -1080,13 +1107,22 @@ export class TurnRecovery {
 			status: "continued",
 			attempt: this.#streamStallContinueCount,
 		};
+		this.#appendStreamStallContinueReminder(this.#streamStallContinueCount);
+		this.#host.scheduleAgentContinue({
+			source: "stream-stall-continue",
+			generation: this.#host.promptGeneration(),
+		});
+		return true;
+	}
+
+	#appendStreamStallContinueReminder(attempt: number): void {
 		this.#host.agent.appendMessage({
 			role: "developer",
 			content: [
 				{
 					type: "text",
 					text: prompt.render(streamStallContinueTemplate, {
-						retryCount: this.#streamStallContinueCount,
+						retryCount: Math.min(attempt, STREAM_STALL_CONTINUE_MAX_RETRIES),
 						maxRetries: STREAM_STALL_CONTINUE_MAX_RETRIES,
 					}),
 				},
@@ -1094,11 +1130,6 @@ export class TurnRecovery {
 			attribution: "agent",
 			timestamp: Date.now(),
 		});
-		this.#host.scheduleAgentContinue({
-			source: "stream-stall-continue",
-			generation: this.#host.promptGeneration(),
-		});
-		return true;
 	}
 
 	/**
@@ -1302,7 +1333,12 @@ export class TurnRecovery {
 		let retryErrors: RetryErrorUpdate[] | undefined;
 		try {
 			if (record.terminalTurn) await this.persistTerminalEmptyErrorTurn(record.terminalTurn);
-			if (record.retryErrors) retryErrors = await this.#markPendingRetryErrors(record.retryErrors);
+			if (record.retryErrors) {
+				retryErrors = await this.#markPendingRetryErrors(record.retryErrors);
+			} else {
+				const preservedErrors = await this.#markPreservedPendingRetryErrors();
+				if (preservedErrors.length > 0) retryErrors = preservedErrors;
+			}
 		} finally {
 			try {
 				const delivery = this.#host.emitSessionEvent({
@@ -1395,10 +1431,44 @@ export class TurnRecovery {
 			);
 	}
 
+	/** Whether `message` is a preserved turn awaiting annotation in the active retry saga. */
+	#isPreservedPendingRetryError(message: AssistantMessage): boolean {
+		if (!this.#pendingRetryErrors.some(error => error.preserved)) return false;
+		const persistenceKey = sessionMessagePersistenceKey(message);
+		return (
+			persistenceKey !== undefined &&
+			this.#pendingRetryErrors.some(error => error.preserved && error.persistenceKey === persistenceKey)
+		);
+	}
+
+	/** Whether any tool call on `message` already has a real (non-synthetic) tool result. */
+	#hasRealToolResult(message: AssistantMessage): boolean {
+		const callIds = new Set<string>();
+		for (const block of message.content) {
+			if (block.type === "toolCall") callIds.add(block.id);
+		}
+		if (callIds.size === 0) return false;
+		const messages = this.#host.agent.state.messages;
+		const assistantIndex = this.#assistantIndex(messages, message);
+		if (assistantIndex < 0) return false;
+		for (let i = assistantIndex + 1; i < messages.length; i++) {
+			const candidate = messages[i];
+			if (candidate.role === "assistant") break;
+			if (
+				candidate.role === "toolResult" &&
+				callIds.has(candidate.toolCallId) &&
+				!isSyntheticToolResultMessage(candidate)
+			) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	async #recordPendingRetryError(
 		message: AssistantMessage,
 		id: number,
-		options: { switchedCredential: boolean; switchedModel: boolean; delayMs: number },
+		options: { switchedCredential: boolean; switchedModel: boolean; delayMs: number; preserveFailedTurn: boolean },
 	): Promise<void> {
 		await this.persistTerminalEmptyErrorTurn(message);
 		const persistenceKey = sessionMessagePersistenceKey(message);
@@ -1408,24 +1478,64 @@ export class TurnRecovery {
 		const rateLimited = AIError.is(id, AIError.Flag.UsageLimit);
 		const recovery = this.#retryRecoveryKind(id, options.switchedCredential, options.switchedModel, options.delayMs);
 		const note = this.#retryRecoveryNote(recovery, rateLimited);
+		const hasCommittedText = message.content.some(block => block.type === "text" && hasNonWhitespace(block.text));
 		this.#pendingRetryErrors.push({
 			entryId: branchEntry.id,
 			persistenceKey,
 			recovery,
 			attempt: this.#retryAttempt,
 			note,
+			// Completed tool turns are marked continued upstream and unexecuted-only calls drop on reload;
+			// mark only partial-text turns whose calls never ran.
+			preserved: options.preserveFailedTurn && hasCommittedText && !this.#hasRealToolResult(message),
 		});
 	}
 
-	async #markPendingRetryErrors(completion: RetryErrorCompletion): Promise<RetryErrorUpdate[]> {
-		if (this.#pendingRetryErrors.length === 0) return [];
+	/**
+	 * Persist preserved pending retry turns that a later turn followed as superseded.
+	 * A turn left as the last assistant entry stays unmarked so its error remains visible
+	 * and manual retry can still resume it.
+	 */
+	async #markPreservedPendingRetryErrors(options?: { droppedTurn?: AssistantMessage }): Promise<RetryErrorUpdate[]> {
+		const preserved = this.#pendingRetryErrors.filter(error => error.preserved);
+		if (preserved.length === 0) return [];
+		const branch = this.#host.sessionManager.getBranchView();
+		let lastAssistant = branch.findLast(entry => entry.type === "message" && entry.message.role === "assistant");
+		if (
+			options?.droppedTurn &&
+			lastAssistant?.type === "message" &&
+			lastAssistant.message.role === "assistant" &&
+			this.#isSameAssistantMessage(lastAssistant.message, options.droppedTurn)
+		) {
+			const droppedId = lastAssistant.id;
+			lastAssistant = branch.findLast(
+				entry => entry.id !== droppedId && entry.type === "message" && entry.message.role === "assistant",
+			);
+		}
+		if (!lastAssistant || lastAssistant.type !== "message" || lastAssistant.message.role !== "assistant") {
+			return [];
+		}
+		const lastKey = sessionMessagePersistenceKey(lastAssistant.message);
+		const superseded = preserved.filter(
+			pending =>
+				pending.entryId !== lastAssistant.id && (lastKey === undefined || pending.persistenceKey !== lastKey),
+		);
+		if (superseded.length === 0) return [];
+		return this.#markPendingRetryErrors({ status: "superseded" }, superseded);
+	}
+
+	async #markPendingRetryErrors(
+		completion: RetryErrorCompletion,
+		entries: readonly PendingRetryError[] = this.#pendingRetryErrors,
+	): Promise<RetryErrorUpdate[]> {
+		if (entries.length === 0) return [];
 		const branch = this.#host.sessionManager.getBranchView();
 		const branchById = new Map<string, SessionEntry>();
 		for (const entry of branch) {
 			branchById.set(entry.id, entry);
 		}
 		const retryErrors: RetryErrorUpdate[] = [];
-		for (const pending of this.#pendingRetryErrors) {
+		for (const pending of entries) {
 			let entry = branchById.get(pending.entryId);
 			if (entry?.type !== "message" || entry.message.role !== "assistant") {
 				entry = branch.findLast(
@@ -1445,6 +1555,7 @@ export class TurnRecovery {
 					recoveredAt: new Date().toISOString(),
 					recovery: pending.recovery,
 					note: pending.note,
+					...(pending.preserved ? { preserved: true as const } : {}),
 					supersededBy: {
 						timestamp: completion.supersedingMessage.timestamp,
 						...(completion.supersedingMessage.responseId === undefined
@@ -1461,9 +1572,21 @@ export class TurnRecovery {
 					attempt: pending.attempt,
 					recovery: pending.recovery,
 					note: pending.note,
+					...(pending.preserved ? { preserved: true as const } : {}),
 				};
 			}
-			entry.message.retryRecovery = retryRecovery;
+			const entryMessage = entry.message;
+			entryMessage.retryRecovery = retryRecovery;
+			if (pending.preserved) {
+				const live = this.#host.agent.state.messages.findLast(
+					candidate =>
+						candidate.role === "assistant" &&
+						sessionMessagePersistenceKey(candidate) === pending.persistenceKey &&
+						(sameMessageContent(candidate, entryMessage) ||
+							this.#isSameAssistantMessage(candidate, entryMessage)),
+				);
+				if (live?.role === "assistant") live.retryRecovery = retryRecovery;
+			}
 			retryErrors.push({
 				entryId: entry.id,
 				persistenceKey: pending.persistenceKey,
@@ -1532,15 +1655,25 @@ export class TurnRecovery {
 				provider: assistantMessage.provider,
 				outputTokens,
 			});
-			await this.#host.emitSessionEvent({
-				type: "auto_retry_end",
-				success: false,
-				attempt: this.#retryAttempt > 0 ? this.#retryAttempt : attempts,
-				finalError,
-			});
-			this.#clearPendingRetryErrors();
+			const attempt = this.#retryAttempt > 0 ? this.#retryAttempt : attempts;
 			this.#retryAttempt = 0;
-			this.resolveRetry();
+			let retryErrors: RetryErrorUpdate[] = [];
+			try {
+				retryErrors = await this.#markPreservedPendingRetryErrors({ droppedTurn: assistantMessage });
+			} finally {
+				try {
+					await this.#host.emitSessionEvent({
+						type: "auto_retry_end",
+						success: false,
+						attempt,
+						finalError,
+						...(retryErrors.length > 0 ? { retryErrors } : {}),
+					});
+				} finally {
+					this.#clearPendingRetryErrors();
+					this.resolveRetry();
+				}
+			}
 			// A turn with no actionable output carries no transcript value, while its
 			// provider usage can anchor the next prompt at the full failed-request size
 			// and re-trigger compaction at the same boundary. Remove every capped
@@ -4279,7 +4412,12 @@ export class TurnRecovery {
 			return false;
 		}
 
-		await this.#recordPendingRetryError(message, id, { switchedCredential, switchedModel, delayMs });
+		await this.#recordPendingRetryError(message, id, {
+			switchedCredential,
+			switchedModel,
+			delayMs,
+			preserveFailedTurn,
+		});
 		// Quota resets elapse while the machine sleeps; capture the deadline before event delivery.
 		const usageResetDeadline = AIError.is(id, AIError.Flag.UsageLimit) ? Date.now() + delayMs : undefined;
 
@@ -4335,7 +4473,7 @@ export class TurnRecovery {
 		// the failed turn — the kept turn ends in synthetic tool results that
 		// continue() accepts — and never once a newer prompt owns the session.
 		if (!preserveFailedTurn && this.#host.promptGeneration() === generation) {
-			this.#stripFailedAssistantTail();
+			this.#stripFailedAssistantTail(message);
 		}
 
 		const continuation = ++this.#retryContinuation;
@@ -4388,12 +4526,26 @@ export class TurnRecovery {
 		if (attempt === 0) return false;
 		this.#retryAttempt = 0;
 		this.#retryAbortController = undefined;
-		await this.#host.emitSessionEvent(
-			{ type: "auto_retry_end", success: false, attempt, finalError: "Retry cancelled" },
-			options,
-		);
-		this.#clearPendingRetryErrors();
-		this.resolveRetry();
+		let retryErrors: RetryErrorUpdate[] = [];
+		try {
+			retryErrors = await this.#markPreservedPendingRetryErrors();
+		} finally {
+			try {
+				await this.#host.emitSessionEvent(
+					{
+						type: "auto_retry_end",
+						success: false,
+						attempt,
+						finalError: "Retry cancelled",
+						...(retryErrors.length > 0 ? { retryErrors } : {}),
+					},
+					options,
+				);
+			} finally {
+				this.#clearPendingRetryErrors();
+				this.resolveRetry();
+			}
+		}
 		return false;
 	}
 
@@ -4406,13 +4558,15 @@ export class TurnRecovery {
 	 * and no recovery path wants it replayed on the wire, so drop it by
 	 * position; any healthy tail is left untouched.
 	 */
-	#stripFailedAssistantTail(): void {
+	#stripFailedAssistantTail(failedMessage: AssistantMessage): void {
 		const messages = this.#host.agent.state.messages;
 		const index = lastContextIndex(messages);
 		const start = failedTurnStart(messages, index);
 		const tail = messages[start];
 		if (tail?.role !== "assistant") return;
 		if (tail.stopReason !== "error" && tail.stopReason !== "aborted") return;
+		if (isPreservedRetryTurn(tail) || this.#isPreservedPendingRetryError(tail)) return;
+		if (start < index && !sameToolCallIds(tail, failedMessage)) return;
 		logger.debug("agent active context failed assistant tail stripped positionally", {
 			stopReason: tail.stopReason,
 			timestamp: tail.timestamp,
@@ -4634,6 +4788,15 @@ export class TurnRecovery {
 			// failed batch is still the tail, replay the tools directly.
 			const replayStart = replayTools ? toolReplayStart(messages) : undefined;
 			if (replayStart !== undefined) await this.#stripForToolReplay(messages, replayStart);
+		}
+
+		// A reopened continued text turn keeps the partial reply but loses its
+		// unpersisted continuation reminder; restore it so Agent.continue()
+		// does not reject the trailing assistant message.
+		const currentMessages = this.#host.agent.state.messages;
+		const tail = currentMessages[conversationEnd(currentMessages) - 1];
+		if (tail?.role === "assistant" && isPreservedRetryTurn(tail)) {
+			this.#appendStreamStallContinueReminder(tail.retryRecovery?.attempt ?? 1);
 		}
 
 		// Reset retry budget for a fresh attempt

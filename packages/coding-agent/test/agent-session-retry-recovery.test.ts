@@ -8,9 +8,13 @@ import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { resolveAssistantErrorPresentation } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-render-helpers";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { SILENT_ABORT_MARKER, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import {
+	isReplacedAttempt,
+	SILENT_ABORT_MARKER,
+	USER_INTERRUPT_LABEL,
+} from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { assistantMessage, type SessionOptions, sonnet, useSessionHarness } from "./helpers/agent-session-9";
+import { assistantMessage, type SessionOptions, sonnet, stubTool, useSessionHarness } from "./helpers/agent-session-9";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 
 type AutoRetryEndEvent = Extract<AgentSessionEvent, { type: "auto_retry_end" }>;
@@ -249,6 +253,451 @@ describe("AgentSession retry recovery", () => {
 			[expect.objectContaining({ text: "The first half" })],
 			[expect.objectContaining({ text: "and the rest." })],
 		]);
+	});
+
+	it.each([
+		["recovered", { content: ["Finished checking foo.ts"] }, ["user", "assistant", "toolResult", "assistant"]],
+		["superseded", { throw: RETRIABLE_SERVER_ERROR }, ["user", "assistant", "toolResult"]],
+	] as const)(
+		"keeps a preserved tool turn and its paired tool result on reload when retry ends %s",
+		async (status, secondResponse, expectedRoles) => {
+			const { sessionManager, prompt } = start({
+				mock: {
+					responses: [
+						{
+							content: [
+								"Checking foo.ts",
+								{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "foo.ts" } },
+							],
+							stopReason: "error",
+							errorMessage: "websocket closed (1006)",
+							errorId: AIError.create(AIError.Flag.Transient),
+						},
+						secondResponse,
+					],
+				},
+				retry: { "features.unexpectedStopDetection": "none" },
+			});
+			await prompt("Check foo.ts");
+
+			const reloaded = await SessionManager.open(
+				sessionManager.getSessionFile()!,
+				harness.dir.join("sessions"),
+				undefined,
+				{ suppressBreadcrumb: true },
+			);
+			harness.defer(() => reloaded.close());
+			const [dropped] = errorEntries(reloaded);
+			expect(dropped.message.retryRecovery).toMatchObject({
+				kind: "auto-retry",
+				status,
+				recovery: "plain",
+			});
+			expect(isReplacedAttempt(dropped.message)).toBe(false);
+			expect(resolveAssistantErrorPresentation(dropped.message)).toEqual({ kind: "none" });
+			const { messages } = reloaded.buildSessionContext();
+			expect(messages.map(message => message.role)).toEqual([...expectedRoles]);
+			expect(messages[1]).toMatchObject({
+				role: "assistant",
+				content: [
+					expect.objectContaining({ type: "text", text: "Checking foo.ts" }),
+					expect.objectContaining({ type: "toolCall", id: "call-1", name: "read" }),
+				],
+			});
+			expect(messages[2]).toMatchObject({ role: "toolResult", toolCallId: "call-1" });
+		},
+	);
+
+	it("keeps a preserved tool turn across a second empty drop before succeeding", async () => {
+		const { mock, sessionManager, prompt } = start({
+			mock: {
+				responses: [
+					{
+						content: [
+							"Checking foo.ts",
+							{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "foo.ts" } },
+						],
+						stopReason: "error",
+						errorMessage: "websocket closed (1006)",
+						errorId: AIError.create(AIError.Flag.Transient),
+					},
+					{
+						content: [],
+						stopReason: "error",
+						errorMessage: "websocket closed (1006)",
+						errorId: AIError.create(AIError.Flag.Transient),
+					},
+					{ content: ["Finished checking foo.ts"] },
+				],
+			},
+			retry: { "retry.maxRetries": 2, "features.unexpectedStopDetection": "none" },
+		});
+		await prompt("Check foo.ts");
+
+		expect(mock.calls).toHaveLength(3);
+		for (const callIndex of [1, 2]) {
+			const roles = mock.calls[callIndex].context.messages.map(message => message.role);
+			expect(roles).toEqual(["user", "assistant", "toolResult"]);
+			expect(mock.calls[callIndex].context.messages[1]).toMatchObject({
+				role: "assistant",
+				content: [
+					expect.objectContaining({ type: "text", text: "Checking foo.ts" }),
+					expect.objectContaining({ type: "toolCall", id: "call-1", name: "read" }),
+				],
+			});
+			expect(mock.calls[callIndex].context.messages[2]).toMatchObject({
+				role: "toolResult",
+				toolCallId: "call-1",
+			});
+		}
+
+		const reloaded = await SessionManager.open(
+			sessionManager.getSessionFile()!,
+			harness.dir.join("sessions"),
+			undefined,
+			{ suppressBreadcrumb: true },
+		);
+		harness.defer(() => reloaded.close());
+		expect(reloaded.buildSessionContext().messages.map(message => message.role)).toEqual([
+			"user",
+			"assistant",
+			"toolResult",
+			"assistant",
+		]);
+	});
+
+	it("keeps a preserved tool turn when manually retrying after reopening an exhausted session", async () => {
+		const { sessionManager, prompt } = start({
+			mock: {
+				responses: [
+					{
+						content: [
+							"Checking foo.ts",
+							{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "foo.ts" } },
+						],
+						stopReason: "error",
+						errorMessage: "websocket closed (1006)",
+						errorId: AIError.create(AIError.Flag.Transient),
+					},
+					{ throw: RETRIABLE_SERVER_ERROR },
+				],
+			},
+			retry: { "features.unexpectedStopDetection": "none" },
+		});
+		await prompt("Check foo.ts");
+
+		const reloaded = await SessionManager.open(
+			sessionManager.getSessionFile()!,
+			harness.dir.join("sessions"),
+			undefined,
+			{ suppressBreadcrumb: true },
+		);
+		harness.defer(() => reloaded.close());
+		const reopened = harness.create({
+			sessionManager: reloaded,
+			messages: reloaded.buildSessionContext().messages,
+			mock: { responses: [{ content: ["Retried after reload"] }] },
+			defaultRole: true,
+			settings: {
+				"compaction.enabled": false,
+				"retry.baseDelayMs": 5,
+				"retry.maxDelayMs": 100,
+				"retry.maxRetries": 1,
+				"retry.modelFallback": false,
+				"features.unexpectedStopDetection": "none",
+			},
+			agent: { getApiKey: model => harness.registry.resolver(model, reloaded.getSessionId()) },
+		});
+		await expect(reopened.session.retry()).resolves.toBe(true);
+		await reopened.session.waitForIdle();
+
+		expect(reopened.mock.calls).toHaveLength(1);
+		const sent = reopened.mock.calls[0].context.messages;
+		expect(sent.map(message => message.role)).toEqual(["user", "assistant", "toolResult"]);
+		expect(sent[1]).toMatchObject({
+			role: "assistant",
+			content: [
+				expect.objectContaining({ type: "text", text: "Checking foo.ts" }),
+				expect.objectContaining({ type: "toolCall", id: "call-1", name: "read" }),
+			],
+		});
+		expect(sent[2]).toMatchObject({ role: "toolResult", toolCallId: "call-1" });
+	});
+
+	it("restores the continuation reminder when manually retrying a reopened partial text reply", async () => {
+		const { sessionManager, prompt } = start({
+			mock: {
+				responses: [
+					{
+						content: ["The first half"],
+						stopReason: "error",
+						errorMessage: "websocket closed (1006)",
+						errorId: AIError.create(AIError.Flag.Transient),
+					},
+					{ throw: RETRIABLE_SERVER_ERROR },
+					{ throw: RETRIABLE_SERVER_ERROR },
+				],
+			},
+			retry: { "features.unexpectedStopDetection": "none" },
+		});
+		await prompt("Write it");
+
+		const reloaded = await SessionManager.open(
+			sessionManager.getSessionFile()!,
+			harness.dir.join("sessions"),
+			undefined,
+			{ suppressBreadcrumb: true },
+		);
+		harness.defer(() => reloaded.close());
+		const reopened = harness.create({
+			sessionManager: reloaded,
+			messages: reloaded.buildSessionContext().messages,
+			mock: { responses: [{ content: ["and the rest."] }] },
+			defaultRole: true,
+			settings: {
+				"compaction.enabled": false,
+				"retry.baseDelayMs": 5,
+				"retry.maxDelayMs": 100,
+				"retry.maxRetries": 1,
+				"retry.modelFallback": false,
+				"features.unexpectedStopDetection": "none",
+			},
+			agent: { getApiKey: model => harness.registry.resolver(model, reloaded.getSessionId()) },
+		});
+		await expect(reopened.session.retry()).resolves.toBe(true);
+		await reopened.session.waitForIdle();
+
+		expect(reopened.mock.calls).toHaveLength(1);
+		const sent = reopened.mock.calls[0].context.messages;
+		expect(sent.map(message => message.role)).toEqual(["user", "assistant", "developer"]);
+		expect(sent[1]).toMatchObject({
+			role: "assistant",
+			content: [expect.objectContaining({ type: "text", text: "The first half" })],
+		});
+		expect(reopened.agent.state.messages.at(-1)).toMatchObject({
+			role: "assistant",
+			stopReason: "stop",
+			content: [expect.objectContaining({ type: "text", text: "and the rest." })],
+		});
+	});
+
+	it("does not replay an earlier failed tool when manually retrying a reopened partial text reply", async () => {
+		let executions = 0;
+		const failTool = stubTool("fail_tool", async () => {
+			executions++;
+			throw new Error("boom");
+		});
+		const { sessionManager, prompt } = start({
+			tools: [failTool],
+			mock: {
+				responses: [
+					{
+						content: [{ type: "toolCall", id: "call-1", name: "fail_tool", arguments: {} }],
+						stopReason: "toolUse",
+					},
+					{
+						content: ["The first half"],
+						stopReason: "error",
+						errorMessage: "websocket closed (1006)",
+						errorId: AIError.create(AIError.Flag.Transient),
+					},
+					{ throw: RETRIABLE_SERVER_ERROR },
+					{ throw: RETRIABLE_SERVER_ERROR },
+				],
+			},
+			retry: { "features.unexpectedStopDetection": "none" },
+		});
+		await prompt("Run fail_tool and summarize");
+		expect(executions).toBe(1);
+
+		const reloaded = await SessionManager.open(
+			sessionManager.getSessionFile()!,
+			harness.dir.join("sessions"),
+			undefined,
+			{ suppressBreadcrumb: true },
+		);
+		harness.defer(() => reloaded.close());
+		const reopened = harness.create({
+			tools: [failTool],
+			sessionManager: reloaded,
+			messages: reloaded.buildSessionContext().messages,
+			mock: { responses: [{ content: ["and the rest."] }] },
+			defaultRole: true,
+			settings: {
+				"compaction.enabled": false,
+				"retry.baseDelayMs": 5,
+				"retry.maxDelayMs": 100,
+				"retry.maxRetries": 1,
+				"retry.modelFallback": false,
+				"features.unexpectedStopDetection": "none",
+			},
+			agent: { getApiKey: model => harness.registry.resolver(model, reloaded.getSessionId()) },
+		});
+		await expect(reopened.session.retry()).resolves.toBe(true);
+		await reopened.session.waitForIdle();
+
+		expect(executions).toBe(1);
+		expect(reopened.mock.calls).toHaveLength(1);
+		const sent = reopened.mock.calls[0].context.messages;
+		expect(sent.map(message => message.role)).toEqual(["user", "assistant", "toolResult", "assistant", "developer"]);
+		expect(sent[3]).toMatchObject({
+			role: "assistant",
+			content: [expect.objectContaining({ type: "text", text: "The first half" })],
+		});
+		expect(reopened.agent.state.messages.at(-1)).toMatchObject({
+			role: "assistant",
+			stopReason: "stop",
+			content: [expect.objectContaining({ type: "text", text: "and the rest." })],
+		});
+	});
+
+	it("keeps a partial text and unrun call turn across a final 400 retry error without replaying an earlier failed tool", async () => {
+		let executions = 0;
+		const failTool = stubTool("fail_tool", async () => {
+			executions++;
+			throw new Error("boom");
+		});
+		const { sessionManager, prompt } = start({
+			tools: [failTool],
+			mock: {
+				responses: [
+					{
+						content: [{ type: "toolCall", id: "call-1", name: "fail_tool", arguments: {} }],
+						stopReason: "toolUse",
+					},
+					{
+						content: [
+							"Checking foo.ts",
+							{ type: "toolCall", id: "call-2", name: "read", arguments: { path: "foo.ts" } },
+						],
+						stopReason: "error",
+						errorMessage: "websocket closed (1006)",
+						errorId: AIError.create(AIError.Flag.Transient),
+					},
+					{
+						content: [],
+						stopReason: "error",
+						errorMessage: "400 invalid_request_error: bad request",
+					},
+				],
+			},
+			retry: { "features.unexpectedStopDetection": "none" },
+		});
+		await prompt("Run fail_tool and check foo.ts");
+		expect(executions).toBe(1);
+
+		const reloaded = await SessionManager.open(
+			sessionManager.getSessionFile()!,
+			harness.dir.join("sessions"),
+			undefined,
+			{ suppressBreadcrumb: true },
+		);
+		harness.defer(() => reloaded.close());
+		const [dropped, terminal] = errorEntries(reloaded);
+		expect(dropped.message.retryRecovery).toMatchObject({
+			kind: "auto-retry",
+			status: "superseded",
+			preserved: true,
+			recovery: "plain",
+		});
+		expect(isReplacedAttempt(dropped.message)).toBe(false);
+		expect(terminal.message.errorMessage).toBe("400 invalid_request_error: bad request");
+		expect(terminal.message.retryRecovery).toBeUndefined();
+
+		const reopened = harness.create({
+			tools: [failTool],
+			sessionManager: reloaded,
+			messages: reloaded.buildSessionContext().messages,
+			mock: { responses: [{ content: ["Finished after reload"] }] },
+			defaultRole: true,
+			settings: {
+				"compaction.enabled": false,
+				"retry.baseDelayMs": 5,
+				"retry.maxDelayMs": 100,
+				"retry.maxRetries": 1,
+				"retry.modelFallback": false,
+				"features.unexpectedStopDetection": "none",
+			},
+			agent: { getApiKey: model => harness.registry.resolver(model, reloaded.getSessionId()) },
+		});
+		await expect(reopened.session.retry()).resolves.toBe(true);
+		await reopened.session.waitForIdle();
+
+		expect(executions).toBe(1);
+		expect(reopened.mock.calls).toHaveLength(1);
+		const sent = reopened.mock.calls[0].context.messages;
+		expect(sent.map(message => message.role)).toEqual(["user", "assistant", "toolResult", "assistant", "toolResult"]);
+		expect(sent[3]).toMatchObject({
+			role: "assistant",
+			content: [
+				expect.objectContaining({ type: "text", text: "Checking foo.ts" }),
+				expect.objectContaining({ type: "toolCall", id: "call-2", name: "read" }),
+			],
+		});
+		expect(sent[4]).toMatchObject({ role: "toolResult", toolCallId: "call-2" });
+	});
+
+	it("keeps a cancelled preserved retry error visible and manually retryable live and after reload", async () => {
+		const { session, sessionManager, mock, holdRetryContinuation } = start({
+			mock: {
+				responses: [
+					{
+						content: [
+							"Checking foo.ts",
+							{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "foo.ts" } },
+						],
+						stopReason: "error",
+						errorMessage: "websocket closed (1006)",
+						errorId: AIError.create(AIError.Flag.Transient),
+					},
+					{ content: ["Retried live"] },
+				],
+			},
+			retry: { "features.unexpectedStopDetection": "none" },
+		});
+		const continuation = holdRetryContinuation();
+		const running = session.prompt("Check foo.ts");
+		await continuation.held;
+		session.abortRetry();
+		continuation.release();
+		await running;
+		await session.waitForIdle();
+		await sessionManager.flush();
+
+		expect(mock.calls).toHaveLength(1);
+		const [failed] = errorEntries(sessionManager);
+		expect(failed.message.retryRecovery).toBeUndefined();
+		expect(resolveAssistantErrorPresentation(failed.message).kind).toBe("full");
+
+		const reloaded = await SessionManager.open(
+			sessionManager.getSessionFile()!,
+			harness.dir.join("sessions"),
+			undefined,
+			{ suppressBreadcrumb: true },
+		);
+		harness.defer(() => reloaded.close());
+		const reopened = harness.create({
+			sessionManager: reloaded,
+			messages: reloaded.buildSessionContext().messages,
+			mock: { responses: [{ content: ["Retried after reload"] }] },
+			defaultRole: true,
+			settings: {
+				"compaction.enabled": false,
+				"retry.baseDelayMs": 5,
+				"retry.maxDelayMs": 100,
+				"retry.maxRetries": 1,
+				"retry.modelFallback": false,
+				"features.unexpectedStopDetection": "none",
+			},
+			agent: { getApiKey: model => harness.registry.resolver(model, reloaded.getSessionId()) },
+		});
+		await expect(reopened.session.retry()).resolves.toBe(true);
+		await reopened.session.waitForIdle();
+		expect(reopened.mock.calls).toHaveLength(1);
+
+		await expect(session.retry()).resolves.toBe(true);
+		await session.waitForIdle();
+		expect(mock.calls).toHaveLength(2);
 	});
 
 	it("waits through a local busy overlap before continuing an automatic retry", async () => {

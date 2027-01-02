@@ -30,6 +30,7 @@ import {
 	createCustomMessage,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	isEmptyErrorTurn,
+	isPreservedRetryTurn,
 	isReplacedAttempt,
 	isUserWrittenPrompt,
 	liveVoiceScopeChange,
@@ -1072,13 +1073,14 @@ export function buildBranchContext(
 	// Keep the interrupted-thinking continuity pair: convertToLlm strips the
 	// unsafe trailing thinking from that assistant and sends the hidden
 	// continuity note instead. Keep a partial turn the session continued from
-	// as well: the reply after it starts mid-sentence without it.
+	// or preserved as well: the reply after it starts mid-sentence or references
+	// its tool results without it.
 	if (!options?.transcript) {
 		for (let i = messages.length - 1; i >= 0; i--) {
 			const message = messages[i];
 			if (message?.role !== "assistant") continue;
 			if (message.stopReason !== "aborted" && message.stopReason !== "error") continue;
-			if (message.retryRecovery?.status === "continued") continue;
+			if (isPreservedRetryTurn(message)) continue;
 			const next = messages[i + 1];
 			if (next?.role === "custom" && next.customType === INTERRUPTED_THINKING_MESSAGE_TYPE) continue;
 			// A failed turn that emitted tool calls persists paired synthetic
