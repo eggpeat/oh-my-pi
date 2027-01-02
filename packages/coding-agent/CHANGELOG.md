@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Truncated `eval` and Python output notices now report the kept head and tail line ranges and elided middle count instead of a wrong tail-only range ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat)).
+
 ### Changed
 
 - In Tern, agent updates take less UI thread time in sessions that have run many subagents
