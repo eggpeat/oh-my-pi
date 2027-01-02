@@ -3,7 +3,9 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { resolveLocalRoot } from "@oh-my-pi/pi-coding-agent/internal-urls/local-root";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import {
@@ -34,6 +36,14 @@ function createSession(cwd: string, overrides: Partial<ToolSession> = {}): ToolS
 async function readText(tool: ReadTool, target: string): Promise<string> {
 	const result = await tool.execute("sqlite-read", { path: target });
 	return result.content
+		.filter(block => block.type === "text")
+		.map(block => block.text ?? "")
+		.join("\n");
+}
+
+/** Joins the text blocks of a tool result's content. */
+function contentText(content: ReadonlyArray<{ type: string; text?: string }>): string {
+	return content
 		.filter(block => block.type === "text")
 		.map(block => block.text ?? "")
 		.join("\n");
@@ -493,6 +503,74 @@ describe("SQLite tool support", () => {
 		expect(await firstBlock(`q=${encodeURIComponent(sql)}&limit=1&offset=1`)).toBe(
 			await firstBlock(`q=${encodeURIComponent(`${sql} LIMIT 1 OFFSET 1`)}`),
 		);
+	});
+
+	it("keeps the query and read selectors on local:// SQLite reads", async () => {
+		const artifactsDir = path.join(tmpDir, "local-artifacts");
+		const localOptions = { getArtifactsDir: () => artifactsDir, getSessionId: () => "sqlite-local-test" };
+		const localRoot = resolveLocalRoot(localOptions);
+		const localRead = new ReadTool(createSession(tmpDir, { localProtocolOptions: localOptions }));
+		await Bun.write(path.join(localRoot, "app.sqlite"), fixtureBytes);
+
+		// The query survives the URL-to-file handoff instead of falling back to a table listing.
+		const queried = await localRead.execute("local-sqlite-query", {
+			path: "local://app.sqlite?q=SELECT name FROM users WHERE id=2",
+		});
+		expect(contentText(queried.content)).toContain("Bob");
+		expect(contentText(queried.content)).not.toContain("composite (");
+
+		// The router peels `:raw` off the URL; the read honors it on the query result.
+		const rawQuery = await localRead.execute("local-sqlite-query-raw", {
+			path: "local://app.sqlite?q=SELECT name FROM users WHERE id=2:raw",
+		});
+		expect(rawQuery.details?.raw).toBe(true);
+		expect(contentText(rawQuery.content)).toContain("Bob");
+
+		// A line selector slices the table listing instead of being dropped (non-raw reads keep context lines).
+		const sliced = await localRead.execute("local-sqlite-slice", { path: "local://app.sqlite:1-1" });
+		expect(contentText(sliced.content)).toContain("composite (1 rows)");
+		expect(contentText(sliced.content)).not.toContain("wide_rows (1 rows)");
+
+		const slicedRaw = await localRead.execute("local-sqlite-slice-raw", { path: "local://app.sqlite:1-1:raw" });
+		expect(slicedRaw.details?.raw).toBe(true);
+		expect(contentText(slicedRaw.content).trim()).toBe("composite (1 rows)");
+	});
+
+	it("returns programmatic :raw SQLite output whole past the result size cap", async () => {
+		const artifactsDir = path.join(tmpDir, "local-artifacts");
+		const localOptions = { getArtifactsDir: () => artifactsDir, getSessionId: () => "sqlite-local-test" };
+		const localRoot = resolveLocalRoot(localOptions);
+		const localRead = new ReadTool(createSession(tmpDir, { localProtocolOptions: localOptions }));
+
+		// 500 table names of ~113 characters each: every line fits the 120-character display width, but the
+		// listing as a whole exceeds the 50 KiB result cap.
+		const lastTable = `tbl_499_${"a".repeat(96)}`;
+		const manyTablesSql = Array.from(
+			{ length: 500 },
+			(_, i) => `CREATE TABLE tbl_${String(i).padStart(3, "0")}_${"a".repeat(96)} (id INTEGER);`,
+		).join("\n");
+		const manyDb = memDb(manyTablesSql);
+		try {
+			await Bun.write(path.join(localRoot, "many-tables.sqlite"), manyDb.serialize());
+		} finally {
+			manyDb.close();
+		}
+
+		const modelRaw = await localRead.execute("local-sqlite-model-raw", { path: "local://many-tables.sqlite:raw" });
+		expect(modelRaw.details?.raw).toBe(true);
+		expect(modelRaw.details?.truncation).toBeDefined();
+		expect(contentText(modelRaw.content)).not.toContain(lastTable);
+
+		const programmaticRaw = await localRead.execute(
+			"local-sqlite-prog-raw",
+			{ path: "local://many-tables.sqlite:raw" },
+			undefined,
+			undefined,
+			{ programmatic: true } as AgentToolContext,
+		);
+		expect(programmaticRaw.details?.raw).toBe(true);
+		expect(programmaticRaw.details?.truncation).toBeUndefined();
+		expect(contentText(programmaticRaw.content)).toContain(lastTable);
 	});
 
 	it("keeps rendered tables within the width budget, falling back to vertical row blocks for many columns (#3107)", () => {

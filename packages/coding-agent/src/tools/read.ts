@@ -2987,11 +2987,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				);
 			}
 
-			const sqlitePath = await resolveSqliteReadPath(this.session, readPath, suffixCache, signal);
+			const locatedQuery = located ? splitJsonQueryTarget(located.url)?.queryString : undefined;
+			const sqliteReadPath = locatedQuery && !readPath.includes("?") ? `${readPath}?${locatedQuery}` : readPath;
+			const sqlitePath = await resolveSqliteReadPath(this.session, sqliteReadPath, suffixCache, signal);
 			// A disassembler database stored as SQLite (Binary Ninja `.bndb`) belongs to its backend:
 			// views take the disassembler route below and a bare read shows database metadata.
 			if (sqlitePath && !databaseOwner(sqlitePath.absolutePath)) {
-				return readSqlite(sqlitePath, signal);
+				return readSqlite(this.session, sqlitePath, located?.sel, signal, programmatic);
 			}
 			const jsonPath = located
 				? located.jsonSelector && (await resolveLocatedJsonReadPath(literalSplit.path, located.jsonSelector))
@@ -3400,7 +3402,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			if (looksBinary) {
 				// A database without a `.db`/`.sqlite` name (`state.vscdb`, Chrome's `History`) lists its tables.
 				if (parsed.kind === "none" && (await isSqliteFile(absolutePath))) {
-					return readSqlite({ absolutePath, sqliteSubPath: "", queryString: "", suffixResolution }, signal);
+					return readSqlite(
+						this.session,
+						{ absolutePath, sqliteSubPath: "", queryString: "", suffixResolution },
+						undefined,
+						signal,
+						programmatic,
+					);
 				}
 				return toolResult<ReadToolDetails>({ resolvedPath: absolutePath, suffixResolution })
 					.text(

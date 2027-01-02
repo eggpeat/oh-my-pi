@@ -6,13 +6,19 @@ import type { ReadToolDetails } from "./details/read";
 import { applyListLimit } from "./list-limit";
 import type { LimitsInput } from "./output-meta";
 import { resolveReadPath } from "./path-utils";
-import { prependSuffixResolutionNotice, toReadTruncationStats } from "./read-format";
+import {
+	buildInMemorySelectorResult,
+	markRawSuffixResolution,
+	prependSuffixResolutionNotice,
+	toReadTruncationStats,
+} from "./read-format";
 import {
 	findSuffixMatchCached,
 	isNotFoundError,
 	isRemoteMountPath,
 	type SuffixMatchCache,
 } from "./read-path-resolution";
+import { isRawSelector, parseSel } from "./read-selector";
 import * as sqlite from "./sqlite-reader";
 import { DEFAULT_MAX_LINES, truncateHead } from "./streaming-output";
 import { ToolError, throwIfAborted } from "./tool-errors";
@@ -137,12 +143,21 @@ export function headTruncatedResult(
 }
 
 export async function readSqlite(
+	session: ToolSession,
 	resolvedSqlitePath: ResolvedSqliteReadPath,
+	lineSelector?: string,
 	signal?: AbortSignal,
+	programmatic?: boolean,
 ): Promise<AgentToolResult<ReadToolDetails>> {
 	throwIfAborted(signal);
-	const { absolutePath, suffixResolution } = resolvedSqlitePath;
+	const { absolutePath } = resolvedSqlitePath;
+	const parsedSel = parseSel(lineSelector);
+	const raw = isRawSelector(parsedSel);
 	const selector = sqlite.parseSqliteSelector(resolvedSqlitePath.sqliteSubPath, resolvedSqlitePath.queryString);
+	const suffixResolution = resolvedSqlitePath.suffixResolution
+		? { ...resolvedSqlitePath.suffixResolution }
+		: undefined;
+	markRawSuffixResolution(suffixResolution, raw);
 	const details: ReadToolDetails = { resolvedPath: absolutePath, suffixResolution };
 
 	let db: Database | null = null;
@@ -150,14 +165,31 @@ export async function readSqlite(
 		db = openSqliteReader(absolutePath);
 		throwIfAborted(signal);
 		if (selector.kind !== "list") {
-			const output = renderSelection(db, selector, absolutePath);
-			return toolResult<ReadToolDetails>(details)
-				.text(prependSuffixResolutionNotice(output, suffixResolution))
-				.sourcePath(absolutePath)
-				.done();
+			const output = prependSuffixResolutionNotice(renderSelection(db, selector, absolutePath), suffixResolution);
+			if (parsedSel.kind !== "none") {
+				return buildInMemorySelectorResult(session, output, parsedSel, {
+					details,
+					sourcePath: absolutePath,
+					entityLabel: "SQLite query output",
+					ignoreResultLimits: programmatic && raw,
+					programmatic,
+					immutable: true,
+				});
+			}
+			return toolResult<ReadToolDetails>(details).text(output).sourcePath(absolutePath).done();
 		}
 		const listLimit = applyListLimit(sqlite.listTables(db), { limit: 500 });
 		const output = prependSuffixResolutionNotice(sqlite.renderTableList(listLimit.items), suffixResolution);
+		if (parsedSel.kind !== "none") {
+			return buildInMemorySelectorResult(session, output, parsedSel, {
+				details,
+				sourcePath: absolutePath,
+				entityLabel: "SQLite table list",
+				ignoreResultLimits: programmatic && raw,
+				programmatic,
+				immutable: true,
+			});
+		}
 		return headTruncatedResult(details, output, absolutePath, { resultLimit: listLimit.meta.resultLimit?.reached });
 	} catch (error) {
 		if (error instanceof ToolError) throw error;
