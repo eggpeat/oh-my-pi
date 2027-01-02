@@ -2890,20 +2890,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				);
 			}
 
-			// A query string makes a trailing `:raw`/line range unambiguous (it cannot be a
-			// `:table:key` row lookup), so the selector literalSplit peeled applies to the output.
-			// Without one, the tail stays attached so `db.sqlite:users:2` keeps its row meaning.
-			const querySelectorSplit =
-				!located && readPath.includes("?") ? { path: literalSplit.path, sel: literalSplit.sel } : undefined;
-			const sqliteInputPath = querySelectorSplit?.path ?? readPath;
 			const locatedQuery = located ? splitJsonQueryTarget(located.url)?.queryString : undefined;
-			const sqliteReadPath =
-				locatedQuery && !sqliteInputPath.includes("?") ? `${sqliteInputPath}?${locatedQuery}` : sqliteInputPath;
+			const sqliteReadPath = locatedQuery && !readPath.includes("?") ? `${readPath}?${locatedQuery}` : readPath;
 			const sqlitePath = await resolveSqliteReadPath(this.session, sqliteReadPath, suffixCache, signal);
 			// A disassembler database stored as SQLite (Binary Ninja `.bndb`) belongs to its backend:
 			// views take the disassembler route below and a bare read shows database metadata.
 			if (sqlitePath && !databaseOwner(sqlitePath.absolutePath)) {
-				return readSqlite(this.session, sqlitePath, located?.sel ?? querySelectorSplit?.sel, signal, programmatic);
+				return readSqlite(this.session, sqlitePath, located?.sel, signal, programmatic);
 			}
 			const jsonPath = located
 				? located.jsonSelector && (await resolveLocatedJsonReadPath(literalSplit.path, located.jsonSelector))
