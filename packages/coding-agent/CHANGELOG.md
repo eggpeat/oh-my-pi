@@ -83,6 +83,7 @@
 - A message sent to a subagent just as it starts working is now answered instead of coming back as "Not sent".
 - omp no longer exits with an error when an RPC client disconnects while the project is being moved: it waits for the move, then closes the session ([#25258](https://github.com/can1357/oh-my-pi/pull/25258) by [@pasquale95](https://github.com/pasquale95)).
 - Tern shows screenshots from tools and eval cells at full quality instead of the smaller, recompressed copy sent to the model.
+- In Tern, a delayed `/btw` question or follow-up stays with its own agent and does not take the fold key while another agent is visible ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.9.1] - 2026-12-30
 

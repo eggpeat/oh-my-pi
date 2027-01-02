@@ -744,7 +744,16 @@ export class BtwController {
 			createdAt: at,
 			updatedAt: at,
 		};
-		const card = this.#createCard(record, "aside", false, span.session, span.sessionId, span.agentId, at);
+		const card = this.#createCard(
+			record,
+			"aside",
+			false,
+			span.session,
+			span.sessionId,
+			span.agentId,
+			at,
+			untrack(this.ctx.shell.transcript.blocks).at(-1),
+		);
 		card.span = span;
 		card.turnMeta.set(new Map([[0, meta]]));
 		span.cards.add(card);
@@ -995,7 +1004,8 @@ export class BtwController {
 		session: AgentViewSession,
 		sessionId: string,
 		focusedAgentId: string | undefined,
-		sentAt = record.createdAt,
+		sentAt: number,
+		anchor: TranscriptBlock | undefined,
 	): SideCardView {
 		const card: SideCardView = {
 			name,
@@ -1009,7 +1019,7 @@ export class BtwController {
 			sessionId,
 			session,
 			sentAt,
-			anchor: untrack(this.ctx.shell.transcript.blocks).at(-1),
+			anchor,
 			focusedAgentId,
 		};
 		this.#cards.set(card.id, card);
@@ -1910,11 +1920,16 @@ export class BtwController {
 			if (spanTurn && spanTurnIndex !== undefined) {
 				this.#attachSpanTurn(spanTurn.span, spanTurn.card, spanTurnIndex, request.record);
 			} else if (native) {
+				// The view may have changed while the awaits above ran: a card joins only the transcript of the agent it was asked in.
+				const inView =
+					viewSession === this.#viewSession &&
+					agentId === this.ctx.focusedAgentId &&
+					sessionId === this.#sessionManager.getSessionId();
 				const existing = this.#cards.get(request.record.id);
 				if (existing) {
 					existing.record.set(request.record);
 					existing.folded.set(false);
-					this.#latestEntry.set(existing);
+					if (inView) this.#latestEntry.set(existing);
 				} else if (!previous) {
 					const created = this.#createCard(
 						request.record,
@@ -1924,8 +1939,11 @@ export class BtwController {
 						sessionId,
 						agentId,
 						request.record.createdAt,
+						inView ? untrack(this.ctx.shell.transcript.blocks).at(-1) : undefined,
 					);
-					this.#presentCard(created);
+					// Out of view it gets no block: `#restoreCards` mounts it where it was sent once its own view is back.
+					if (inView) this.#presentCard(created);
+					else this.#cardOrder.set([...this.#cardOrder.peek(), created]);
 				}
 			}
 			void this.#runRequest(request);
@@ -2429,6 +2447,7 @@ export class BtwController {
 				this.#sessionManager.getSessionId(),
 				focusedAgentId,
 				record.createdAt,
+				undefined,
 			);
 			const before = anchors.find(anchor => anchor.at > record.createdAt)?.block;
 			inserts.push({ before, at: record.createdAt, card: created });
